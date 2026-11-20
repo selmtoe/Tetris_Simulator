@@ -88,6 +88,10 @@ SETTINGS_SCHEMA = [
      'options': [['1080', '1080p'], ['720', '720p'], ['480', '480p'], ['360', '360p（推奨）']],
      'note': '解析のためだけに取得するときの解像度です（360pが最速）'},
     {'key': 'downloadDir', 'group': '解析', 'label': '動画の保存先', 'type': 'path', 'default': ''},
+    # YouTube の「Sign in to confirm you're not a bot」で取得が止まるとき用。ログインしたブラウザから
+    # 書き出した cookies.txt（Netscape 形式）の場所。空なら使わない。ファイルはリポジトリの外に置く
+    {'key': 'ytdlpCookies', 'group': '解析', 'label': 'YouTube の Cookie ファイル（cookies.txt）', 'type': 'path',
+     'default': ''},
     {'key': 'downloadVideo', 'group': '解析', 'label': 'YouTubeの動画をPCに保存', 'type': 'bool',
      'default': False,
      'note': 'オンにすると、解析後に音声も取得して映像と結合し、PCに保存します（追加画面のチェックの初期値）'},
