@@ -753,6 +753,16 @@ class JobManager:
                     video_path = self._resolve_source(job_id, video_id, source)
                     self._start_prefetch(job_id)
                     manifest = self._analyze(job_id, video_path, video_id=video_id)
+                # 配信冒頭のデモ（COM1 vs COM2）は試合として数えない。番号は詰め直す（com_matches.py）
+                try:
+                    import com_matches
+                    cpu = com_matches.ocr_cpu_matches(Path(manifest))
+                    if cpu:
+                        backup = name_crop_dir().parent / 'backups' / ('com-matches-' + video_id)
+                        com_matches.prune(Path(manifest), cpu, backup,
+                                          [name_crop_dir().parent / 'cache' / video_id])
+                except Exception:
+                    pass                                    # 解析そのものは止めない
                 matches = self._match_count(manifest)
                 # 動画はこの後に消えることがある（save_video=False）。名前画像を
                 # 先に残しておかないと、後から「同じ画像＝同じ人」でまとめられない。
