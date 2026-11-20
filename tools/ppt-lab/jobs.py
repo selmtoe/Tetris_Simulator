@@ -481,7 +481,7 @@ def _fetch_title(yt_dlp: str, url: str) -> str:
     """yt-dlp から動画タイトルだけ取る（失敗したら空）。"""
     try:
         completed = subprocess.run(
-            [yt_dlp, '--ignore-config', '--no-playlist', '--no-warnings', '--get-title', url],
+            [yt_dlp, *_cookie_args(), '--ignore-config', '--no-playlist', '--no-warnings', '--get-title', url],
             capture_output=True,
             timeout=45, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except (OSError, subprocess.TimeoutExpired):
@@ -580,23 +580,35 @@ def _effective_quality(store=None, saved: bool = False) -> str:
     return default
 
 
+# yt-dlp が YouTube の暗号（n チャレンジ）を解くための JavaScript 実行環境。
+# Cookie を付けて取得すると必ず要る（無いとサムネイル画像しか取れない）。
+DENO_EXE = Path(__file__).resolve().parents[1] / 'video-recovery-runtime' / 'tools' / 'deno' / 'deno.exe'
+
+
+def _js_runtime_args() -> list[str]:
+    """yt-dlp に deno の場所を渡す引数（見つからなければ何も足さない）。"""
+    deno = str(DENO_EXE) if DENO_EXE.is_file() else (shutil.which('deno') or '')
+    return ['--js-runtimes', 'deno:' + deno] if deno else []
+
+
 def _cookie_args(store=None) -> list[str]:
-    """yt-dlp に渡す Cookie 引数（設定 `ytdlpCookies` があれば）。
+    """yt-dlp に渡す Cookie 引数（設定 `ytdlpCookies` があれば）と、JavaScript 実行環境の場所。
 
     YouTube の「Sign in to confirm you're not a bot」を回避するための任意設定。
-    未設定なら何も足さない（従来と同じ挙動）。
+    未設定なら Cookie は足さない（従来と同じ挙動）。
     """
     target = store if store is not None else STORE_REF[0]
     try:
         value = str((target.settings() if target else {}).get('ytdlpCookies') or '').strip()
     except Exception:
         value = ''
+    runtime = _js_runtime_args()
     if not value:
-        return []
+        return runtime
     path = Path(value)
     if not path.is_file():
-        return []
-    return ['--cookies', str(path)]
+        return runtime
+    return ['--cookies', str(path), *runtime]
 
 
 def analysis_window(data_dir: Path, source: str) -> tuple[float, float] | None:
@@ -1254,7 +1266,7 @@ class JobManager:
         return str(local) if local.is_file() else ''
 
     def _download_audio(self, yt_dlp: str, url: str, work: Path) -> Path | None:
-        command = [yt_dlp, '--ignore-config', '--newline', '--no-playlist',
+        command = [yt_dlp, *_cookie_args(self.store), '--ignore-config', '--newline', '--no-playlist',
                    '--no-warnings', '--no-part', '-N', '4',
                    '-f', 'bestaudio/best',
                    '-o', str(work / 'audio.%(ext)s'), url]
