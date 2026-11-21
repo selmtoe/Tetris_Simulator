@@ -154,7 +154,7 @@ from boarddrift import DriftCache, recovered_file  # noqa: E402
 from openings import OpeningCache, key_of as opening_key_of, PIECES as OPENING_PIECES  # noqa: E402
 import models_registry  # noqa: E402
 from jobs import JobManager, ensure_ram_disk, ram_disk_info  # noqa: E402
-from jobs import batch_folder_name, find_ram_disk  # noqa: E402
+from jobs import batch_folder_name, find_ram_disk, local_proxy_path  # noqa: E402
 from namereview import NameReview, read_player_names, apply_names  # noqa: E402
 from namereview import SAME_IMAGE_THRESHOLD, _correlation, crop_vector, require_imaging  # noqa: E402
 
@@ -2119,6 +2119,10 @@ class Handler(BaseHTTPRequestHandler):
             if not video:
                 return self.send_error_json('動画が見つかりません', 404)
             source = Path(video['source'])
+            # 手元の録画は縮めた複製（H.264）を流す。元の HEVC の mkv はブラウザによっては再生で落ちる
+            proxy = local_proxy_path(STORE.data, video_id)
+            if proxy.is_file():
+                return self.send_media(proxy)
             if source.suffix.lower() not in VIDEO_EXTENSIONS:
                 return self.send_error_json('動画ファイルではありません', 400)
             if not source.is_file():

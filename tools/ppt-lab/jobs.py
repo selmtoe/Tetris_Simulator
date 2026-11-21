@@ -611,6 +611,11 @@ def _cookie_args(store=None) -> list[str]:
     return ['--cookies', str(path), *runtime]
 
 
+def local_proxy_path(data_dir: Path, video_id: str) -> Path:
+    """手元の動画を縮めた複製（解析と再生に使う）の場所。"""
+    return Path(data_dir) / 'media' / str(video_id) / 'proxy-360p.mp4'
+
+
 def analysis_window(data_dir: Path, source: str) -> tuple[float, float] | None:
     """analysis-ranges.json にこの動画の時間指定があれば (開始秒, 終了秒)。"""
     found = re.search(r'(?:v=|live/|youtu\.be/|shorts/)([\w-]{11})', str(source or ''))
@@ -751,6 +756,10 @@ class JobManager:
                     manifest = self._analyze(job_id, video_path, video_id=video_id)
                 else:
                     video_path = self._resolve_source(job_id, video_id, source)
+                    # 手元の録画（1080p60・HEVC など）は 360p30 の H.264 に縮めてから使う。
+                    # 解析は 360p の方が約 2.5 倍速く結果も変わらず（2026-11-22 の比較）、
+                    # ブラウザで再生できない形式（HEVC の mkv）でも画面が落ちない。
+                    video_path = self._local_proxy(job_id, video_id, video_path)
                     self._start_prefetch(job_id)
                     manifest = self._analyze(job_id, video_path, video_id=video_id)
                 # 配信冒頭のデモ（COM1 vs COM2）は試合として数えない。番号は詰め直す（com_matches.py）
@@ -1067,6 +1076,52 @@ class JobManager:
         path = Path(source)
         if not path.is_file():
             raise JobError(f'動画ファイルが見つかりません: {source}')
+        return path
+
+    def _local_proxy(self, job_id: str, video_id: str, path: Path) -> Path:
+        """手元の動画が 360p30 の H.264 でなければ、縮めた複製を作ってそれを返す。
+
+        置き場所は <データ>/media/<動画ID>/proxy-360p.mp4（動画を消すと一緒に消える）。
+        読み込みは GPU（使えなければ CPU）、書き出しは x264 の最速設定。28 分の 1080p60 で約 2 分。
+        作れなかったら元の動画をそのまま使う（解析は止めない）。
+        """
+        target = local_proxy_path(self.data, video_id)
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+        ffprobe = self.runtime / 'bin' / 'ffprobe.exe'
+        ffmpeg = self.runtime / 'bin' / 'ffmpeg.exe'
+        if not ffprobe.is_file() or not ffmpeg.is_file():
+            return path
+        try:
+            probe = subprocess.run([str(ffprobe), '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                                    'stream=codec_name,height,r_frame_rate', '-of', 'json', str(path)],
+                                   capture_output=True, timeout=60,
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            stream = (json.loads(probe.stdout or b'{}').get('streams') or [{}])[0]
+            num, _, den = str(stream.get('r_frame_rate') or '30/1').partition('/')
+            fps = float(num) / float(den or 1)
+            if (stream.get('codec_name') == 'h264' and int(stream.get('height') or 0) <= 480
+                    and fps <= 31 and path.suffix.lower() == '.mp4'):
+                return path
+        except (OSError, subprocess.SubprocessError, ValueError, ZeroDivisionError):
+            pass
+        self._update(job_id, message='解析用に 360p に縮めています…')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        work = target.with_suffix('.part.mp4')
+        base = ['-v', 'error', '-y']
+        tail = ['-i', str(path), '-vf', 'scale=-2:360:flags=bilinear,fps=30,format=yuv420p',
+                '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-an', '-movflags', '+faststart',
+                str(work)]
+        for decode in (['-hwaccel', 'cuda'], []):
+            try:
+                done = subprocess.run([str(ffmpeg), *base, *decode, *tail], capture_output=True, timeout=7200,
+                                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if done.returncode == 0 and work.is_file() and work.stat().st_size > 0:
+                os.replace(work, target)
+                return target
+        work.unlink(missing_ok=True)
         return path
 
     def _sweep_ram_media(self, keep: str = '') -> None:
