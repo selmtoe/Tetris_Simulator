@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><title>Parity</title>
+<style>body{background:#111;color:#eee;font:13px monospace;padding:10px} pre{white-space:pre-wrap}</style></head>
+<body><pre id="log">loading…</pre>
+<script type="module">
+// JS 版の推定（拡張機能の estimator.js + phase_reader.onnx）を、Python 版と同じ入力で動かして答えを比べる
+import * as ort from './ext/vendor/ort.webgpu.bundle.min.mjs';
+import {estimate, BOARD_LAB} from './ext/estimator.js';
+const logEl = document.getElementById('log');
+const log = s => { logEl.textContent += '\n' + s; };
+const N = Number(new URLSearchParams(location.search).get('n') || 400);
+ort.env.wasm.wasmPaths = new URL('./ext/vendor/', location.href).href;
+ort.env.wasm.numThreads = 1;
+const session = await ort.InferenceSession.create('./ext/models/phase_reader.onnx', {executionProviders: ['wasm']});
+async function readPhases({logits, active, hold, short, count}) {
+    const out = await session.run({
+        logits: new ort.Tensor('float32', logits, [count, 6, 200, 9]),
+        active: new ort.Tensor('float32', active, [count, 7]),
+        hold: new ort.Tensor('float32', hold, [count, 7]),
+        short: new ort.Tensor('float32', short, [count, 1]),
+    });
+    return out[session.outputNames[0]].data;
+}
+const index = (await (await fetch('e2e/index.json')).json()).slice(0, N);
+const py = Object.fromEntries((await (await fetch('e2e/python.json')).json()).map(r => [r.file, r]));
+let same = 0, sameReach = 0, n = 0, ms = 0;
+const levels = {};
+const diffs = [];
+for (const item of index) {
+    const buf = new Float32Array(await (await fetch('e2e/' + item.bin)).arrayBuffer());
+    const W = 1 + 48 + 1800;
+    const frames = [];
+    for (let i = 0; i < item.nf; i++) {
+        const row = buf.subarray(i * W, (i + 1) * W);
+        frames.push({time: row[0], queue: row.subarray(1, 49), board: row.subarray(49, W)});
+    }
+    const s = performance.now();
+    const res = await estimate(frames, item.t, readPhases);
+    ms += performance.now() - s;
+    const p = py[item.file];
+    n++;
+    if (!res || !p) { diffs.push(item.file + ' missing'); continue; }
+    const text = [...res.board].map(v => BOARD_LAB[v]).join('');
+    if (text === p.board) same++; else diffs.push(item.file + ' board differs');
+    if (res.reach === p.reach) sameReach++; else diffs.push(item.file + ` reach js=${res.reach} py=${p.reach}`);
+    const lv = levels[res.level] ||= {n: 0, ok: 0};
+    lv.n++; if (text === p.board && p.ok) lv.ok++;
+}
+log(`samples ${n}: same board ${same}, same reach ${sameReach}, avg estimate ${(ms / n).toFixed(0)} ms`);
+log('levels (ok = matches truth): ' + JSON.stringify(levels));
+log(diffs.slice(0, 30).join('\n'));
+window.__done = true;
+</script></body></html>

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>PPT 盤面推定</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 10px 12px; background: #111; color: #eee; font: 13px/1.5 system-ui, sans-serif; }
+  h1 { font-size: 14px; margin: 0 0 6px; }
+  #status { color: #aaa; font-size: 12px; min-height: 18px; }
+  .row { display: flex; gap: 14px; margin-top: 8px; }
+  .side { flex: 1; }
+  .side h2 { font-size: 13px; margin: 0 0 4px; }
+  canvas { display: block; background: #000; border: 1px solid #333; }
+  .meta { font-size: 12px; color: #ccc; margin-top: 4px; min-height: 36px; }
+  .badge { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 11px; font-weight: bold; }
+  .sure { background: #0a7; color: #fff; }
+  .maybe { background: #c80; color: #fff; }
+  .unsure { background: #c33; color: #fff; }
+  a { color: #6cf; }
+  button { margin-top: 8px; padding: 4px 10px; border-radius: 6px; border: 1px solid #555; background: #222; color: #eee; cursor: pointer; }
+  .note { color: #888; font-size: 11px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<h1>PPT 盤面推定</h1>
+<div id="status">準備中…</div>
+<div class="row">
+  <div class="side"><h2>1P</h2><canvas id="b1" width="150" height="300"></canvas><div class="meta" id="m1"></div></div>
+  <div class="side"><h2>2P</h2><canvas id="b2" width="150" height="300"></canvas><div class="meta" id="m2"></div></div>
+</div>
+<button id="rewind">数秒戻して読み直す</button>
+<button id="now">今の時刻で推定</button>
+<div class="note">一時停止すると、その時刻の盤面（操作中のミノを除く）を推定します。推定には直前の数秒の再生が必要です。</div>
+<script type="module" src="panel.js"></script>
+</body>
+</html>
