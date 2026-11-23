@@ -140,9 +140,20 @@
         'YUMAUsgN66s': { author: 'たいようあめみや', title: '【VS最強格テトラー】ふれあ！テトリス15先×2回【ぷよぷよテトリス2】【puyopuyotetris2】' },
     };
 
-    function creditLine(video) {
+    // たいようあめみやさんの配信（CC BY）は P1 がいつも「あめみや　はいしん」。
+    // 全試合の P1 がこの名前なら、上の表に無い配信でも同じ出典表示を出す（タイトルは動画のもの）
+    const CC_BY_P1_AUTHORS = { 'あめみや　はいしん': 'たいようあめみや' };
+
+    function creditLine(video, matches) {
         const id = youtubeId(video && video.source);
-        const credit = CC_BY_CREDITS[id];
+        let credit = CC_BY_CREDITS[id];
+        if (!credit && id && Array.isArray(matches) && matches.length) {
+            const first = shownName(matches[0], 'p1');
+            const author = CC_BY_P1_AUTHORS[first];
+            if (author && matches.every(row => shownName(row, 'p1') === first)) {
+                credit = { author, title: String(video.title || '') };
+            }
+        }
         if (!credit) return null;
         const line = node('p', null, 'lab-credit');
         const link = (text, href) => {
@@ -4207,7 +4218,7 @@
 
         comparison.append(left, work);
         container.append(comparison);
-        const credit = creditLine(video);
+        const credit = creditLine(video, matches);
         if (credit) container.append(credit);
         mainView.replaceChildren(container);
         if (state.ytVideoId) mountYouTubePlayer(state.ytVideoId);
