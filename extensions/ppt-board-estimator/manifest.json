@@ -2,7 +2,11 @@
   "manifest_version": 3,
   "name": "PPT 盤面推定",
   "version": "0.1.0",
-  "description": "YouTube のぷよテト2 の動画で、一時停止した時刻の両者の盤面を推定します（途中の時刻からでも、NEXT の変化と手の整合性で確かめます）。",
+  "description": "YouTube のぷよテト2 の動画で、アイコンを押した時刻の両者の盤面・HOLD・NEXT を読み取り、シミュレータで開きます。",
+  "action": {"default_title": "PPT 盤面推定: 今の時刻の盤面をシミュレータで開く"},
+  "background": {"service_worker": "background.js"},
+  "permissions": ["scripting"],
+  "host_permissions": ["https://www.youtube.com/*"],
   "content_scripts": [{
     "matches": ["https://www.youtube.com/*"],
     "js": ["atlas.js", "content.js"],
