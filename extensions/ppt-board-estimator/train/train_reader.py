@@ -4,7 +4,7 @@
 出力: 各マスの確定盤面（9クラス）
 usage: py -3.11 train_reader.py <out.pt> <train npz...> [--val <npz...>] [--epochs N]
 """
-import argparse, math, random, time
+import argparse, math, os, random, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -85,31 +85,49 @@ def clean_labels(X, truth, laters):
     return out, changed, naive
 
 
+class XStore:
+    """各 npz の X（N,K,200,9 fp16）をディスク上の .X.npy に1度だけ書き出し、必要な行だけ読む（全部はメモリに載らない）。"""
+    def __init__(self, paths):
+        self.maps, self.offsets = [], [0]
+        for p in paths:
+            cache = p[:-4] + '.X.npy'
+            if not os.path.exists(cache):
+                with np.load(p) as d:
+                    np.save(cache, d['X'])
+            m = np.load(cache, mmap_mode='r')
+            self.maps.append(m)
+            self.offsets.append(self.offsets[-1] + len(m))
+        self.offsets = np.array(self.offsets)
+
+    def __len__(self):
+        return int(self.offsets[-1])
+
+    def __getitem__(self, idx):
+        idx = np.asarray(idx)
+        out = np.empty((len(idx), K, 200, 9), np.float16)
+        f = np.searchsorted(self.offsets, idx, side='right') - 1
+        order = np.argsort(idx)
+        for o in order:
+            out[o] = self.maps[f[o]][idx[o] - self.offsets[f[o]]]
+        return torch.from_numpy(out)
+
+
 def load(paths):
-    sizes = []
-    for p in paths:
-        with np.load(p) as d:
-            sizes.append(len(d['truth']))
-    total = sum(sizes)
-    X = np.empty((total, K, 200, 9), np.float16)
+    store = XStore(paths)
     truth, active, hold, short, match = [], [], [], [], []
     changed = naive = 0
-    pos = 0
-    for j, (p, n) in enumerate(zip(paths, sizes)):
+    for j, (p, m) in enumerate(zip(paths, store.maps)):
         with np.load(p) as d:
-            x = d['X']
-            X[pos:pos + n] = x
-            t, c, nv = clean_labels(x, d['truth'], d['laters'])
-            del x
+            t, c, nv = clean_labels(m, d['truth'], d['laters'])
             truth.append(t); changed += c; naive += nv
             active.append(d['active']); hold.append(d['hold']); short.append(d['short'])
             match.append(d['match'].astype(np.int64) + 1000 * j)
-        pos += n
     truth = np.concatenate(truth)
+    total = len(truth)
     print(f'loaded {total} phases from {len(paths)} files; rise-corrected labels {changed}; '
           f'naive frame-mean board exact {naive / total:.4f}', flush=True)
     onehot = lambda a: np.eye(8, dtype=np.float32)[np.where(a < 0, 7, a)][:, :7]
-    return dict(X=torch.from_numpy(X), truth=torch.from_numpy(truth.astype(np.int64)),
+    return dict(X=store, truth=torch.from_numpy(truth.astype(np.int64)),
                 active=torch.from_numpy(onehot(np.concatenate(active))),
                 hold=torch.from_numpy(onehot(np.concatenate(hold))),
                 short=torch.from_numpy(np.concatenate(short).astype(np.float32)[:, None]),

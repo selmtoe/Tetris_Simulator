@@ -9,6 +9,7 @@ from eval_e2e import board_of, accepted, matches
 from train_reader import PhaseReader
 
 G = E.B_INDEX['G']
+DEVX = os.environ.get('DEV', 'cuda')
 
 
 def constrain(o):
@@ -103,9 +104,9 @@ def read_pix(model, board_logits, qs, wins, pix):
         if here[0] in E.PIECES: h[E.PIECES.index(here[0])] = 1
         A.append(a); Hd.append(h)
     with torch.no_grad():
-        out = model(torch.from_numpy(np.stack(X)).float().cuda(), torch.from_numpy(np.stack(A)).cuda(),
-                    torch.from_numpy(np.stack(Hd)).cuda(), torch.zeros(len(X), 1, device='cuda'),
-                    torch.from_numpy(np.stack(PX)).cuda())
+        out = model(torch.from_numpy(np.stack(X)).float().to(DEVX), torch.from_numpy(np.stack(A)).to(DEVX),
+                    torch.from_numpy(np.stack(Hd)).to(DEVX), torch.zeros(len(X), 1, device=DEVX),
+                    torch.from_numpy(np.stack(PX)).to(DEVX))
         return torch.log_softmax(out, 1).permute(0, 2, 3, 1).cpu().numpy()
 
 

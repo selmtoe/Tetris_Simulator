@@ -40,7 +40,7 @@ export async function createReader(prefer = 'auto') {
         queueSession = await ort.InferenceSession.create(new URL('./models/next_hold.onnx', import.meta.url).href, opts);
         boardSession = await ort.InferenceSession.create(new URL('./models/tetris.onnx', import.meta.url).href, opts);
         // 区間読み取りモデルは小さく、手の数だけ入力の形が変わるので CPU（wasm）で動かす
-        phaseSession = await ort.InferenceSession.create(new URL('./models/phase_reader.onnx', import.meta.url).href,
+        phaseSession = await ort.InferenceSession.create(new URL('./models/phase_reader_v2.onnx', import.meta.url).href,
                                                          {executionProviders: ['wasm'], graphOptimizationLevel: 'all'});
         backend = provider;
     };

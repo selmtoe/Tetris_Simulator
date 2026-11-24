@@ -15,7 +15,7 @@ copies = {
     ORT / 'ort-wasm-simd-threaded.asyncify.mjs': HERE / 'vendor' / 'ort-wasm-simd-threaded.asyncify.mjs',
     MODELS / 'next_hold.onnx': HERE / 'models' / 'next_hold.onnx',
     MODELS / 'tetris.onnx': HERE / 'models' / 'tetris.onnx',
-    MODELS / 'phase_reader.onnx': HERE / 'models' / 'phase_reader.onnx',
+    MODELS / 'phase_reader_v2.onnx': HERE / 'models' / 'phase_reader_v2.onnx',
 }
 for src, dst in copies.items():
     dst.parent.mkdir(exist_ok=True)

@@ -11,7 +11,7 @@ const log = s => { logEl.textContent += '\n' + s; };
 const N = Number(new URLSearchParams(location.search).get('n') || 400);
 ort.env.wasm.wasmPaths = new URL('./ext/vendor/', location.href).href;
 ort.env.wasm.numThreads = 1;
-const session = await ort.InferenceSession.create('./ext/models/phase_reader.onnx', {executionProviders: ['wasm']});
+const session = await ort.InferenceSession.create('./ext/models/phase_reader_v2.onnx', {executionProviders: ['wasm']});
 async function readPhases({logits, active, hold, short, count}) {
     const out = await session.run({
         logits: new ort.Tensor('float32', logits, [count, 6, 200, 9]),

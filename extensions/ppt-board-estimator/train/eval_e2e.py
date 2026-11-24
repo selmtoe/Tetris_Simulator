@@ -39,8 +39,7 @@ def matches(est, truth, laters):
     for r in range(1, 13):
         if not (est[:20 - r] == truth[r:]).all() or not all(is_g(est[k]) for k in range(20 - r, 20)):
             continue
-        if truth[:r].any():
-            continue
+        # 一番上の段が画面の上（見えない段）へ押し出されるのはあり得る（PPT の盤面は見える20段より上にもある）
         block = [''.join(map(str, est[k])) for k in range(20 - r, 20)]
         for lr in later_rows:
             if any(lr[s:s + r] == block for s in range(0, 21 - r)):
