@@ -5,8 +5,12 @@
 //   3. 盤面・操作中のミノ・HOLD・NEXT をシミュレータの新しいタブで開く
 // 切り出しは atlas.js。画像は外部へ送らない（拡張機能のページの中で処理する）。
 (() => {
-    if (window.__pptBoardEstimator) return;
-    window.__pptBoardEstimator = true;
+    // 拡張機能を更新すると、開いていたタブには古い版が「切れた状態」で残る（アイコンにも反応せず、タブも開けない）。
+    // 生きている版があればそれに任せ、切れた版なら片付けてこの版が引き継ぐ。
+    const alive = () => { try { return !!chrome.runtime.id; } catch { return false; } };
+    const previous = window.__pptBoardEstimator;
+    if (previous && typeof previous.alive === 'function' && previous.alive()) return;
+    if (previous && typeof previous.stop === 'function') previous.stop();
 
     // PPT Lab の「シミュレータで開く」と同じ入口（直下の URL はハブへ転送されて盤面が消える）
     const SIMULATOR = 'https://selmtoe.github.io/Tetris_Simulator/hub/?entry=simulator';
@@ -134,6 +138,7 @@
             return;
         }
         const result = await new Promise(resolve => {
+            if (!alive()) return resolve({error: '拡張機能が更新されました。ページを再読み込みしてください'});
             job = {t, phase: 'seek', muted: video.muted, resolve};
             pending = 0;
             send({type: 'reset'});
@@ -150,7 +155,7 @@
             // 途中で止められた・動画が終わった等で進まないとき
             setTimeout(() => { if (job && job.resolve === resolve) finish({error: '時間内に読み終わりませんでした'}); }, 40000);
         });
-        show(result);
+        return show(result);
     }
 
     function formatTime(t) {
@@ -163,17 +168,16 @@
     function show(result) {
         if (result.error) {
             toast('読み取れませんでした: ' + result.error, 6);
-            return;
+            return null;
         }
         const [p1, p2] = result.sides || [];
         if (!p1 && !p2) {
             toast('この時刻には試合の盤面が見つかりませんでした', 5);
-            return;
+            return null;
         }
-        const url = simulatorUrl(p1, p2);
-        chrome.runtime.sendMessage({type: 'open', url});
         const label = (name, s) => `${name} ${s ? LEVEL[s.level] : '読めず'}`;
-        toast(`シミュレータで開きました（${label('1P', p1)} / ${label('2P', p2)}）`, 5);
+        toast(`シミュレータを開きます（${label('1P', p1)} / ${label('2P', p2)}）`, 5);
+        return simulatorUrl(p1, p2);   // タブは background.js が開く
     }
 
     // シミュレータの共有リンクと同じ形（state-transport.js: v2、盤面は 40 段の文字列、NEXT の先頭が操作中のミノ）
@@ -190,7 +194,7 @@
         return SIMULATOR + '#' + btoa(binary);
     }
 
-    window.addEventListener('message', event => {
+    function onPanelMessage(event) {
         if (event.origin !== PANEL_ORIGIN || !panel || event.source !== panel.contentWindow) return;
         const msg = event.data || {};
         if (msg.type === 'ready') {
@@ -206,10 +210,24 @@
         } else if (msg.type === 'result') {
             finish(msg);
         }
+    }
+    window.addEventListener('message', onPanelMessage);
+
+    // ツールバーのアイコン（background.js）から。読み終わったらシミュレータの URL を返す
+    chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+        if (!msg || msg.type !== 'capture') return;
+        capture().then(url => reply({url: url || null}), error => reply({url: null, error: String(error)}));
+        return true;
     });
 
-    // ツールバーのアイコン（background.js）から
-    chrome.runtime.onMessage.addListener(msg => {
-        if (msg && msg.type === 'capture') capture();
-    });
+    window.__pptBoardEstimator = {
+        alive,
+        stop() {
+            job = null;
+            window.removeEventListener('message', onPanelMessage);
+            if (panel) panel.remove();
+            if (toastEl) toastEl.remove();
+            panel = null;
+        },
+    };
 })();
