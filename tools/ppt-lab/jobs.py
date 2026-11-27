@@ -481,7 +481,8 @@ def _fetch_title(yt_dlp: str, url: str) -> str:
     """yt-dlp から動画タイトルだけ取る（失敗したら空）。"""
     try:
         completed = subprocess.run(
-            [yt_dlp, *_cookie_args(), '--ignore-config', '--no-playlist', '--no-warnings', '--get-title', url],
+            [yt_dlp, *_cookie_args(), '--ignore-config', '--no-playlist', '--no-warnings',
+             '--ignore-no-formats-error', '--get-title', url],
             capture_output=True,
             timeout=45, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except (OSError, subprocess.TimeoutExpired):
@@ -609,6 +610,23 @@ def _cookie_args(store=None) -> list[str]:
     if not path.is_file():
         return runtime
     return ['--cookies', str(path), *runtime]
+
+
+_FORMAT_MISSING = re.compile(r'Requested format is not available|Only images are available', re.I)
+
+
+def _without_cookies(command: list[str]) -> list[str]:
+    """yt-dlp のコマンドから `--cookies <file>` だけを外す。"""
+    result, skip = [], False
+    for part in command:
+        if skip:
+            skip = False
+            continue
+        if part == '--cookies':
+            skip = True
+            continue
+        result.append(part)
+    return result
 
 
 def local_proxy_path(data_dir: Path, video_id: str) -> Path:
@@ -1298,6 +1316,16 @@ class JobManager:
 
         取得そのものを差し替えられるよう、外部プロセスの起動はここに閉じる。
         """
+        try:
+            self._run_ytdlp_once(command, job_id, prefetch)
+        except JobError as error:
+            # Cookie を付けると yt-dlp が YouTube の暗号を解けず、サムネイルしか取れないことがある
+            # （「Requested format is not available」）。そのときは Cookie なしで1回だけ取り直す。
+            if '--cookies' not in command or not _FORMAT_MISSING.search(str(error)):
+                raise
+            self._run_ytdlp_once(_without_cookies(command), job_id, prefetch)
+
+    def _run_ytdlp_once(self, command: list[str], job_id: str, prefetch: bool) -> None:
         message = '次の動画を先に取得しています…' if prefetch else '動画を取得しています…'
         self._update(job_id, only_if_queued=prefetch, message=message)
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
