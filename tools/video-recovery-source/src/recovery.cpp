@@ -4784,10 +4784,32 @@ bool forceKnownEmptyOpening(
     // Preserve the old path byte-for-byte when the opening was already
     // recognised correctly.  This makes the stream-only correction unable to
     // perturb any previously healthy match.
+    //
+    // v82: "already empty" must hold for everything the solver starts from,
+    // not only the first frame. The init step's board is the aggregate of all
+    // samples before the first queue slide, and the GO piece usually becomes
+    // visible in those later samples (two cells of an S in the top visible
+    // row). Checking boards.front() alone left those cells in raw.front(), so
+    // the beam solved every later phase on top of them and they stayed in the
+    // exported boards for the whole match (FMhM #91 P2). A match always starts
+    // empty, so the opening is emptied before solving whenever any of it is
+    // occupied. Healthy openings (all empty) still take the old path unchanged.
+    const auto emptyBoard = [](const Board& board) {
+        return std::all_of(board.begin(), board.end(), [](Cell cell) { return cell == Cell::Empty; });
+    };
+    const double openingEndForCheck = phases.empty() ? -1.0 : phases.front().end;
+    bool openingSamplesEmpty = !boards.empty() && emptyBoard(boards.front().board);
+    if (openingSamplesEmpty && openingEndForCheck >= 0) {
+        for (const auto& observation : boards) {
+            if (observation.timeSeconds >= openingEndForCheck - .000001) break;
+            if (!emptyBoard(observation.board)) { openingSamplesEmpty = false; break; }
+        }
+    }
+    const bool rawOpeningEmpty = raw.empty() ||
+        (emptyBoard(raw.front().observed) && emptyBoard(raw.front().board) && emptyBoard(raw.front().fullBoard));
     const bool openingAlreadyEmpty = !boards.empty() && !queue.empty() &&
         queue.front().observation.hold == Cell::Empty &&
-        std::all_of(boards.front().board.begin(), boards.front().board.end(),
-                    [](Cell cell) { return cell == Cell::Empty; });
+        openingSamplesEmpty && rawOpeningEmpty;
     if (openingAlreadyEmpty) return false;
 
     if (!queue.empty()) {
