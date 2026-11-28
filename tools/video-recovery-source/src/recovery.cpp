@@ -6545,7 +6545,10 @@ bool nextHeadClearlyObserved(const std::vector<QueueRecognitionSample>& samples,
     // even though every one of its readings was clear (qFZL 145 P1: the S that was then
     // renamed away). Five or more consecutive clear readings right before the spawn are
     // independent evidence of the identity on their own.
-    int trailingClear = 0;
+    // The queue usually slides one scan before the phase boundary, so the run of clear readings
+    // may end up to 0.1 s before turnStartSeconds (qFZL 145: slide 22.303, turn 22.313).
+    int run = 0, trailingClear = 0;
+    double lastClearTime = -1;
     for (const auto& sample : samples) {
         if (sample.timeSeconds < turnStartSeconds - 0.5) continue;
         if (sample.timeSeconds >= turnStartSeconds) break;
@@ -6557,11 +6560,14 @@ bool nextHeadClearlyObserved(const std::vector<QueueRecognitionSample>& samples,
         if (!headUnclear && obs.cnnUsed && !obs.next.empty() &&
             obs.next[0] == piece) {
             ++clear;
-            ++trailingClear;
+            ++run;
+            lastClearTime = sample.timeSeconds;
+            trailingClear = run;
         } else if (!headUnclear) {
-            trailingClear = 0;
+            run = 0;
         }
     }
+    if (lastClearTime < 0 || turnStartSeconds - lastClearTime > 0.1) trailingClear = 0;
     if (std::getenv("TR_RESPECT_NEXT_DIAGNOSTICS")) {
         std::cerr << "respect_next_check turn=" << turnStartSeconds << " piece=" << cellChar(piece)
                   << " total=" << total << " clear=" << clear << " trailing=" << trailingClear
