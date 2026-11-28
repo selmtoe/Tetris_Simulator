@@ -6540,6 +6540,12 @@ bool nextHeadClearlyObserved(const std::vector<QueueRecognitionSample>& samples,
                              double turnStartSeconds, Cell piece) {
     if (!isPiece(piece)) return false;
     int total = 0, clear = 0;
+    // v83: also count the clear readings immediately before the spawn. A piece that was NEXT
+    // head for only 0.3 s (the previous piece was placed quickly) failed the 80 %-of-0.5 s test
+    // even though every one of its readings was clear (qFZL 145 P1: the S that was then
+    // renamed away). Five or more consecutive clear readings right before the spawn are
+    // independent evidence of the identity on their own.
+    int trailingClear = 0;
     for (const auto& sample : samples) {
         if (sample.timeSeconds < turnStartSeconds - 0.5) continue;
         if (sample.timeSeconds >= turnStartSeconds) break;
@@ -6549,9 +6555,14 @@ bool nextHeadClearlyObserved(const std::vector<QueueRecognitionSample>& samples,
         // The CNN's own (stabilized) reading, not the decoder's corrected
         // queue: the evidence must be independent of the path being repaired.
         if (!headUnclear && obs.cnnUsed && !obs.next.empty() &&
-            obs.next[0] == piece) ++clear;
+            obs.next[0] == piece) {
+            ++clear;
+            ++trailingClear;
+        } else if (!headUnclear) {
+            trailingClear = 0;
+        }
     }
-    return total >= 5 && clear * 10 >= total * 8;
+    return (total >= 5 && clear * 10 >= total * 8) || trailingClear >= 5;
 }
 
 // NEXT/HOLD recognition normally determines the active mino before the board
