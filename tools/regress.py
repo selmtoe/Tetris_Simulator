@@ -131,6 +131,14 @@ def engine_env(extra):
     # 2026-11-12: 3 workers overflow the 8 GB GPU (~2.5-3 GB each) and run 4-6x slower;
     # 2 workers did all 56 in 402 s with identical traces (frozen/runs/v6-combo-w2).
     env["TR_BATCH_WORKERS"] = "2"
+    # 2026-11-29: these three were passed by hand with --env on every run since
+    # v58/v75b and the goldens were made with them. A v82 run without them took
+    # ~2,000 s instead of ~300 s (no opening-piece flexibility -> complete
+    # reachability retries + opening-guard reanalyses) and died at 29/56 when
+    # the default 3072 MB RAM reserve could not be met. --env still overrides.
+    env["TR_BATCH_RAM_RESERVE_MB"] = "512"
+    env["TR_OPENING_PIECE_FLEXIBLE"] = "1"
+    env["TR_OPENING_RESOLVE"] = "1"
     for kv in extra:
         k, _, v = kv.partition("=")
         if not k.startswith("TR_"):
