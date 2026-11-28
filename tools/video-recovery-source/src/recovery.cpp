@@ -6562,6 +6562,12 @@ bool nextHeadClearlyObserved(const std::vector<QueueRecognitionSample>& samples,
             trailingClear = 0;
         }
     }
+    if (std::getenv("TR_RESPECT_NEXT_DIAGNOSTICS")) {
+        std::cerr << "respect_next_check turn=" << turnStartSeconds << " piece=" << cellChar(piece)
+                  << " total=" << total << " clear=" << clear << " trailing=" << trailingClear
+                  << " samples=" << samples.size()
+                  << " first_time=" << (samples.empty() ? -1.0 : samples.front().timeSeconds) << '\n';
+    }
     return (total >= 5 && clear * 10 >= total * 8) || trailingClear >= 5;
 }
 
