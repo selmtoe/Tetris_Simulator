@@ -7689,6 +7689,9 @@ void forceRecoveryOpeningEmpty(RecoveryOutput& output, const Settings* settings)
             originalQueue.front().observation.hold = Cell::Empty;
             originalQueue.front().decoded.hold = Cell::Empty;
         }
+        // v82d: remember what the solver started from before it is emptied, so
+        // cells that phase 1 inherited from it can be detected below.
+        const Board solvedOpening = solved.empty() ? Board{} : solved.front().board;
         if (!boards.empty()) makeOpeningBoardEmpty(boards.front());
         if (!raw.empty()) makeOpeningTimelineEmpty(raw.front());
         if (!solved.empty()) makeOpeningTimelineEmpty(solved.front());
@@ -7700,7 +7703,21 @@ void forceRecoveryOpeningEmpty(RecoveryOutput& output, const Settings* settings)
         const char* resolve = std::getenv("TR_OPENING_RESOLVE");
         if (!settings || !resolve || std::string(resolve) != "1") return;
         if (solved.size() < 2 || raw.size() != solved.size()) return;
-        if (isPiece(solved[1].placedPiece) || solved[1].board == solved[0].board) return;
+        // v82d: a match always starts empty. If any cell of the board the
+        // solver started from is still occupied after phase 1, phase 1 (and
+        // every later phase) was solved on top of blocks that never existed,
+        // even when phase 1 also places a piece (FMhM #91 P2: two S cells of
+        // the spawning GO piece stayed in the top row for the whole match).
+        // Then always solve again from the empty opening.
+        bool inheritedOpeningCells = false;
+        for (std::size_t cell = 0; cell < solvedOpening.size(); ++cell) {
+            if (solvedOpening[cell] != Cell::Empty && solved[1].fullBoard[cell] != Cell::Empty) {
+                inheritedOpeningCells = true;
+                break;
+            }
+        }
+        if (!inheritedOpeningCells &&
+            (isPiece(solved[1].placedPiece) || solved[1].board == solved[0].board)) return;
         std::vector<TimelineStep> retryRaw = raw;
         if (!isPiece(retryRaw.front().piece)) retryRaw.front().pieceIdentityFlexible = true;
         std::vector<TimelineStep> retried = TetrisEngine::beamSearch(retryRaw, *settings);
