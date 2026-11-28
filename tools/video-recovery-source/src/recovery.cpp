@@ -4794,7 +4794,7 @@ bool forceKnownEmptyOpening(
     // exported boards for the whole match (FMhM #91 P2). A match always starts
     // empty, so the opening is emptied before solving whenever any of it is
     // occupied. Healthy openings (all empty) still take the old path unchanged.
-    const auto emptyBoard = [](const Board& board) {
+    const auto emptyBoard = [](const auto& board) {
         return std::all_of(board.begin(), board.end(), [](Cell cell) { return cell == Cell::Empty; });
     };
     const double openingEndForCheck = phases.empty() ? -1.0 : phases.front().end;
