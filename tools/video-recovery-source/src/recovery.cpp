@@ -9035,9 +9035,13 @@ bool VideoRangeAnalyzer::findQueueMoveStart(
             // v83: start from the last frame before the queue began to move (no slot changed yet),
             // not from the frame where three slots had already changed. Starting at the detection
             // frame lost the pre-move NEXT/HOLD state and could miss the first lock or HOLD
-            // (aMzI 56: start 0.27 s after GO exit). TR_QUEUE_MOVE_START_BEFORE=0 restores v82.
+            // (aMzI 56: start 0.27 s after GO exit).
+            // v83e: opt-in (TR_QUEUE_MOVE_START_BEFORE=1). Starting before the slide makes the GO
+            // piece visible as NEXT head, but the opening path (TR_OPENING_PIECE_FLEXIBLE) still
+            // assumes the GO piece is hidden and adds a flexible lock, which placed the GO piece twice
+            // in main56 match 9. The opening path must learn about this before it can be the default.
             const char* before = std::getenv("TR_QUEUE_MOVE_START_BEFORE");
-            const bool startBefore = !(before && std::string(before) == "0");
+            const bool startBefore = before && std::string(before) == "1";
             const std::int64_t startTick = startBefore && lastQuietTick >= 0 ? lastQuietTick : frame.time100ns;
             result.startSeconds = static_cast<double>(startTick) / 10000000.0;
             result.endSeconds = result.startSeconds;
