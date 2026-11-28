@@ -6882,8 +6882,12 @@ bool repairSuspiciousQueueIdentityForPlayer(const Settings& baseSettings,
 
         std::vector<TimelineStep> correctedRaw = raw;
         std::size_t corrections = 0;
+        // v83: on by default. The board-driven identity repair must not rename a turn whose
+        // NEXT head was read clearly for half a second before it spawned: it removed one severe
+        // board mismatch in qFZL 145 P1 by renaming S,I -> I,O, deleting the S that was
+        // observed stable for 1.2 s. TR_REPAIR_RESPECT_CLEAR_NEXT=0 restores the old rewrite.
         const char* respectEnv = std::getenv("TR_REPAIR_RESPECT_CLEAR_NEXT");
-        const bool respectClearNext = respectEnv && std::string(respectEnv) == "1";
+        const bool respectClearNext = !(respectEnv && std::string(respectEnv) == "0");
         const auto& queueSamplesForRespect = player == 1 ? output.queueObservationsP1 : output.queueObservationsP2;
         int keptClearNext = 0;
         std::ostringstream beforePieces;
@@ -8973,6 +8977,7 @@ bool VideoRangeAnalyzer::findQueueMoveStart(
     std::vector<std::uint8_t> current;
     Frame frame;
     bool endOfStream = false;
+    std::int64_t lastQuietTick = -1;
     while (!endOfStream) {
         if (!reader.read(frame, endOfStream, error)) return false;
         if (std::getenv("TR_SEEK_DEBUG") && result.decodedFrames < 5) {
@@ -8988,6 +8993,7 @@ bool VideoRangeAnalyzer::findQueueMoveStart(
         if (reference.empty()) {
             reference.resize(slots.size());
             for (std::size_t i = 0; i < slots.size(); ++i) slotPixels(frame, slots[i], reference[i]);
+            lastQuietTick = frame.time100ns;
             continue;
         }
         int changed = 0;
@@ -9000,9 +9006,17 @@ bool VideoRangeAnalyzer::findQueueMoveStart(
             }
             if (sum / static_cast<double>(current.size()) > slotThreshold) ++changed;
         }
+        if (changed == 0) lastQuietTick = frame.time100ns;
         if (changed >= requiredSlots) {
             result.found = true;
-            result.startSeconds = static_cast<double>(frame.time100ns) / 10000000.0;
+            // v83: start from the last frame before the queue began to move (no slot changed yet),
+            // not from the frame where three slots had already changed. Starting at the detection
+            // frame lost the pre-move NEXT/HOLD state and could miss the first lock or HOLD
+            // (aMzI 56: start 0.27 s after GO exit). TR_QUEUE_MOVE_START_BEFORE=0 restores v82.
+            const char* before = std::getenv("TR_QUEUE_MOVE_START_BEFORE");
+            const bool startBefore = !(before && std::string(before) == "0");
+            const std::int64_t startTick = startBefore && lastQuietTick >= 0 ? lastQuietTick : frame.time100ns;
+            result.startSeconds = static_cast<double>(startTick) / 10000000.0;
             result.endSeconds = result.startSeconds;
             result.consecutiveFrames = changed;
             return true;
