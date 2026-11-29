@@ -1235,6 +1235,37 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
             break;
         }
     }
+    // v85: the GO piece is often held at once, so HOLD fills in the same scan in which NEXT
+    // slides by one (dPi7 #25 P2: HOLD read T from 0.20 s for 1.8 s; 1vn5 #37 P2: L). The block
+    // above only covers a HOLD that changes before NEXT moves, after an empty HOLD was confirmed;
+    // otherwise the hidden GO piece stayed unknown, no path could ever put that piece into HOLD,
+    // and the decoder dropped a stable HOLD reading for the whole opening and locked the piece
+    // on the board instead. In a confirmed new match HOLD starts empty, so the first piece seen
+    // in HOLD, if it stays there and NEXT advanced by at most one, is the GO piece.
+    // TR_OPENING_HOLD_SEED_V85=0 restores the old seed.
+    if (settings.forceEmptyOpening && !isPiece(seed.state.active) &&
+        seed.state.hold == Cell::Empty &&
+        !(std::getenv("TR_OPENING_HOLD_SEED_V85") &&
+          std::string(std::getenv("TR_OPENING_HOLD_SEED_V85")) == "0")) {
+        for (std::size_t openingRun = 1; openingRun < runs.size(); ++openingRun) {
+            const auto& run = runs[openingRun];
+            const int advance = exactQueueAdvance(seed.state.queue, run.queue);
+            if (advance < 0 || advance > 1) break;
+            if (!run.holdEvidenceReliable || !isPiece(run.observedHold)) continue;
+            std::size_t evidence = 0;
+            for (std::size_t evidenceRun = openingRun; evidenceRun < runs.size(); ++evidenceRun) {
+                const auto& nextRun = runs[evidenceRun];
+                if (!nextRun.holdEvidenceReliable || nextRun.observedHold != run.observedHold) break;
+                evidence += nextRun.last - nextRun.first + 1;
+            }
+            if (evidence < static_cast<std::size_t>(2 * resolveQueueConfirmSamples(settings))) break;
+            seed.state.active = run.observedHold;
+            std::cerr << "opening_active_from_hold_v85=" << cellChar(seed.state.active)
+                      << " time=" << samples[run.confirmed].timeSeconds
+                      << " advance=" << advance << " evidence=" << evidence << '\n';
+            break;
+        }
+    }
     seed.score = logicalHoldScore(seed.state.hold, runs.front());
     seed.event = 0;
     std::vector<LogicalQueueNode> nodes{seed};
