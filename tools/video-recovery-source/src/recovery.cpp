@@ -4752,6 +4752,87 @@ public:
         }
     }
 
+    // v86b: one ONNX call for all phases of a player (the per-phase calls cost about 10% of
+    // main56 time). Each request is (samples, active, hold); ok[i] tells whether out[i] is valid.
+    void readMany(const std::vector<const std::vector<BoardObservation>*>& samples,
+                  const std::vector<Cell>& active, const std::vector<Cell>& hold,
+                  std::vector<BoardProbabilities>& out, std::vector<char>& ok) const {
+        constexpr int K = 6;
+        static const std::array<Cell, CellClassCount> order{
+            Cell::Empty, Cell::Garbage, Cell::S, Cell::Z, Cell::L, Cell::J, Cell::O, Cell::I, Cell::T};
+        static const std::string pieces = "IJLOSTZ";
+        const std::size_t n = samples.size();
+        out.assign(n, BoardProbabilities{});
+        ok.assign(n, 0);
+        std::vector<std::size_t> used;
+        for (std::size_t i = 0; i < n; ++i) if (samples[i] && !samples[i]->empty()) used.push_back(i);
+        if (used.empty()) return;
+        const std::size_t m = used.size();
+        std::vector<float> logits(m * K * 200 * CellClassCount);
+        std::vector<float> activeHot(m * 7, 0.0f), holdHot(m * 7, 0.0f), shortFlag(m, 0.0f);
+        for (std::size_t j = 0; j < m; ++j) {
+            const auto& list = *samples[used[j]];
+            for (int k = 0; k < K; ++k) {
+                const std::size_t pick = list.size() == 1 ? 0 : static_cast<std::size_t>(
+                    std::lround(static_cast<double>(k) * (list.size() - 1) / (K - 1)));
+                const auto& probabilities = list[pick].probabilities;
+                float* base = logits.data() + ((j * K + static_cast<std::size_t>(k)) * 200) * CellClassCount;
+                for (int cell = 0; cell < 200; ++cell) {
+                    for (int c = 0; c < CellClassCount; ++c) {
+                        base[cell * CellClassCount + c] = std::log(std::max(
+                            probabilities[probabilityIndex(cell, order[static_cast<std::size_t>(c)])], 1e-6f));
+                    }
+                }
+            }
+            const auto setHot = [&](Cell piece, float* hot) {
+                if (!isPiece(piece)) return;
+                const auto at = pieces.find(cellChar(piece));
+                if (at != std::string::npos) hot[at] = 1.0f;
+            };
+            setHot(active[used[j]], activeHot.data() + j * 7);
+            setHot(hold[used[j]], holdHot.data() + j * 7);
+        }
+        const std::array<int64_t, 4> logitsShape{static_cast<int64_t>(m), K, 200, CellClassCount};
+        const std::array<int64_t, 2> pieceShape{static_cast<int64_t>(m), 7};
+        const std::array<int64_t, 2> shortShape{static_cast<int64_t>(m), 1};
+        Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        std::array<Ort::Value, 4> inputs{
+            Ort::Value::CreateTensor<float>(memory, logits.data(), logits.size(), logitsShape.data(), logitsShape.size()),
+            Ort::Value::CreateTensor<float>(memory, activeHot.data(), activeHot.size(), pieceShape.data(), pieceShape.size()),
+            Ort::Value::CreateTensor<float>(memory, holdHot.data(), holdHot.size(), pieceShape.data(), pieceShape.size()),
+            Ort::Value::CreateTensor<float>(memory, shortFlag.data(), shortFlag.size(), shortShape.data(), shortShape.size())};
+        const char* inputNames[] = {"logits", "active", "hold", "short"};
+        const char* outputNames[] = {"board"};
+        try {
+            auto result = session_->Run(Ort::RunOptions{nullptr}, inputNames, inputs.data(), inputs.size(),
+                                        outputNames, 1);
+            const float* board = result.front().GetTensorData<float>();   // (m, 9, 20, 10) logits
+            for (std::size_t j = 0; j < m; ++j) {
+                const float* item = board + j * CellClassCount * 200;
+                auto& target = out[used[j]];
+                for (int cell = 0; cell < 200; ++cell) {
+                    double maxLogit = -1e30;
+                    for (int c = 0; c < CellClassCount; ++c) maxLogit = std::max<double>(maxLogit, item[c * 200 + cell]);
+                    std::array<double, CellClassCount> e{};
+                    double total = 0;
+                    for (int c = 0; c < CellClassCount; ++c) {
+                        e[static_cast<std::size_t>(c)] = std::exp(item[c * 200 + cell] - maxLogit);
+                        total += e[static_cast<std::size_t>(c)];
+                    }
+                    for (int c = 0; c < CellClassCount; ++c) {
+                        target[probabilityIndex(cell, order[static_cast<std::size_t>(c)])] =
+                            static_cast<float>(e[static_cast<std::size_t>(c)] / total);
+                    }
+                }
+                ok[used[j]] = 1;
+            }
+        } catch (const std::exception& error) {
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true)) std::cerr << "phase_reader_error=" << error.what() << '
+';
+        }
+    }
+
 private:
     static std::unique_ptr<PhaseReaderModel> create() {
         const char* path = std::getenv("TR_PHASE_READER_MODEL");
@@ -4812,15 +4893,27 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
         step.holdUsed = phases[i].holdUsed;
         step.queueManuallyFixed = phases[i].queueManuallyFixed;
         assignBoardObservation(step, averaged);
-#ifndef __EMSCRIPTEN__
-        if (const PhaseReaderModel* reader = PhaseReaderModel::instance();
-            reader && i < samples.size() && !samples[i].empty()) {
-            step.hasReaderEvidence = reader->read(samples[i], phases[i].active, phases[i].hold,
-                                                  step.readerProbabilities);
-        }
-#endif
         result.push_back(std::move(step));
     }
+#ifndef __EMSCRIPTEN__
+    if (const PhaseReaderModel* reader = PhaseReaderModel::instance(); reader && !result.empty()) {
+        std::vector<const std::vector<BoardObservation>*> requests(result.size(), nullptr);
+        std::vector<Cell> actives(result.size()), holds(result.size());
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            if (i < samples.size()) requests[i] = &samples[i];
+            actives[i] = phases[i].active;
+            holds[i] = phases[i].hold;
+        }
+        std::vector<BoardProbabilities> read;
+        std::vector<char> ok;
+        reader->readMany(requests, actives, holds, read, ok);
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            if (!ok[i]) continue;
+            result[i].readerProbabilities = read[i];
+            result[i].hasReaderEvidence = true;
+        }
+    }
+#endif
     // v58: the piece that spawned at GO is never in the NEXT window, so the
     // init phase has no active piece and the first transition could not
     // place anything; when that piece locked before the first queue slide
