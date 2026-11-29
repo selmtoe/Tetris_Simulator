@@ -28,7 +28,8 @@ APM（1分あたりに出した火力）は、attack.py で1手ごとの火力�
 - 1試合で覚えるのは割り算する前の数だけ（MoveTimes）。プレイヤーの値は分子どうし・分母どうしを足して割る
   （試合の長さで重み付けした平均）。全員の基準だけは、プレイヤーごとの値を 1 人 1 票で並べる。
 - 全員の基準（mix_baseline）: 数えた時間が 10 分以上の人（AI は除く）の、軸ごとの中央値と最高値（とその人）。
-  グラフは 0→中心、中央値→半径の半分、最高値→枠なので、中央値は正六角形になり、各軸の一番の人は枠に張り付く。
+  グラフは 0→中心、中央値→半径の半分、最高値→枠なので、中央値は正多角形になり、各軸の一番の人は枠に張り付く。
+  中央値は 10 分以上の人、最高値は 20 分以上の人から取る（20 分未満の人は枠を越えたら枠に張り付く）。
 """
 from __future__ import annotations
 
@@ -42,6 +43,7 @@ WAIT_SECONDS = 3.0              # これより長い1手は「待ち」として
 MIN_RELIABLE_PIECES = 200       # 数えた手がこれより少なければ参考値（画面では括弧付き）
 MIN_PIECES_PER_MATCH = 10       # 試合ごとの PPS はこれ以上数えた試合だけ
 MIN_RELIABLE_MINUTES = 10.0    # APM を数えた時間がこれより短ければ参考値
+TOP_MIN_MINUTES = 20.0         # 火力グラフの枠（各軸の最高値）を取る人の最低時間（2026-11-29 に決定）
 END_MOVES_IGNORED = 6           # 負けた側の最後のこの手数の食い違いは無視する
 CACHE_VERSION = 5
 MIX_AXES = ('lines', 'tetris', 'tspin', 'b2b', 'ren', 'pc')
@@ -349,7 +351,11 @@ def mix_baseline(per_player: dict[str, dict]) -> dict | None:
     if not rows:
         return None
     median = {axis: round(_quantile([mix[axis] for mix in rows.values()], 0.5), 3) for axis in MIX_AXES}
-    leaders = {axis: max(rows, key=lambda name: rows[name][axis]) for axis in MIX_AXES}
-    top = {axis: round(rows[leaders[axis]][axis], 3) for axis in MIX_AXES}
+    # 枠（最高値）は、少ない試合でたまたま高く出た値にならないよう、数えた時間が TOP_MIN_MINUTES 以上の人から選ぶ
+    eligible = {name: mix for name, mix in rows.items()
+                if (per_player[name].get('minutes') or 0) >= TOP_MIN_MINUTES} or rows
+    leaders = {axis: max(eligible, key=lambda name: eligible[name][axis]) for axis in MIX_AXES}
+    top = {axis: round(eligible[leaders[axis]][axis], 3) for axis in MIX_AXES}
     return {'median': median, 'top': top, 'topPlayers': leaders, 'players': len(rows),
-            'minMinutes': MIN_RELIABLE_MINUTES, 'excluded': sorted(BASELINE_EXCLUDED)}
+            'topPlayersPool': len(eligible), 'minMinutes': MIN_RELIABLE_MINUTES,
+            'topMinMinutes': TOP_MIN_MINUTES, 'excluded': sorted(BASELINE_EXCLUDED)}
