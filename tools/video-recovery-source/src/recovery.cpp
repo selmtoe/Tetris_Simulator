@@ -1262,6 +1262,10 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
             }
             // advance == 1: the first spawn. HOLD must already hold the piece here.
             if (!run.holdEvidenceReliable || !isPiece(run.observedHold)) break;
+            // v85c: when the range starts before the GO spawn, the GO piece is NEXT[0] of the seed
+            // and the ordinary decoder already spawns and holds it (main56 #33 P2: Z visible at
+            // the start, held at 0.38 s; v85b invented a hidden piece in front of it).
+            if (settings.openingPieceVisible || run.observedHold == seed.state.queue.front()) break;
             std::size_t evidence = 0;
             for (std::size_t evidenceRun = openingRun; evidenceRun < runs.size(); ++evidenceRun) {
                 const auto& nextRun = runs[evidenceRun];
