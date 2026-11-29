@@ -1247,11 +1247,21 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
         seed.state.hold == Cell::Empty &&
         !(std::getenv("TR_OPENING_HOLD_SEED_V85") &&
           std::string(std::getenv("TR_OPENING_HOLD_SEED_V85")) == "0")) {
+        // v85b: only the GO spawn itself. Any HOLD seen before NEXT first moves (even an
+        // untrusted one) belongs to the older rule above; and once NEXT has advanced, a HOLD
+        // that appears later is an ordinary swap, not the GO piece (main56 #11: S was held
+        // before the slide, then T swapped in at 0.39 s; v85 took T and every later phase broke,
+        // costing 45-190 s of repair per match).
         for (std::size_t openingRun = 1; openingRun < runs.size(); ++openingRun) {
             const auto& run = runs[openingRun];
             const int advance = exactQueueAdvance(seed.state.queue, run.queue);
             if (advance < 0 || advance > 1) break;
-            if (!run.holdEvidenceReliable || !isPiece(run.observedHold)) continue;
+            if (advance == 0) {
+                if (isPiece(run.observedHold)) break;
+                continue;
+            }
+            // advance == 1: the first spawn. HOLD must already hold the piece here.
+            if (!run.holdEvidenceReliable || !isPiece(run.observedHold)) break;
             std::size_t evidence = 0;
             for (std::size_t evidenceRun = openingRun; evidenceRun < runs.size(); ++evidenceRun) {
                 const auto& nextRun = runs[evidenceRun];
