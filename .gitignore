@@ -22,3 +22,4 @@ frozen/models/*/*.zip
 # PPT Lab ブラウザ版の書き出し（tools/build-lab.py が公開Lab 用に組み立てる。公開データは Lab リポジトリで持つ）
 tools/ppt-lab/webdata/
 tools/video-recovery-runtime/tools/
+test-clips/
