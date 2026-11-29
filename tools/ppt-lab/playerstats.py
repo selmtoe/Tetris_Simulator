@@ -20,6 +20,15 @@ APM（1分あたりに出した火力）は、attack.py で1手ごとの火力�
 - 火力のつじつまが試合の途中で合わない試合（解析が壊れている）は数えない。
   負けた側の最後の 6 手で起きた食い違いは、終了直前の解析の乱れなので無視する。
 - APM = 数えた試合の火力の合計 ÷ 数えた試合の時間の合計（分）。10 分未満なら参考値。
+
+火力の内訳（六角形のグラフ。2026-11-29 追加）: 1手の火力を次の 6 つに分けて、1分あたりで出す（足すと APM）。
+- lines: 2・3 段消しの基本火力（1・2） / tetris: 4 段消しの基本火力（4） / tspin: T-spin・Mini の基本火力
+- b2b: B2B の +1 / ren: REN の上乗せ / pc: パーフェクトクリアの 10
+  例: B2B 中のテトリスを 4REN 目で → tetris 4・b2b 1・ren 2。
+- 1試合で覚えるのは割り算する前の数だけ（MoveTimes）。プレイヤーの値は分子どうし・分母どうしを足して割る
+  （試合の長さで重み付けした平均）。全員の基準だけは、プレイヤーごとの値を 1 人 1 票で並べる。
+- 全員の基準（mix_baseline）: 数えた時間が 10 分以上の人（AI は除く）の、軸ごとの中央値と上位 5% の値。
+  グラフは 0→中心、中央値→半径の半分、上位 5%→枠（越えたら枠に張り付く）なので、中央値は正六角形になる。
 """
 from __future__ import annotations
 
@@ -34,23 +43,58 @@ MIN_RELIABLE_PIECES = 200       # 数えた手がこれより少なければ参�
 MIN_PIECES_PER_MATCH = 10       # 試合ごとの PPS はこれ以上数えた試合だけ
 MIN_RELIABLE_MINUTES = 10.0    # APM を数えた時間がこれより短ければ参考値
 END_MOVES_IGNORED = 6           # 負けた側の最後のこの手数の食い違いは無視する
-CACHE_VERSION = 3
+CACHE_VERSION = 5
+MIX_AXES = ('lines', 'tetris', 'tspin', 'b2b', 'ren', 'pc')
+BASELINE_EXCLUDED = {'AI BY AMZ'}   # 全員の基準に入れないプレイヤー（AI）。大文字・小文字は区別しない
+BASELINE_TOP = 0.95                 # 枠にする位置（上位 5%）
+
+
+def attack_mix(moves: list[dict]) -> dict:
+    """attack.py の手の一覧（score 済み）→ 6 軸の火力の合計。"""
+    import attack as attack_model
+    mix = dict.fromkeys(MIX_AXES, 0)
+    for move in moves:
+        attack = int(move.get('attack') or 0)
+        if not attack:
+            continue
+        kind = str(move.get('kind') or '')
+        if kind == 'PC':
+            mix['pc'] += attack
+            continue
+        lines = int(move.get('lines') or 0)
+        if kind.startswith('TSM'):
+            axis, base = 'tspin', attack_model.MINI_ATTACK[min(lines, 2)]
+        elif kind.startswith('TS'):
+            axis, base = 'tspin', attack_model.TSPIN_ATTACK[min(lines, 3)]
+        elif lines >= 4:
+            axis, base = 'tetris', attack_model.NORMAL_ATTACK[4]
+        else:
+            axis, base = 'lines', attack_model.NORMAL_ATTACK[lines]
+        b2b = 1 if move.get('b2bBonus') else 0
+        mix[axis] += base
+        mix['b2b'] += b2b
+        mix['ren'] += attack - base - b2b
+    return mix
 
 
 def attack_entry(labels: dict) -> dict:
-    """1試合ぶんの火力。{'attack': {'p1', 'p2'}, 'endMs': {...}, 'tailMs': {...}, 'events': [ms, ...]}。
-    計算できなければ空。tailMs は「最後から END_MOVES_IGNORED 手目」の時刻。"""
+    """1試合ぶんの火力の数。{'p1': {'attack', 'ms', 'mix'}, 'p2': {...}, 'bad': {...}}。計算できなければ空。
+
+    ms は試合開始からその人の最後の手が終わるまで。bad は「火力のつじつまが試合の途中で合わない」かどうかで、
+    負けた側の最後の END_MOVES_IGNORED 手は見ないため、負けた側ごとに先に決めておく
+    （'p1' = 1P が負けた場合、'p2' = 2P が負けた場合、'' = 勝敗が分からない場合）。"""
     try:
         import attack as attack_model
         result = attack_model.resolve_match(labels)
     except Exception:  # noqa: BLE001 - 壊れた解析結果でも PPS などは出したい
         return {}
     check = result['check']
-    out = {'attack': dict(check['sent']), 'endMs': {}, 'tailMs': {},
-           'events': [int(event['t']) for event in check.get('unexplainedEvents') or []]}
+    events = [int(event['t']) for event in check.get('unexplainedEvents') or []]
+    out: dict = {}
+    tails = {}
     for side in ('p1', 'p2'):
         moves = result[side]
-        out['tailMs'][side] = int(moves[-END_MOVES_IGNORED]['t']) if len(moves) >= END_MOVES_IGNORED else 0
+        tails[side] = int(moves[-END_MOVES_IGNORED]['t']) if len(moves) >= END_MOVES_IGNORED else 0
         end = 0
         for row in (labels.get(side) or []):
             if (isinstance(row, list) and len(row) > 7 and row[3] in attack_model.PLACED_ACTIONS
@@ -59,23 +103,41 @@ def attack_entry(labels: dict) -> dict:
                     end = max(end, int(row[1]))
                 except (TypeError, ValueError):
                     pass
-        out['endMs'][side] = end
+        out[side] = {'attack': int(check['sent'][side]), 'ms': end, 'mix': attack_mix(moves)}
+    out['bad'] = {'p1': any(t < tails['p1'] for t in events),
+                  'p2': any(t < tails['p2'] for t in events),
+                  '': any(t < min(tails['p1'], tails['p2']) for t in events)}
     return out
 
 
-def attack_contradicted(entry: dict, side: str, winner: str) -> bool:
-    """負けた側の最後の手より前に、火力のつじつまが合わないところがあるか。"""
-    tails = entry.get('tailMs') or {}
-    if winner in ('p1', 'p2'):
-        loser = 'p2' if winner == 'p1' else 'p1'
-        limit = tails.get(loser, 0)
-    else:
-        limit = min(tails.get('p1', 0), tails.get('p2', 0))
-    return any(t < limit for t in entry.get('events') or [])
+def pace_entry(labels: list) -> dict:
+    """1人ぶんの手の数と時間。n / ms: 置いた手すべて。cn / cms: PPS に数える手だけ。"""
+    moves = [row for row in labels if isinstance(row, list) and len(row) > 3 and row[3] == 'place']
+    out = {'n': 0, 'ms': 0, 'cn': 0, 'cms': 0}
+    for number, row in enumerate(moves):
+        try:
+            duration = max(0, int(row[1]) - int(row[0]))
+        except (TypeError, ValueError):
+            continue
+        out['n'] += 1
+        out['ms'] += duration
+        placement = row[7] if len(row) > 7 and isinstance(row[7], list) else []
+        try:
+            cleared = int(placement[4]) if len(placement) > 4 else 0
+        except (TypeError, ValueError):
+            cleared = 0
+        if number >= SKIP_OPENING_MOVES and cleared == 0 and duration <= WAIT_SECONDS * 1000:
+            out['cn'] += 1
+            out['cms'] += duration
+    return out
 
 
 class MoveTimes:
-    """autosave ごとの「1手の時間（ミリ秒）」をファイルにも残して使い回す。"""
+    """試合（autosave）ごとの「数」を覚えておき、解析結果が変わった試合だけ計算し直す。
+
+    1試合で覚えるのは、割り算する前の数だけ（手の数・その時間・火力・軸ごとの火力・試合時間）。
+    プレイヤーの PPS / APM は、全試合の分子どうし・分母どうしを足してから割る
+    （＝試合の長さで重み付けした平均）。重い計算（T-spin の判定など）は 1 試合 1 回だけ。"""
 
     def __init__(self, cache_file: Path | None):
         self.cache_file = cache_file
@@ -90,13 +152,14 @@ class MoveTimes:
                 try:
                     loaded = json.loads(self.cache_file.read_text(encoding='utf-8'))
                     if isinstance(loaded, dict):
-                        self._data = loaded
+                        self._data = {key: value for key, value in loaded.items()
+                                      if isinstance(value, dict) and value.get('v') == CACHE_VERSION}
                 except (OSError, json.JSONDecodeError):
                     pass
         return self._data
 
     def get(self, autosave: Path) -> dict | None:
-        """{'p1': [ms, ...], 'p2': [...]}。読めなければ None。"""
+        """{'p1': {'n','ms','cn','cms'}, 'p2': {...}, 'fire': attack_entry(...)}。読めなければ None。"""
         try:
             stamp = autosave.stat().st_mtime_ns
         except OSError:
@@ -110,29 +173,11 @@ class MoveTimes:
             payload = json.loads(autosave.read_text(encoding='utf-8-sig'))
         except (OSError, json.JSONDecodeError):
             return None
-        # p1 / p2: 置いた手すべての時間（ミリ秒）。p1Counted / p2Counted: PPS に数える手だけ
+        labels = payload.get('labels') or {}
         entry: dict = {'stamp': stamp, 'v': CACHE_VERSION}
         for side in ('p1', 'p2'):
-            labels = ((payload.get('labels') or {}).get(side)) or []
-            moves = [row for row in labels
-                     if isinstance(row, list) and len(row) > 3 and row[3] == 'place']
-            times, counted = [], []
-            for number, row in enumerate(moves):
-                try:
-                    duration = max(0, int(row[1]) - int(row[0]))
-                except (TypeError, ValueError):
-                    continue
-                times.append(duration)
-                placement = row[7] if len(row) > 7 and isinstance(row[7], list) else []
-                try:
-                    cleared = int(placement[4]) if len(placement) > 4 else 0
-                except (TypeError, ValueError):
-                    cleared = 0
-                if number >= SKIP_OPENING_MOVES and cleared == 0 and duration <= WAIT_SECONDS * 1000:
-                    counted.append(duration)
-            entry[side] = times
-            entry[side + 'Counted'] = counted
-        entry['attack'] = attack_entry(payload.get('labels') or {})
+            entry[side] = pace_entry(labels.get(side) or [])
+        entry['fire'] = attack_entry(labels)
         with self._lock:
             self._load()[key] = entry
             self._dirty = True
@@ -162,18 +207,20 @@ def _quantile(values: list[float], fraction: float) -> float:
     return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
 
 
-def pps_summary(per_match: list[list[float]], raw_per_match: list[list[float]]) -> dict:
-    """per_match: 試合ごとの「数える手」の時間（秒）。raw_per_match: 試合ごとの全手の時間（秒）。"""
-    pooled = [value for match in per_match for value in match]
-    raw = [value for match in raw_per_match for value in match]
-    match_values = [len(match) / sum(match) for match in per_match
-                    if len(match) >= MIN_PIECES_PER_MATCH and sum(match) > 0]
+def pps_summary(matches: list[dict]) -> dict:
+    """matches: 試合ごとの pace_entry。PPS = 数えた手の合計 ÷ 数えた時間の合計。"""
+    counted = sum(m['cn'] for m in matches)
+    counted_ms = sum(m['cms'] for m in matches)
+    raw = sum(m['n'] for m in matches)
+    raw_ms = sum(m['ms'] for m in matches)
+    match_values = [m['cn'] * 1000 / m['cms'] for m in matches
+                    if m['cn'] >= MIN_PIECES_PER_MATCH and m['cms'] > 0]
     return {
-        'value': round(len(pooled) / sum(pooled), 3) if sum(pooled) > 0 else None,
-        'raw': round(len(raw) / sum(raw), 3) if sum(raw) > 0 else None,
-        'pieces': len(pooled),
-        'allPieces': len(raw),
-        'reliable': len(pooled) >= MIN_RELIABLE_PIECES,
+        'value': round(counted * 1000 / counted_ms, 3) if counted_ms > 0 else None,
+        'raw': round(raw * 1000 / raw_ms, 3) if raw_ms > 0 else None,
+        'pieces': counted,
+        'allPieces': raw,
+        'reliable': counted >= MIN_RELIABLE_PIECES,
         'minPieces': MIN_RELIABLE_PIECES,
         'matches': len(match_values),
         'perMatch': {
@@ -184,17 +231,24 @@ def pps_summary(per_match: list[list[float]], raw_per_match: list[list[float]]) 
     }
 
 
-def apm_summary(attack: int, milliseconds: int, matches: int, excluded: int) -> dict:
-    minutes = milliseconds / 60000
+def apm_summary(fire: dict) -> dict:
+    """fire: {'attack', 'ms', 'matches', 'excluded', 'mix'} の合計。APM = 火力の合計 ÷ 時間の合計（分）。"""
+    minutes = fire['ms'] / 60000
     return {
-        'value': round(attack / minutes, 2) if minutes > 0 else None,
-        'attack': attack,
+        'value': round(fire['attack'] / minutes, 2) if minutes > 0 else None,
+        'attack': fire['attack'],
         'minutes': round(minutes, 1),
-        'matches': matches,
-        'excluded': excluded,
+        'matches': fire['matches'],
+        'excluded': fire['excluded'],
         'reliable': minutes >= MIN_RELIABLE_MINUTES,
         'minMinutes': MIN_RELIABLE_MINUTES,
+        # 1分あたりの火力の内訳（足すと APM）
+        'mix': {axis: round(fire['mix'][axis] / minutes, 3) for axis in MIX_AXES} if minutes > 0 else None,
     }
+
+
+def _empty_fire() -> dict:
+    return {'attack': 0, 'ms': 0, 'matches': 0, 'excluded': 0, 'mix': dict.fromkeys(MIX_AXES, 0)}
 
 
 def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
@@ -205,12 +259,11 @@ def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
     """
     totals = {'matches': 0, 'wins': 0, 'losses': 0, 'draws': 0, 'unknown': 0}
     opponents: dict[str, dict] = {}
-    own_times: list[list[float]] = []
-    own_raw: list[list[float]] = []
-    opponent_times: dict[str, list[list[float]]] = {}
-    own_by_opponent: dict[str, list[list[float]]] = {}
-    apm_total = {'attack': 0, 'ms': 0, 'matches': 0, 'excluded': 0}
-    apm_by_opponent: dict[str, dict] = {}
+    own_pace: list[dict] = []
+    pace_by_opponent: dict[str, list[dict]] = {}
+    opponent_pace: dict[str, list[dict]] = {}
+    fire_total = _empty_fire()
+    fire_by_opponent: dict[str, dict] = {}
     for item in sides:
         side = item['side']
         other = 'p2' if side == 'p1' else 'p1'
@@ -230,42 +283,42 @@ def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
         row['matches'] += 1
         row[result] += 1
         autosave = item.get('autosave')
-        times = move_times.get(Path(autosave)) if autosave else None
-        if times:
-            mine = [value / 1000 for value in times.get(side + 'Counted') or []]
-            theirs = [value / 1000 for value in times.get(other + 'Counted') or []]
-            all_mine = [value / 1000 for value in times.get(side) or []]
-            if all_mine:
-                own_raw.append(all_mine)
-                own_times.append(mine)
-                own_by_opponent.setdefault(opponent, []).append(mine)
-            if theirs:
-                opponent_times.setdefault(opponent, []).append(theirs)
-            fire = times.get('attack') or {}
-            if fire.get('attack') and fire.get('endMs', {}).get(side):
-                if attack_contradicted(fire, side, winner):
-                    apm_total['excluded'] += 1
-                else:
-                    for bucket in (apm_total, apm_by_opponent.setdefault(
-                            opponent, {'attack': 0, 'ms': 0, 'matches': 0, 'excluded': 0})):
-                        bucket['attack'] += int(fire['attack'][side])
-                        bucket['ms'] += int(fire['endMs'][side])
-                        bucket['matches'] += 1
+        numbers = move_times.get(Path(autosave)) if autosave else None
+        if not numbers:
+            continue
+        if numbers[side]['n']:
+            own_pace.append(numbers[side])
+            pace_by_opponent.setdefault(opponent, []).append(numbers[side])
+        if numbers[other]['n']:
+            opponent_pace.setdefault(opponent, []).append(numbers[other])
+        fire = numbers.get('fire') or {}
+        if not fire or not fire[side]['ms']:
+            continue
+        loser = other if winner == side else side if winner == other else ''
+        if fire['bad'][loser]:
+            fire_total['excluded'] += 1
+            continue
+        for bucket in (fire_total, fire_by_opponent.setdefault(opponent, _empty_fire())):
+            bucket['attack'] += fire[side]['attack']
+            bucket['ms'] += fire[side]['ms']
+            bucket['matches'] += 1
+            for axis in MIX_AXES:
+                bucket['mix'][axis] += fire[side]['mix'].get(axis, 0)
     move_times.flush()
-    own = pps_summary(own_times, own_raw)
+    own = pps_summary(own_pace)
 
-    def counted_pps(matches: list[list[float]]) -> float | None:
-        kept = [value for match in matches for value in match]
-        return round(len(kept) / sum(kept), 2) if kept and sum(kept) > 0 else None
+    def counted_pps(matches: list[dict]) -> float | None:
+        value = pps_summary(matches)['value'] if matches else None
+        return round(value, 2) if value else None
 
     rows = []
     for opponent, row in opponents.items():
         decided = row['wins'] + row['losses']
         row['winRate'] = round(row['wins'] / decided, 3) if decided else None
-        row['pps'] = counted_pps(own_by_opponent.get(opponent) or [])
-        row['opponentPps'] = counted_pps(opponent_times.get(opponent) or [])
-        fire = apm_by_opponent.get(opponent)
-        row['apm'] = round(fire['attack'] / (fire['ms'] / 60000), 2) if fire and fire['ms'] else None
+        row['pps'] = counted_pps(pace_by_opponent.get(opponent) or [])
+        row['opponentPps'] = counted_pps(opponent_pace.get(opponent) or [])
+        fire = fire_by_opponent.get(opponent)
+        row['apm'] = apm_summary(fire)['value'] if fire else None
         rows.append(row)
     rows.sort(key=lambda item: (-item['matches'], item['name']))
     decided = totals['wins'] + totals['losses']
@@ -285,6 +338,18 @@ def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
         elif winner in ('p1', 'p2'):
             entry['losses'] += 1
     openings = sorted(opening_counts.values(), key=lambda entry: (entry['name'] == '未登録', -entry['count']))
-    apm = apm_summary(apm_total['attack'], apm_total['ms'], apm_total['matches'], apm_total['excluded'])
-    return {'name': name, 'totals': totals, 'pps': own, 'apm': apm, 'opponents': rows,
+    return {'name': name, 'totals': totals, 'pps': own, 'apm': apm_summary(fire_total), 'opponents': rows,
             'openings': openings}
+
+
+def mix_baseline(per_player: dict[str, dict]) -> dict | None:
+    """per_player: 名前 → player_stats の apm。全員の基準（軸ごとの中央値と上位 5%）を返す。"""
+    rows = [apm['mix'] for name, apm in per_player.items()
+            if name.strip().upper() not in BASELINE_EXCLUDED and apm and apm.get('mix')
+            and (apm.get('minutes') or 0) >= MIN_RELIABLE_MINUTES]
+    if not rows:
+        return None
+    median = {axis: round(_quantile([row[axis] for row in rows], 0.5), 3) for axis in MIX_AXES}
+    top = {axis: round(_quantile([row[axis] for row in rows], BASELINE_TOP), 3) for axis in MIX_AXES}
+    return {'median': median, 'top': top, 'players': len(rows),
+            'minMinutes': MIN_RELIABLE_MINUTES, 'excluded': sorted(BASELINE_EXCLUDED)}

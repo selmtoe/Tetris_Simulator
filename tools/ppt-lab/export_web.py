@@ -160,6 +160,9 @@ def main() -> int:
     published = {video['id'] for video in videos}
     all_videos = store.videos
     store.videos = lambda: [video for video in all_videos() if video['id'] in published]
+    # 火力の内訳グラフの「全員の基準」も、ここで計算して各プレイヤーのファイルに入れておく
+    # （見る側では計算しない。PPS・APM・グラフの値はすべて書き出した値をそのまま出すだけ）
+    server.attack_baseline(wait=True)
     index = {}
     for name in sorted(players):
         stem = hashlib.sha1(name.encode('utf-8')).hexdigest()[:12]
