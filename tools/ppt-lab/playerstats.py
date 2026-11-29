@@ -12,6 +12,14 @@ PPS（1秒あたりに置いたミノ数）は、解析結果の1手ごとの時
 - PPS = 数えた手数 ÷ 数えた時間（全試合まとめて）。数えた手が 200 手未満なら参考値。
 - 試合の最後の手（勝敗が決まった後の時間を含む）と開始の合図は、もともと labels の
   place に入らないので数えない。
+
+APM（1分あたりに出した火力）は、attack.py で1手ごとの火力（B2B・REN・T-spin・パフェ込み）を出して数える
+（2026-11-29 追加）:
+- 火力は相殺に使った分も含めた、出した火力の合計。
+- 時間は試合開始から、その人の最後の手が終わるまで。
+- 火力のつじつまが試合の途中で合わない試合（解析が壊れている）は数えない。
+  負けた側の最後の 6 手で起きた食い違いは、終了直前の解析の乱れなので無視する。
+- APM = 数えた試合の火力の合計 ÷ 数えた試合の時間の合計（分）。10 分未満なら参考値。
 """
 from __future__ import annotations
 
@@ -24,7 +32,46 @@ SKIP_OPENING_MOVES = 30         # 試合の最初のこの手数は数えない
 WAIT_SECONDS = 3.0              # これより長い1手は「待ち」として数えない
 MIN_RELIABLE_PIECES = 200       # 数えた手がこれより少なければ参考値（画面では括弧付き）
 MIN_PIECES_PER_MATCH = 10       # 試合ごとの PPS はこれ以上数えた試合だけ
-CACHE_VERSION = 2
+MIN_RELIABLE_MINUTES = 10.0    # APM を数えた時間がこれより短ければ参考値
+END_MOVES_IGNORED = 6           # 負けた側の最後のこの手数の食い違いは無視する
+CACHE_VERSION = 3
+
+
+def attack_entry(labels: dict) -> dict:
+    """1試合ぶんの火力。{'attack': {'p1', 'p2'}, 'endMs': {...}, 'tailMs': {...}, 'events': [ms, ...]}。
+    計算できなければ空。tailMs は「最後から END_MOVES_IGNORED 手目」の時刻。"""
+    try:
+        import attack as attack_model
+        result = attack_model.resolve_match(labels)
+    except Exception:  # noqa: BLE001 - 壊れた解析結果でも PPS などは出したい
+        return {}
+    check = result['check']
+    out = {'attack': dict(check['sent']), 'endMs': {}, 'tailMs': {},
+           'events': [int(event['t']) for event in check.get('unexplainedEvents') or []]}
+    for side in ('p1', 'p2'):
+        moves = result[side]
+        out['tailMs'][side] = int(moves[-END_MOVES_IGNORED]['t']) if len(moves) >= END_MOVES_IGNORED else 0
+        end = 0
+        for row in (labels.get(side) or []):
+            if (isinstance(row, list) and len(row) > 7 and row[3] in attack_model.PLACED_ACTIONS
+                    and isinstance(row[7], list)):
+                try:
+                    end = max(end, int(row[1]))
+                except (TypeError, ValueError):
+                    pass
+        out['endMs'][side] = end
+    return out
+
+
+def attack_contradicted(entry: dict, side: str, winner: str) -> bool:
+    """負けた側の最後の手より前に、火力のつじつまが合わないところがあるか。"""
+    tails = entry.get('tailMs') or {}
+    if winner in ('p1', 'p2'):
+        loser = 'p2' if winner == 'p1' else 'p1'
+        limit = tails.get(loser, 0)
+    else:
+        limit = min(tails.get('p1', 0), tails.get('p2', 0))
+    return any(t < limit for t in entry.get('events') or [])
 
 
 class MoveTimes:
@@ -85,6 +132,7 @@ class MoveTimes:
                     counted.append(duration)
             entry[side] = times
             entry[side + 'Counted'] = counted
+        entry['attack'] = attack_entry(payload.get('labels') or {})
         with self._lock:
             self._load()[key] = entry
             self._dirty = True
@@ -136,6 +184,19 @@ def pps_summary(per_match: list[list[float]], raw_per_match: list[list[float]]) 
     }
 
 
+def apm_summary(attack: int, milliseconds: int, matches: int, excluded: int) -> dict:
+    minutes = milliseconds / 60000
+    return {
+        'value': round(attack / minutes, 2) if minutes > 0 else None,
+        'attack': attack,
+        'minutes': round(minutes, 1),
+        'matches': matches,
+        'excluded': excluded,
+        'reliable': minutes >= MIN_RELIABLE_MINUTES,
+        'minMinutes': MIN_RELIABLE_MINUTES,
+    }
+
+
 def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
     """sides: その人が出た試合の一覧。
 
@@ -148,6 +209,8 @@ def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
     own_raw: list[list[float]] = []
     opponent_times: dict[str, list[list[float]]] = {}
     own_by_opponent: dict[str, list[list[float]]] = {}
+    apm_total = {'attack': 0, 'ms': 0, 'matches': 0, 'excluded': 0}
+    apm_by_opponent: dict[str, dict] = {}
     for item in sides:
         side = item['side']
         other = 'p2' if side == 'p1' else 'p1'
@@ -178,6 +241,16 @@ def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
                 own_by_opponent.setdefault(opponent, []).append(mine)
             if theirs:
                 opponent_times.setdefault(opponent, []).append(theirs)
+            fire = times.get('attack') or {}
+            if fire.get('attack') and fire.get('endMs', {}).get(side):
+                if attack_contradicted(fire, side, winner):
+                    apm_total['excluded'] += 1
+                else:
+                    for bucket in (apm_total, apm_by_opponent.setdefault(
+                            opponent, {'attack': 0, 'ms': 0, 'matches': 0, 'excluded': 0})):
+                        bucket['attack'] += int(fire['attack'][side])
+                        bucket['ms'] += int(fire['endMs'][side])
+                        bucket['matches'] += 1
     move_times.flush()
     own = pps_summary(own_times, own_raw)
 
@@ -191,6 +264,8 @@ def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
         row['winRate'] = round(row['wins'] / decided, 3) if decided else None
         row['pps'] = counted_pps(own_by_opponent.get(opponent) or [])
         row['opponentPps'] = counted_pps(opponent_times.get(opponent) or [])
+        fire = apm_by_opponent.get(opponent)
+        row['apm'] = round(fire['attack'] / (fire['ms'] / 60000), 2) if fire and fire['ms'] else None
         rows.append(row)
     rows.sort(key=lambda item: (-item['matches'], item['name']))
     decided = totals['wins'] + totals['losses']
@@ -210,5 +285,6 @@ def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
         elif winner in ('p1', 'p2'):
             entry['losses'] += 1
     openings = sorted(opening_counts.values(), key=lambda entry: (entry['name'] == '未登録', -entry['count']))
-    return {'name': name, 'totals': totals, 'pps': own, 'opponents': rows,
+    apm = apm_summary(apm_total['attack'], apm_total['ms'], apm_total['matches'], apm_total['excluded'])
+    return {'name': name, 'totals': totals, 'pps': own, 'apm': apm, 'opponents': rows,
             'openings': openings}
