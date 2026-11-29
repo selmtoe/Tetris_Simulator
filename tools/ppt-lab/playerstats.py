@@ -27,8 +27,8 @@ APM（1分あたりに出した火力）は、attack.py で1手ごとの火力�
   例: B2B 中のテトリスを 4REN 目で → tetris 4・b2b 1・ren 2。
 - 1試合で覚えるのは割り算する前の数だけ（MoveTimes）。プレイヤーの値は分子どうし・分母どうしを足して割る
   （試合の長さで重み付けした平均）。全員の基準だけは、プレイヤーごとの値を 1 人 1 票で並べる。
-- 全員の基準（mix_baseline）: 数えた時間が 10 分以上の人（AI は除く）の、軸ごとの中央値と上位 5% の値。
-  グラフは 0→中心、中央値→半径の半分、上位 5%→枠（越えたら枠に張り付く）なので、中央値は正六角形になる。
+- 全員の基準（mix_baseline）: 数えた時間が 10 分以上の人（AI は除く）の、軸ごとの中央値と最高値（とその人）。
+  グラフは 0→中心、中央値→半径の半分、最高値→枠なので、中央値は正六角形になり、各軸の一番の人は枠に張り付く。
 """
 from __future__ import annotations
 
@@ -46,7 +46,6 @@ END_MOVES_IGNORED = 6           # 負けた側の最後のこの手数の食い�
 CACHE_VERSION = 5
 MIX_AXES = ('lines', 'tetris', 'tspin', 'b2b', 'ren', 'pc')
 BASELINE_EXCLUDED = {'AI BY AMZ'}   # 全員の基準に入れないプレイヤー（AI）。大文字・小文字は区別しない
-BASELINE_TOP = 0.95                 # 枠にする位置（上位 5%）
 
 
 def attack_mix(moves: list[dict]) -> dict:
@@ -343,13 +342,14 @@ def player_stats(name: str, sides: list[dict], move_times: MoveTimes) -> dict:
 
 
 def mix_baseline(per_player: dict[str, dict]) -> dict | None:
-    """per_player: 名前 → player_stats の apm。全員の基準（軸ごとの中央値と上位 5%）を返す。"""
-    rows = [apm['mix'] for name, apm in per_player.items()
+    """per_player: 名前 → player_stats の apm。全員の基準（軸ごとの中央値と最高値・その人）を返す。"""
+    rows = {name: apm['mix'] for name, apm in per_player.items()
             if name.strip().upper() not in BASELINE_EXCLUDED and apm and apm.get('mix')
-            and (apm.get('minutes') or 0) >= MIN_RELIABLE_MINUTES]
+            and (apm.get('minutes') or 0) >= MIN_RELIABLE_MINUTES}
     if not rows:
         return None
-    median = {axis: round(_quantile([row[axis] for row in rows], 0.5), 3) for axis in MIX_AXES}
-    top = {axis: round(_quantile([row[axis] for row in rows], BASELINE_TOP), 3) for axis in MIX_AXES}
-    return {'median': median, 'top': top, 'players': len(rows),
+    median = {axis: round(_quantile([mix[axis] for mix in rows.values()], 0.5), 3) for axis in MIX_AXES}
+    leaders = {axis: max(rows, key=lambda name: rows[name][axis]) for axis in MIX_AXES}
+    top = {axis: round(rows[leaders[axis]][axis], 3) for axis in MIX_AXES}
+    return {'median': median, 'top': top, 'topPlayers': leaders, 'players': len(rows),
             'minMinutes': MIN_RELIABLE_MINUTES, 'excluded': sorted(BASELINE_EXCLUDED)}
