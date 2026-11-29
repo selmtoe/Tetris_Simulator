@@ -318,6 +318,7 @@ def queue_consistency(player: str, phases):
     if seq is None:
         return out
     hold = None
+    held_once = False  # a HOLD was already learned in this match
     for j in range(2, len(phases)):
         piece = (phases[j].get("placement") or {}).get("piece") or ""
         h0, h1 = heads[j - 1], heads[j]
@@ -328,10 +329,16 @@ def queue_consistency(player: str, phases):
         if adv == 1 and piece == spawned:
             continue
         if adv == 1 and (hold is None or hold == piece):
-            hold = spawned
+            hold, held_once = spawned, True
             continue
         if adv == 2 and h0 < len(seq) and piece == seq[h0] and hold in (None, "-"):
-            hold = spawned
+            hold, held_once = spawned, True
+            continue
+        # The spawned mino locked and the next one was held as soon as it spawned, before the
+        # next phase began (both inside one transition). Only an empty HOLD advances NEXT by two,
+        # so this is accepted only for the match's first HOLD.
+        if adv == 2 and h0 < len(seq) and piece == spawned and hold in (None, "-") and not held_once:
+            hold, held_once = seq[h0], True
             continue
         out.append(Issue(player, j, float(phases[j].get("time", 0.0)), "QUEUE_SEQUENCE_INCONSISTENT",
                          f"placed={piece} spawned={spawned} hold={hold} next_advance={adv}"))
