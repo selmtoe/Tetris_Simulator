@@ -4828,8 +4828,7 @@ public:
             }
         } catch (const std::exception& error) {
             static std::atomic<bool> reported{false};
-            if (!reported.exchange(true)) std::cerr << "phase_reader_error=" << error.what() << '
-';
+            if (!reported.exchange(true)) std::cerr << "phase_reader_error=" << error.what() << '\n';
         }
     }
 
