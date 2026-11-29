@@ -1070,6 +1070,15 @@ dialog.lab-dialog h2 {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 配信日（YouTube に上がった日。無ければ登録日） */
+.ppt-tile-date {
+  display: block;
+  margin: 2px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
 .ppt-tile .lab-video-tags {
   min-height: 22px;
 }
@@ -1444,6 +1453,143 @@ html[data-readonly] .ppt-server-only { display: none !important; }
 .ppt-tag-group { margin: 0 0 6px; flex: 0 0 100%; width: 100%; }
 .ppt-tag-group-title { font-size: 13px; color: var(--text-muted); margin: 10px 0 6px; font-weight: 500; }
 .ppt-tag-kind-select { margin-left: 6px; }
+/* 「プレイヤー」の見出しは、左の三角を押すと開閉する（たたむと三角は右向き） */
+.ppt-tag-group-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    margin: 10px 0 6px;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-muted);
+    text-align: left;
+    cursor: pointer;
+}
+.ppt-tag-group-toggle:hover { color: var(--text-main); }
+.ppt-tag-group-toggle:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 3px; }
+.ppt-tag-group-twisty { width: 12px; height: 12px; flex: none; }
+.ppt-tag-group-body[hidden] { display: none; }
+
+/* プレイヤー名に自分で付けるタグ。アイコン（形と色）＋名前で表す */
+.ppt-player-tag-icon { width: 14px; height: 14px; flex: none; }
+.ppt-player-tag-group { margin: 12px 0 0; }
+.ppt-player-tag-group-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-main);
+}
+.ppt-player-tag-list { display: flex; flex-wrap: wrap; }
+
+/* プレイヤー名の下に出すタグの楕円（名前・統計の間に置く） */
+.ppt-player-tag-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 14px;
+}
+.ppt-player-tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 12px 3px 9px;
+    border-radius: 100px;
+    background: rgba(127, 127, 127, .12);
+    font-size: 13px;
+    line-height: 1.7;
+}
+
+/* タグを追加するダイアログ: 既にあるタグから選ぶ */
+.ppt-tag-existing-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.ppt-tag-existing {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px 4px 9px;
+    border: 1px solid var(--border-color);
+    border-radius: 100px;
+    background: var(--surface-color);
+    color: var(--text-main);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+.ppt-tag-existing:hover { border-color: var(--accent-color); }
+.ppt-tag-existing:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; }
+.ppt-tag-existing:disabled { opacity: .6; cursor: default; }
+.ppt-tag-separator { margin: 2px 0 14px; font-size: 12px; color: var(--text-muted); }
+
+/* タグを追加するダイアログ: アイコンの形（8種類）と色 */
+.ppt-shape-picker { display: flex; flex-wrap: wrap; gap: 8px; }
+.ppt-shape-button {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--surface-color);
+    color: var(--text-muted);
+    cursor: pointer;
+}
+.ppt-shape-button svg { width: 20px; height: 20px; }
+.ppt-shape-button:hover { border-color: var(--text-muted); }
+.ppt-shape-button[aria-pressed="true"] {
+    border-color: var(--accent-color);
+    background: color-mix(in srgb, var(--accent-color) 12%, var(--surface-color));
+}
+.ppt-shape-button:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; }
+/* 色はカラーピッカー（横に伸びないようにする） */
+#player-tag-color {
+    align-self: flex-start;
+    width: 88px;
+    min-width: 88px;
+    height: 38px;
+    padding: 2px;
+    border-radius: 8px;
+}
+.ppt-tag-preview { margin: 4px 0 0; }
+.ppt-tag-preview .ppt-player-tag-chip { font-size: 13px; }
+
+/* タグを編集するダイアログ */
+.ppt-tag-edit-rows { display: grid; gap: 8px; max-height: 50vh; overflow-y: auto; }
+.ppt-tag-edit-row {
+    display: grid;
+    grid-template-columns: 18px minmax(80px, 1fr) 110px 44px auto;
+    gap: 8px;
+    align-items: center;
+}
+.ppt-tag-edit-icon { display: inline-flex; align-items: center; }
+.ppt-tag-edit-row input[type="text"],
+.ppt-tag-edit-row select {
+    padding: 4px 8px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: var(--surface-color);
+    color: var(--text-main);
+    font: inherit;
+    font-size: 13px;
+}
+.ppt-tag-edit-row input[type="color"] {
+    width: 44px;
+    height: 30px;
+    padding: 0;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: none;
+}
+.ppt-tag-edit-remove { padding: 3px 10px; font-size: 12px; }
+
 
 /* プレイヤーの戦績（タグ画面でプレイヤーを1人だけ選んだとき）。左半分=数字、右半分=上に相手ごとの戦績（スクロール）、下に円グラフ */
 .ppt-player-panel { margin: 12px 0 18px; padding: 18px 20px; border-radius: 12px; border: 1px solid var(--border-color); background: var(--surface-color); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
@@ -1455,7 +1601,7 @@ html[data-readonly] .ppt-server-only { display: none !important; }
 .ppt-player-stat { padding: 14px 16px; border-radius: 10px; background: rgba(127, 127, 127, .08); }
 .ppt-player-stat span { display: block; font-size: 14px; color: var(--text-muted); }
 .ppt-player-stat strong { display: block; font-size: 30px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
-.ppt-player-right { display: flex; flex-direction: column; gap: 16px; height: 460px; min-width: 0; }
+.ppt-player-right { display: flex; flex-direction: column; gap: 16px; height: 580px; min-width: 0; }
 .ppt-player-versus { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .ppt-player-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 8px; }
 .ppt-player-table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
@@ -1469,6 +1615,20 @@ html[data-readonly] .ppt-server-only { display: none !important; }
 .ppt-player-legend { list-style: none; margin: 0; padding: 0; font-size: 14px; display: grid; gap: 4px; }
 .ppt-player-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
 .ppt-player-empty { font-size: 14px; color: var(--text-muted); margin: 0; }
+.ppt-player-charts { flex: 0 0 auto; display: flex; gap: 20px; align-items: flex-start; justify-content: flex-start; min-width: 0; }
+.ppt-player-charts > .ppt-player-templates { flex: 0 1 auto; min-width: 0; }
+.ppt-player-charts .ppt-player-pie { flex-direction: column; align-items: flex-start; gap: 8px; }
+.ppt-player-charts .ppt-player-pie svg { width: 110px; height: 110px; }
+.ppt-player-charts .ppt-player-legend { font-size: 13px; }
+.ppt-player-attack { flex: 0 0 auto; }
+.ppt-attack-hex { width: 220px; height: 188px; display: block; overflow: visible; }
+.ppt-attack-hex text { letter-spacing: 0; }
+.ppt-attack-frame { fill: rgba(127, 127, 127, .08); stroke: #8a8a8a; stroke-width: 2; }
+.ppt-attack-spoke { stroke: #9a9a9a; stroke-width: 1.2; }
+.ppt-attack-average { fill: none; stroke: #6f6f6f; stroke-width: 1.8; stroke-dasharray: 5 4; }
+.ppt-attack-player { fill: color-mix(in srgb, var(--accent-color) 30%, transparent); stroke: var(--accent-color); stroke-width: 2.5; stroke-linejoin: round; }
+.ppt-attack-dot { fill: var(--accent-color); }
+.ppt-attack-label { font-size: 14px; fill: var(--text-main); font-weight: 600; }
 
 /* ===== スマホ（幅 760px 以下）だけの配置。このファイルの最後に置く（前の指定に勝つため）。PC の見た目は変えない ===== */
 @media (max-width: 760px) {
@@ -1500,7 +1660,7 @@ html[data-readonly] .ppt-server-only { display: none !important; }
   .ppt-player-stats { gap: 8px; }
   .ppt-player-stat { padding: 10px 12px; }
   .ppt-player-stat strong { font-size: 22px; white-space: nowrap; }
-  .ppt-player-right { gap: 12px; }
+  .ppt-player-right { gap: 12px; height: auto; }
   .ppt-player-versus { height: 260px; }
   .ppt-player-table { font-size: 13px; }
   .ppt-player-table th, .ppt-player-table td { padding: 6px 8px; }
@@ -1509,6 +1669,11 @@ html[data-readonly] .ppt-server-only { display: none !important; }
   .ppt-player-pie { gap: 12px; }
   .ppt-player-pie svg { width: 110px; height: 110px; }
   .ppt-player-legend { font-size: 12px; }
+  .ppt-player-charts { flex-direction: column; align-items: stretch; }
+  .ppt-player-charts .ppt-player-pie { flex-direction: row; align-items: center; gap: 12px; }
+  .ppt-player-charts .ppt-player-pie svg { width: 100px; height: 100px; }
+  .ppt-player-attack { align-self: center; }
+  .ppt-attack-hex { width: 240px; height: 205px; }
 
   /* テト譜: 2列に並べる。登録ボタンは小さく */
   .ppt-grid-tetofu { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 10px; }

@@ -9,6 +9,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -49,6 +50,23 @@ CREATE TABLE IF NOT EXISTS tag_links (
     PRIMARY KEY (tag, target)
 );
 CREATE INDEX IF NOT EXISTS tag_links_target ON tag_links(target);
+-- プレイヤー名に自分で付けるタグ（「強い」「知り合い」など）。
+-- 配信者・プレイヤーの自動タグ（tags / tag_links と manifest から作る青・赤のタグ）とは
+-- 別の名前空間として持つ。同じ文字列でも混ぜない。
+CREATE TABLE IF NOT EXISTS player_tags (
+    name       TEXT NOT NULL,
+    tag        TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (name, tag)
+);
+-- 自分で付けるタグの見た目（アイコンの形と色）。タグ名ごとに1つ。
+CREATE TABLE IF NOT EXISTS player_tag_defs (
+    tag        TEXT PRIMARY KEY,
+    shape      TEXT NOT NULL DEFAULT 'tag',
+    color      TEXT NOT NULL DEFAULT '#5f7375',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS name_memory (
     fingerprint TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -90,9 +108,25 @@ TAG_KINDS = ('free', 'opening', 'midgame')
 
 VIDEO_STATUSES = ('queued', 'analyzing', 'needs-names', 'ready', 'failed')
 
+# 自分で付けるタグのアイコン（形）と色。形は決まったものだけ、色は #rrggbb。
+PLAYER_TAG_SHAPES = ('star', 'heart', 'crown', 'flag', 'person', 'tag', 'circle', 'bolt')
+PLAYER_TAG_DEFAULT_SHAPE = 'tag'
+PLAYER_TAG_DEFAULT_COLOR = '#5f7375'
+PLAYER_TAG_COLOR_RE = re.compile(r'^#[0-9a-f]{6}$')
+
 
 def now() -> str:
     return dt.datetime.now().isoformat(timespec='seconds')
+
+
+def _tag_shape(value: str) -> str:
+    text = str(value or '').strip()
+    return text if text in PLAYER_TAG_SHAPES else PLAYER_TAG_DEFAULT_SHAPE
+
+
+def _tag_color(value: str) -> str:
+    text = str(value or '').strip().lower()
+    return text if PLAYER_TAG_COLOR_RE.match(text) else PLAYER_TAG_DEFAULT_COLOR
 
 
 def _name_key(value: str) -> str:
@@ -505,6 +539,8 @@ class Store:
             db.execute('DELETE FROM tag_links WHERE tag=? AND EXISTS '
                        '(SELECT 1 FROM tag_links t2 WHERE t2.tag=? AND t2.target=tag_links.target)', (old, new))
             db.execute('DELETE FROM tags WHERE name=?', (old,))
+            # 自分で付けたプレイヤーのタグも、新しい名前へ移す
+            self._move_player_tags(db, old, new)
         return int(changed or 0)
 
     def remove_tag_link(self, target: str, name: str) -> None:
@@ -517,6 +553,111 @@ class Store:
             removed = db.execute("DELETE FROM tags WHERE manual=0 AND kind='free' "
                                  "AND name NOT IN (SELECT DISTINCT tag FROM tag_links)").rowcount
         return int(removed or 0)
+
+    # ---- プレイヤー名のタグ（自分で付けるタグ）-----------------------------
+    # 「たわ」に「強い」「知り合い」を付ける、のような使い方をする。
+    # 配信者・プレイヤーの自動タグ（tags / tag_links・manifest から作る）とは
+    # 別の表に置き、同じ文字列でも混ぜない。
+    # タグ名ごとの見た目（アイコンの形・色）は player_tag_defs に持つ。
+    def player_tag_defs(self) -> list[dict]:
+        """タグ名 → 見た目（アイコンの形・色）。"""
+        with self.connect() as db:
+            rows = db.execute('SELECT tag, shape, color FROM player_tag_defs ORDER BY tag').fetchall()
+        return [{'tag': row['tag'], 'shape': row['shape'] or PLAYER_TAG_DEFAULT_SHAPE,
+                 'color': row['color'] or PLAYER_TAG_DEFAULT_COLOR} for row in rows]
+
+    def player_tags(self) -> list[dict]:
+        """{name, tag, shape, color} の一覧（画面は名前ごとにまとめて使う）。"""
+        with self.connect() as db:
+            rows = db.execute(
+                'SELECT l.name AS name, l.tag AS tag, '
+                'COALESCE(d.shape, ?) AS shape, COALESCE(d.color, ?) AS color '
+                'FROM player_tags l LEFT JOIN player_tag_defs d ON d.tag = l.tag '
+                'ORDER BY l.name, l.tag',
+                (PLAYER_TAG_DEFAULT_SHAPE, PLAYER_TAG_DEFAULT_COLOR)).fetchall()
+        return [{'name': row['name'], 'tag': row['tag'], 'shape': row['shape'], 'color': row['color']}
+                for row in rows]
+
+    def player_tags_for(self, name: str) -> list[str]:
+        with self.connect() as db:
+            rows = db.execute('SELECT tag FROM player_tags WHERE name=? ORDER BY tag',
+                              (str(name or ''),)).fetchall()
+        return [row['tag'] for row in rows]
+
+    def add_player_tag(self, name: str, tag: str, shape: str = PLAYER_TAG_DEFAULT_SHAPE,
+                       color: str = PLAYER_TAG_DEFAULT_COLOR) -> list[str]:
+        name = (name or '').strip()
+        tag = (tag or '').strip()
+        if not name:
+            raise ValueError('プレイヤー名がありません')
+        if not tag:
+            raise ValueError('タグ名を入力してください')
+        if len(name) > 80:
+            raise ValueError('プレイヤー名は80文字までです')
+        if len(tag) > 40:
+            raise ValueError('タグ名は40文字までです')
+        shape = _tag_shape(shape)
+        color = _tag_color(color)
+        with self.connect() as db:
+            # 同じ名前のタグが既にあれば、その見た目をそのまま使う（あとから「タグを編集」で変えられる）
+            db.execute('INSERT OR IGNORE INTO player_tag_defs(tag,shape,color,created_at,updated_at) '
+                       'VALUES(?,?,?,?,?)', (tag, shape, color, now(), now()))
+            db.execute('INSERT OR IGNORE INTO player_tags(name,tag,created_at) VALUES(?,?,?)',
+                       (name, tag, now()))
+        return self.player_tags_for(name)
+
+    def update_player_tag(self, tag: str, name: str, shape: str, color: str) -> None:
+        """タグの名前・アイコン・色を変える（付いている全員に効く）。"""
+        tag = (tag or '').strip()
+        name = (name or '').strip()
+        if not tag:
+            raise ValueError('タグがありません')
+        if not name:
+            raise ValueError('タグ名を入力してください')
+        if len(name) > 40:
+            raise ValueError('タグ名は40文字までです')
+        shape = _tag_shape(shape)
+        color = _tag_color(color)
+        with self.connect() as db:
+            row = db.execute('SELECT tag FROM player_tag_defs WHERE tag=?', (tag,)).fetchone()
+            linked = db.execute('SELECT 1 FROM player_tags WHERE tag=? LIMIT 1', (tag,)).fetchone()
+            if not row and not linked:
+                raise ValueError('タグが見つかりません')
+            if name != tag and db.execute('SELECT 1 FROM player_tag_defs WHERE tag=?',
+                                          (name,)).fetchone():
+                raise ValueError('同じ名前のタグがあります')
+            if row:
+                db.execute('UPDATE player_tag_defs SET tag=?, shape=?, color=?, updated_at=? WHERE tag=?',
+                           (name, shape, color, now(), tag))
+            else:
+                # 見た目を持っていなかった古いタグにも、ここで覚えさせる
+                db.execute('INSERT INTO player_tag_defs(tag,shape,color,created_at,updated_at) '
+                           'VALUES(?,?,?,?,?)', (name, shape, color, now(), now()))
+            if name != tag:
+                db.execute('UPDATE OR IGNORE player_tags SET tag=? WHERE tag=?', (name, tag))
+                # 同じ人が両方の名前を持っていたときは、古い方を消す
+                db.execute('DELETE FROM player_tags WHERE tag=?', (tag,))
+
+    def remove_player_tag(self, name: str, tag: str) -> list[str]:
+        name = (name or '').strip()
+        tag = (tag or '').strip()
+        if not name or not tag:
+            raise ValueError('プレイヤー名とタグ名がありません')
+        with self.connect() as db:
+            db.execute('DELETE FROM player_tags WHERE name=? AND tag=?', (name, tag))
+            # 誰も付けていないタグは、見た目ごと消す
+            db.execute('DELETE FROM player_tag_defs WHERE tag=? AND NOT EXISTS '
+                       '(SELECT 1 FROM player_tags WHERE tag=?)', (tag, tag))
+        return self.player_tags_for(name)
+
+    def _move_player_tags(self, db, old: str, new: str) -> None:
+        """名前を付け替えたときに、付けてあるタグも一緒に移す（統合にも使う）。"""
+        if not old or not new or old == new:
+            return
+        db.execute('UPDATE OR IGNORE player_tags SET name=? WHERE name=?', (new, old))
+        db.execute('DELETE FROM player_tags WHERE name=? AND EXISTS '
+                   '(SELECT 1 FROM player_tags p2 WHERE p2.name=? AND p2.tag=player_tags.tag)',
+                   (old, new))
 
     def set_tags(self, target: str, names: list[str]) -> list[str]:
         clean = []

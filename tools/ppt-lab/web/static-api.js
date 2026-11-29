@@ -117,6 +117,113 @@
         return [...counts.values()].sort((a, b) => a.name.localeCompare(b.name, 'ja'));
     }
 
+    // ---- プレイヤー名に付けるタグ（このブラウザの localStorage）----------------
+    // 「たわ」に「強い」「知り合い」を付ける、のような使い方をする。
+    // 配信者・プレイヤーの自動タグ（data/tags.json と動画の players）とは別に持つ。
+    // タグ名ごとの見た目（アイコンの形・色）も、名前ごとに1つだけ持つ。
+    // localStorage は無い・壊れている・書き込めないことがあるので、必ず try/catch で囲む。
+    const PLAYER_TAGS_KEY = 'ppt-lab-viewer-player-tags';
+    const PLAYER_TAG_SHAPES = ['star', 'heart', 'crown', 'flag', 'person', 'tag', 'circle', 'bolt'];
+    const PLAYER_TAG_DEFAULT_SHAPE = 'tag';
+    const PLAYER_TAG_DEFAULT_COLOR = '#5f7375';
+    function cleanShape(value) {
+        return PLAYER_TAG_SHAPES.includes(String(value || '')) ? String(value) : PLAYER_TAG_DEFAULT_SHAPE;
+    }
+    function cleanColor(value) {
+        const text = String(value || '').trim().toLowerCase();
+        return /^#[0-9a-f]{6}$/.test(text) ? text : PLAYER_TAG_DEFAULT_COLOR;
+    }
+    function emptyPlayerTags() {
+        return { defs: {}, links: {} };
+    }
+    function pushLink(state, name, tags) {
+        const list = (Array.isArray(tags) ? tags : []).map(tag => String(tag).trim()).filter(Boolean);
+        const unique = [...new Set(list)];
+        if (!name || !unique.length) return;
+        state.links[name] = unique;
+        unique.forEach(tag => { if (!state.defs[tag]) state.defs[tag] = { shape: PLAYER_TAG_DEFAULT_SHAPE, color: PLAYER_TAG_DEFAULT_COLOR }; });
+    }
+    function readPlayerTags() {
+        const state = emptyPlayerTags();
+        try {
+            const raw = localStorage.getItem(PLAYER_TAGS_KEY);
+            const saved = raw ? JSON.parse(raw) : null;
+            if (!saved || typeof saved !== 'object') return state;
+            // 新形式 {defs, links}
+            if (saved.defs || saved.links) {
+                Object.entries(saved.defs || {}).forEach(([tag, info]) => {
+                    const name = String(tag || '').trim();
+                    if (!name) return;
+                    state.defs[name] = {
+                        shape: cleanShape(info && info.shape),
+                        color: cleanColor(info && info.color)
+                    };
+                });
+                Object.entries(saved.links || {}).forEach(([name, tags]) => pushLink(state, name, tags));
+                return state;
+            }
+            // 旧形式 {名前: [タグ]}
+            Object.entries(saved).forEach(([name, tags]) => pushLink(state, name, tags));
+            return state;
+        } catch (error) {
+            return emptyPlayerTags();   // 読めなくても画面は出す（タグが無いだけ）
+        }
+    }
+    function writePlayerTags(state) {
+        try {
+            localStorage.setItem(PLAYER_TAGS_KEY, JSON.stringify(state));
+            return true;
+        } catch (error) {
+            return false;        // プライベートモードなどで保存できない
+        }
+    }
+    function playerTagRows(state) {
+        const tags = [];
+        Object.keys(state.links).sort((a, b) => a.localeCompare(b, 'ja')).forEach(name => {
+            state.links[name].forEach(tag => {
+                const def = state.defs[tag] || { shape: PLAYER_TAG_DEFAULT_SHAPE, color: PLAYER_TAG_DEFAULT_COLOR };
+                tags.push({ name, tag, shape: def.shape, color: def.color });
+            });
+        });
+        return tags;
+    }
+    function playerTagDefs(state) {
+        return Object.keys(state.defs).sort((a, b) => a.localeCompare(b, 'ja'))
+            .map(tag => ({ tag, shape: state.defs[tag].shape, color: state.defs[tag].color }));
+    }
+    function tagUsed(state, tag) {
+        return Object.values(state.links).some(tags => tags.includes(tag));
+    }
+    // バックアップから取り込む（新形式・旧形式のどちらでもよい）
+    function mergePlayerTags(target, payload) {
+        if (!payload || typeof payload !== 'object') return target;
+        if (Array.isArray(payload)) {
+            payload.forEach(item => {
+                if (!item) return;
+                const name = String(item.name || '').trim();
+                const tag = String(item.tag || '').trim();
+                if (!name || !tag) return;
+                if (!target.defs[tag]) {
+                    target.defs[tag] = { shape: cleanShape(item.shape), color: cleanColor(item.color) };
+                }
+                pushLink(target, name, [...(target.links[name] || []), tag]);
+            });
+            return target;
+        }
+        if (payload.defs || payload.links) {
+            Object.entries(payload.defs || {}).forEach(([tag, info]) => {
+                const name = String(tag || '').trim();
+                if (!name || target.defs[name]) return;
+                target.defs[name] = { shape: cleanShape(info && info.shape), color: cleanColor(info && info.color) };
+            });
+            Object.entries(payload.links || {}).forEach(([name, tags]) => pushLink(target, name, tags));
+            return target;
+        }
+        // 旧形式 {名前: [タグ]}
+        Object.entries(payload).forEach(([name, tags]) => pushLink(target, name, tags));
+        return target;
+    }
+
     // ---- 設定（表示の項目だけ・localStorage）----------------------------------
     function savedSettings() {
         try { return JSON.parse(localStorage.getItem('ppt-lab-viewer-settings') || '{}'); } catch (error) { return {}; }
@@ -153,6 +260,10 @@
                 return json(await data('players/' + stem + '-' + period + '.json'));
             }
             if (path === '/api/tags') return json({ tags: await tagList() });
+            if (path === '/api/player-tags') {
+                const tagsState = readPlayerTags();
+                return json({ playerTags: playerTagRows(tagsState), tagDefs: playerTagDefs(tagsState) });
+            }
             if (path === '/api/tetofu') {
                 const items = await Promise.all(local.tetofu.map(resolveTetofu));
                 return json({ tetofu: items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))) });
@@ -214,6 +325,59 @@
             await saveLocal();
             return json({ tags: [...base, ...tags] });
         }
+        // プレイヤー名に付けるタグ（このブラウザだけ・localStorage）
+        if (path === '/api/player-tags' && (method === 'POST' || method === 'DELETE')) {
+            const name = String(body.name || '').trim();
+            const tag = String(body.tag || '').trim();
+            if (!name) return json({ error: 'プレイヤー名がありません' }, 400);
+            if (name.length > 80) return json({ error: 'プレイヤー名は80文字までです' }, 400);
+            if (!tag) return json({ error: 'タグ名を入力してください' }, 400);
+            if (tag.length > 40) return json({ error: 'タグ名は40文字までです' }, 400);
+            const tagsState = readPlayerTags();
+            if (method === 'POST') {
+                if (!tagsState.defs[tag]) {
+                    tagsState.defs[tag] = {
+                        shape: cleanShape(body.shape),
+                        color: cleanColor(body.color)
+                    };
+                }
+                pushLink(tagsState, name, [...(tagsState.links[name] || []), tag]);
+            } else {
+                tagsState.links[name] = (tagsState.links[name] || []).filter(item => item !== tag);
+                if (!tagsState.links[name].length) delete tagsState.links[name];
+                if (!tagUsed(tagsState, tag)) delete tagsState.defs[tag];
+            }
+            if (!writePlayerTags(tagsState)) {
+                return json({ error: 'このブラウザには保存できません（プライベートモードなど）' }, 500);
+            }
+            return json({ name, tags: tagsState.links[name] || [] });
+        }
+        if (method === 'POST' && path === '/api/player-tags/edit') {
+            const tag = String(body.tag || '').trim();
+            const next = String(body.name || '').trim();
+            if (!tag) return json({ error: 'タグがありません' }, 400);
+            if (!next) return json({ error: 'タグ名を入力してください' }, 400);
+            if (next.length > 40) return json({ error: 'タグ名は40文字までです' }, 400);
+            const tagsState = readPlayerTags();
+            if (!tagsState.defs[tag] && !tagUsed(tagsState, tag)) {
+                return json({ error: 'タグが見つかりません' }, 404);
+            }
+            if (next !== tag && tagsState.defs[next]) return json({ error: '同じ名前のタグがあります' }, 400);
+            const before = tagsState.defs[tag] || { shape: PLAYER_TAG_DEFAULT_SHAPE, color: PLAYER_TAG_DEFAULT_COLOR };
+            const shape = cleanShape(body.shape === undefined ? before.shape : body.shape);
+            const color = cleanColor(body.color === undefined ? before.color : body.color);
+            delete tagsState.defs[tag];
+            tagsState.defs[next] = { shape, color };
+            if (next !== tag) {
+                Object.keys(tagsState.links).forEach(name => {
+                    tagsState.links[name] = [...new Set(tagsState.links[name].map(item => item === tag ? next : item))];
+                });
+            }
+            if (!writePlayerTags(tagsState)) {
+                return json({ error: 'このブラウザには保存できません（プライベートモードなど）' }, 500);
+            }
+            return json({ ok: true });
+        }
         if (method === 'POST' && path === '/api/tags') {
             const name = String(body.name || '').trim();
             if (!name) return json({ error: 'タグ名を入力してください' }, 400);
@@ -271,6 +435,7 @@
             await loadLocal();
             return { format: 'ppt-lab-viewer/v1', exportedAt: new Date().toISOString(),
                      tetofu: local.tetofu, tags: local.tags, links: local.links,
+                     playerTags: readPlayerTags(),
                      settings: savedSettings() };
         },
         async importData(payload, replace) {
@@ -283,6 +448,10 @@
             Object.entries(payload.links || {}).forEach(([target, tags]) => {
                 local.links[target] = [...new Set([...(local.links[target] || []), ...tags])];
             });
+            // プレイヤー名のタグ（localStorage）。新形式・旧形式のどちらでも取り込む
+            const nextPlayerTags = replace ? emptyPlayerTags() : readPlayerTags();
+            mergePlayerTags(nextPlayerTags, payload.playerTags);
+            writePlayerTags(nextPlayerTags);
             await saveLocal();
             if (payload.settings) {
                 try { localStorage.setItem('ppt-lab-viewer-settings', JSON.stringify(payload.settings)); } catch (error) { /* 無視 */ }
@@ -300,6 +469,7 @@
         },
         async clear() {
             local = EMPTY();
+            writePlayerTags(emptyPlayerTags());
             await saveLocal();
         }
     };

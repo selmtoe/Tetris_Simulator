@@ -149,7 +149,7 @@ STARTED_AT = time.time()
 
 sys.path.insert(0, str(APP_ROOT))
 from store import Store  # noqa: E402
-from playerstats import MoveTimes, player_stats  # noqa: E402
+from playerstats import MoveTimes, mix_baseline, player_stats  # noqa: E402
 from boarddrift import DriftCache, recovered_file  # noqa: E402
 from openings import OpeningCache, key_of as opening_key_of, PIECES as OPENING_PIECES  # noqa: E402
 import models_registry  # noqa: E402
@@ -716,7 +716,10 @@ def _group_display_name(group: dict) -> str:
     """
     def clean(text: str) -> str:
         text = str(text or '').strip()
-        # 「???」「?????」のような OCR 失敗の残骸は名前として扱わない。
+        # 「?????」のような OCR 失敗の残骸は名前として扱わない。
+        # ただし「???」はその名前のプレイヤーが実在する（画面にもそう出る）ので名前として扱う。
+        if text == '???':
+            return text
         return '' if text.strip('?？ ') == '' else text
 
     variants = {clean(item.get('text')) for item in group.get('variants') or []}
@@ -827,7 +830,7 @@ def video_players(manifest: str, video_id: str = '') -> list[str]:
     # 作り直すのは解析結果が変わったときと、名前を保存・変更したとき（forget_video_players）だけ。
     # 1本の名前を登録するたびに全動画を作り直すと、保存のたびに数秒〜数十秒固まる。
     # 名前の記憶の版も入れる（改名・統合したら作り直す）
-    signature = 'image-groups-v2|' + _name_signature()
+    signature = 'image-groups-v3|' + _name_signature()
     cached = _PLAYER_CACHE.get(manifest)
     if cached and cached[0] == (stamp, signature):
         return cached[1]
@@ -1493,10 +1496,10 @@ def start_publish() -> dict:
     return dict(PUBLISH)
 
 
-def player_page(name: str, period: str = 'all') -> dict:
-    """プレイヤーのタグ1つぶんの集計。名前は動画のタグと同じ「名前確認の組」の名前で数える。"""
+def _collect_sides(period: str = 'all', only: str | None = None) -> tuple[dict[str, list[dict]], str]:
+    """プレイヤー名 → その人が出た試合の一覧（player_stats に渡す形）。only を指定すればその人だけ。"""
     assert STORE is not None and REVIEW is not None
-    sides: list[dict] = []
+    by_name: dict[str, list[dict]] = {}
     signature = _name_signature()
     changed = False
     opening_names = STORE.opening_names()
@@ -1514,7 +1517,7 @@ def player_page(name: str, period: str = 'all') -> dict:
         for index, p1, p2, winner, autosave in rows:
             names = {'p1': p1, 'p2': p2}
             for side, other in (('p1', 'p2'), ('p2', 'p1')):
-                if names[side] != name:
+                if not names[side] or (only is not None and names[side] != only):
                     continue
                 opening_key = ((openings_by_match.get(int(index)) or {}).get(side) or {}).get('key')
                 entry = {'videoId': video['id'], 'videoTitle': video.get('title') or '',
@@ -1522,10 +1525,55 @@ def player_page(name: str, period: str = 'all') -> dict:
                          'winner': winner, 'autosave': autosave}
                 if opening_key:
                     entry['opening'] = opening_names.get(opening_key, '')
-                sides.append(entry)
+                by_name.setdefault(names[side], []).append(entry)
     if changed:
         _save_match_summary()
+    return by_name, since
+
+
+# 火力の内訳グラフの「全員の基準」（中央値と最高値）。全プレイヤー・全期間で 1 つ。
+# 試合ごとの数（MoveTimes）が揃っていれば足し算だけなので軽い。データが変わったら作り直す。
+_BASELINE = {'key': None, 'value': None}
+_BASELINE_LOCK = threading.Lock()
+
+
+def _baseline_key() -> tuple:
+    videos = STORE.videos() if STORE is not None else []
+    return (_name_signature(),) + tuple(sorted((str(v['id']), str(v.get('status') or ''),
+                                               str(v.get('matchCount') or '')) for v in videos))
+
+
+def attack_baseline(wait: bool = False) -> dict | None:
+    """全員の基準。まだ無いときは、wait=False なら裏で作り始めて None を返す（画面を待たせない）。"""
+    key = _baseline_key()
+    if _BASELINE['key'] == key:
+        return _BASELINE['value']
+    if not wait:
+        threading.Thread(target=attack_baseline, kwargs={'wait': True}, daemon=True,
+                         name='ppt-attack-baseline').start()
+        return _BASELINE['value']          # 古い基準があればそれを出す（無ければ None）
+    with _BASELINE_LOCK:
+        if _BASELINE['key'] == key:
+            return _BASELINE['value']
+        by_name, _since = _collect_sides('all')
+        move_times = MOVE_TIMES or MoveTimes(None)
+        # 基準に入れるのは、タグ一覧に出ているプレイヤー（名前確認で名前が付いた人）だけ。
+        # 名前が付いていない組は統計では OCR の文字のまま数えられ、別人が1人に混ざるため
+        tagged: set[str] = set()
+        for video in STORE.videos():
+            tagged.update(video_players(str(video.get('manifest') or ''), str(video['id'])))
+        per_player = {name: player_stats(name, sides, move_times)['apm']
+                      for name, sides in by_name.items() if name in tagged}
+        _BASELINE.update({'key': key, 'value': mix_baseline(per_player)})
+        return _BASELINE['value']
+
+
+def player_page(name: str, period: str = 'all') -> dict:
+    """プレイヤーのタグ1つぶんの集計。名前は動画のタグと同じ「名前確認の組」の名前で数える。"""
+    by_name, since = _collect_sides(period, only=name)
+    sides = by_name.get(name, [])
     result = player_stats(name, sides, MOVE_TIMES or MoveTimes(None))
+    result['mixBaseline'] = attack_baseline()
     palette = opening_colors()
     for item in result.get('openings') or []:
         item['color'] = palette.get(item['name'], OPENING_OTHER_COLOR)
@@ -2071,6 +2119,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'mappings': mappings})
         if path == '/api/tags':
             return self.send_json({'tags': STORE.tags()})
+        if path == '/api/player-tags':
+            # プレイヤー名に自分で付けたタグ（配信者・プレイヤーの自動タグとは別）
+            return self.send_json({'playerTags': STORE.player_tags(),
+                                   'tagDefs': STORE.player_tag_defs()})
         if path == '/api/jobs':
             return self.send_json({'jobs': STORE.jobs()})
         if path.startswith('/api/videos/') and '/replay/' in path:
@@ -2306,6 +2358,23 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('タグの形式が正しくありません')
             # 送られてくるのは自分で付けるタグだけ（プレイヤー名のタグは登場プレイヤーから決まる）
             return self.send_json({'tags': STORE.set_tags(target, [str(tag) for tag in tags])})
+        if path == '/api/player-tags':
+            # プレイヤー名に自分で付けるタグを1つ足す（自動タグとは別の表）
+            body = self.read_json()
+            name = str(body.get('name', '')).strip()
+            tag = str(body.get('tag', '')).strip()
+            shape = str(body.get('shape', '')).strip()
+            color = str(body.get('color', '')).strip()
+            return self.send_json({'name': name,
+                                   'tags': STORE.add_player_tag(name, tag, shape, color)})
+        if path == '/api/player-tags/edit':
+            # タグの名前・アイコンの形・色を変える（付いている全員に効く）
+            body = self.read_json()
+            STORE.update_player_tag(str(body.get('tag', '')).strip(),
+                                    str(body.get('name', '')).strip(),
+                                    str(body.get('shape', '')).strip(),
+                                    str(body.get('color', '')).strip())
+            return self.send_json({'ok': True})
         if path == '/api/tetofu/tags':
             body = self.read_json()
             target = str(body.get('id', '')).strip()
@@ -2502,6 +2571,12 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
             STORE.delete_tag(str(body.get('name', '')))
             return self.send_json({'ok': True})
+        if path == '/api/player-tags':
+            # プレイヤー名に付けたタグを1つ外す（自動タグとは別の表）
+            body = self.read_json()
+            name = str(body.get('name', '')).strip()
+            tag = str(body.get('tag', '')).strip()
+            return self.send_json({'name': name, 'tags': STORE.remove_player_tag(name, tag)})
         if path == '/api/names/mappings':
             body = self.read_json()
             name = str(body.get('name', '')).strip()
@@ -2742,6 +2817,8 @@ def main() -> int:
     global OPENINGS
     OPENINGS = OpeningCache(args.data / 'cache' / 'openings.json')
     threading.Thread(target=warm_openings, daemon=True).start()
+    # 全試合の「数」（手数・時間・火力）と全員の基準を裏で先に作っておく（プレイヤーを開いたときに待たせない）
+    threading.Thread(target=lambda: attack_baseline(wait=True), daemon=True, name='ppt-attack-warm').start()
     ensure_site_build()
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
     url = f'http://127.0.0.1:{server.server_port}/ppt-lab/'

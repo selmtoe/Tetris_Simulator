@@ -50,7 +50,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="theme/base.css">
 <link rel="stylesheet" href="theme/lab-enhancements.css?v=1794910404">
-<link rel="stylesheet" href="theme/ppt-lab.css?v=1794911057">
+<link rel="stylesheet" href="theme/ppt-lab.css?v=1796080900">
 </head>
 <body>
 <header>
@@ -108,10 +108,51 @@
     </form>
 </dialog>
 
+<dialog class="lab-dialog" id="player-tag-dialog" aria-labelledby="player-tag-dialog-title">
+    <form method="dialog" id="player-tag-form">
+        <h2 id="player-tag-dialog-title">タグを追加</h2>
+        <p class="lab-dialog-note" id="player-tag-dialog-note"></p>
+        <div class="lab-field" id="player-tag-existing-field">
+            <span>既にあるタグから選ぶ</span>
+            <div class="ppt-tag-existing-list" id="player-tag-existing" role="group" aria-label="既にあるタグ"></div>
+        </div>
+        <p class="ppt-tag-separator" id="player-tag-separator">または新しいタグを作る</p>
+        <label class="lab-field">
+            <span>タグ名</span>
+            <input id="player-tag-name" type="text" maxlength="40" autocomplete="off">
+        </label>
+        <div class="lab-field">
+            <span>アイコン</span>
+            <div class="ppt-shape-picker" id="player-tag-shapes" role="group" aria-label="アイコンの形"></div>
+        </div>
+        <label class="lab-field">
+            <span>色</span>
+            <input id="player-tag-color" type="color" value="#3b82c4">
+        </label>
+        <p class="ppt-tag-preview" id="player-tag-preview"></p>
+        <div class="lab-inline-actions">
+            <button type="submit" value="ok" class="lab-primary" id="player-tag-save">追加する</button>
+            <button type="button" class="btn-outline" id="player-tag-cancel">キャンセル</button>
+        </div>
+    </form>
+</dialog>
+
+<dialog class="lab-dialog" id="player-tag-edit-dialog" aria-labelledby="player-tag-edit-dialog-title">
+    <form method="dialog" id="player-tag-edit-form">
+        <h2 id="player-tag-edit-dialog-title">タグを編集</h2>
+        <p class="lab-dialog-note" id="player-tag-edit-dialog-note"></p>
+        <div class="ppt-tag-edit-rows" id="player-tag-edit-rows"></div>
+        <div class="lab-inline-actions">
+            <button type="submit" value="ok" class="lab-primary" id="player-tag-edit-save">保存する</button>
+            <button type="button" class="btn-outline" id="player-tag-edit-cancel">キャンセル</button>
+        </div>
+    </form>
+</dialog>
+
 <script src="vendor/tetris-event-codec.js"></script>
 <!-- 盤面ビューワーは同じサイトの F/ を app.js が開く（動画詳細を開いたときだけ） -->
 <iframe id="detail-viewer" class="lab-replay-viewer" title="盤面ビューワー" hidden></iframe>
 <script src="static-api.js"></script>
-<script src="app.js?v=1794911414"></script>
+<script src="app.js?v=1796081300"></script>
 </body>
 </html>

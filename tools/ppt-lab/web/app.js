@@ -43,6 +43,10 @@
         tetofuQuery: '',
         tagQuery: '',
         tagSelected: new Set(),
+        // プレイヤー名に自分で付けたタグ（名前 → タグの配列）。自動タグとは別
+        playerTags: new Map(),
+        // タグ名 → アイコンの形と色
+        playerTagDefs: new Map(),
         tetofuTag: '',
         pages: [],
         pageIndex: -1,
@@ -397,6 +401,407 @@
         return link;
     }
 
+    // ---- プレイヤー名に自分で付けるタグ --------------------------------------
+    // 「たわ」に「強い」「知り合い」などを付ける。配信者・プレイヤーの自動タグ
+    // （TAG_KIND_LABELS の赤・青）とは別物として、別の表・別のAPIで持つ。
+    // タグ名ごとに、アイコンの形（決まった8種類）と色（自由）を持つ。
+    // 手元の PPT Lab は SQLite、ブラウザ版は static-api.js が localStorage に入れる。
+    const PLAYER_TAG_SHAPES = [
+        { key: 'star', label: '星', path: 'M12 2.4l2.9 6 6.6.9-4.8 4.6 1.2 6.5-5.9-3.2-5.9 3.2 1.2-6.5L2.5 9.3l6.6-.9z' },
+        { key: 'heart', label: 'ハート', path: 'M12 21s-7.5-4.7-9.3-9.1C1.3 8.3 3.4 5 6.7 5c2 0 3.7 1.1 4.6 2.8l.7 1.3.7-1.3C13.6 6.1 15.3 5 17.3 5c3.3 0 5.4 3.3 4 6.9C19.5 16.3 12 21 12 21z' },
+        { key: 'crown', label: '王冠', path: 'M3 18h18l1-11-6 4-4-7-4 7-6-4z' },
+        { key: 'flag', label: '旗', path: 'M5 3h2v18H5zM7 4h11l-2.5 4L18 12H7z' },
+        { key: 'person', label: '人', path: 'M12 3a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM5 21v-1.5C5 16 8 14 12 14s7 2 7 5.5V21z' },
+        { key: 'tag', label: 'タグ', path: 'M3 5a2 2 0 0 1 2-2h6l10 10-8 8L3 11V5zm5 2.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z', rule: 'evenodd' },
+        { key: 'circle', label: '丸', path: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z' },
+        { key: 'bolt', label: '雷', path: 'M13 2L4 14h6l-1 8 9-12h-6z' },
+    ];
+    const PLAYER_TAG_DEFAULT_SHAPE = 'tag';
+    const PLAYER_TAG_DEFAULT_COLOR = '#3b82c4';   // 新しく付けるときの最初の色
+    const PLAYER_TAG_FALLBACK_SHAPE = 'tag';      // 形・色を持っていない古いタグ
+    const PLAYER_TAG_FALLBACK_COLOR = '#5f7375';
+
+    function playerTagKey(name) {
+        return String(name === undefined || name === null ? '' : name).trim();
+    }
+
+    function playerTagsOf(name) {
+        const tags = (state.playerTags && state.playerTags.get(playerTagKey(name))) || [];
+        return tags.slice().sort((a, b) => a.localeCompare(b, 'ja'));
+    }
+
+    function playerTagDef(tag) {
+        const def = state.playerTagDefs && state.playerTagDefs.get(String(tag));
+        return def || { shape: PLAYER_TAG_FALLBACK_SHAPE, color: PLAYER_TAG_FALLBACK_COLOR };
+    }
+
+    function playerTagShape(key) {
+        return PLAYER_TAG_SHAPES.find(item => item.key === key) || PLAYER_TAG_SHAPES[0];
+    }
+
+    // アイコン（形と色）の SVG。タグ名の左に出す
+    function playerTagIcon(shape, color, className) {
+        const def = playerTagShape(shape);
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('class', className || 'ppt-player-tag-icon');
+        svg.setAttribute('aria-hidden', 'true');
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', def.path);
+        path.setAttribute('fill', color || PLAYER_TAG_FALLBACK_COLOR);
+        if (def.rule) path.setAttribute('fill-rule', def.rule);
+        svg.append(path);
+        return svg;
+    }
+
+    function playerTagIconFor(tag, className) {
+        const def = playerTagDef(tag);
+        return playerTagIcon(def.shape, def.color, className);
+    }
+
+    async function loadPlayerTags() {
+        let body = {};
+        try {
+            body = await api('/api/player-tags');
+        } catch (error) {
+            body = {};      // この API が無いサーバーでも、ほかの画面はそのまま使える
+        }
+        const map = new Map();
+        (Array.isArray(body.playerTags) ? body.playerTags : []).forEach(item => {
+            const name = String((item && item.name) || '').trim();
+            const tag = String((item && item.tag) || '').trim();
+            if (!name || !tag) return;
+            if (!map.has(name)) map.set(name, []);
+            if (!map.get(name).includes(tag)) map.get(name).push(tag);
+        });
+        const defs = new Map();
+        (Array.isArray(body.tagDefs) ? body.tagDefs : []).forEach(item => {
+            const tag = String((item && item.tag) || '').trim();
+            if (!tag) return;
+            const shape = String((item && item.shape) || '');
+            const color = String((item && item.color) || '');
+            defs.set(tag, {
+                shape: playerTagShape(shape).key,
+                color: /^#[0-9a-fA-F]{6}$/.test(color) ? color : PLAYER_TAG_FALLBACK_COLOR
+            });
+        });
+        // 古い保存（形・色が無い）でも、付いているタグは既定の見た目で出す
+        map.forEach(tags => tags.forEach(tag => {
+            if (!defs.has(tag)) defs.set(tag, { shape: PLAYER_TAG_FALLBACK_SHAPE, color: PLAYER_TAG_FALLBACK_COLOR });
+        }));
+        state.playerTags = map;
+        state.playerTagDefs = defs;
+    }
+
+    async function addPlayerTag(name, tag, shape, color) {
+        await api('/api/player-tags', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: playerTagKey(name), tag, shape, color })
+        });
+    }
+
+    async function removePlayerTag(name, tag) {
+        await api('/api/player-tags', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: playerTagKey(name), tag })
+        });
+    }
+
+    async function editPlayerTag(tag, name, shape, color) {
+        await api('/api/player-tags/edit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tag, name, shape, color })
+        });
+    }
+
+    // 「すべてのプレイヤー」の開閉。このブラウザに覚える（読めなければ開いておく）
+    const ALL_PLAYERS_OPEN_KEY = 'ppt-lab-all-players-open';
+    function allPlayersOpen() {
+        try {
+            return localStorage.getItem(ALL_PLAYERS_OPEN_KEY) !== '0';
+        } catch (error) {
+            return true;
+        }
+    }
+
+    function setAllPlayersOpen(open) {
+        try {
+            localStorage.setItem(ALL_PLAYERS_OPEN_KEY, open ? '1' : '0');
+        } catch (error) {
+            /* 保存できなくても、その場の開閉はできる */
+        }
+    }
+
+    // 見出しの左に置く三角（開いているときは下向き、たたむと右向き）
+    function groupTwisty(open) {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', '0 0 12 12');
+        svg.setAttribute('class', 'ppt-tag-group-twisty');
+        svg.setAttribute('aria-hidden', 'true');
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', open ? 'M2 4l4 4 4-4' : 'M4 2l4 4-4 4');
+        path.setAttribute('fill', 'none');
+        path.setAttribute('stroke', 'currentColor');
+        path.setAttribute('stroke-width', '1.6');
+        path.setAttribute('stroke-linecap', 'round');
+        path.setAttribute('stroke-linejoin', 'round');
+        svg.append(path);
+        return svg;
+    }
+
+    // 配信者のチャンネル → その配信者のプレイヤー名。チャンネル名とゲーム内の名前は違うことがあるので、
+    // 名前ではなく「そのチャンネルの動画の 8 割以上に出ていて、出た本数が一番多い人」を配信者とみなす
+    // （同じ本数の人が2人いるときは決めない。動画1本だけのチャンネルは2人とも全部に出るので決まらない）。
+    const STREAMER_SHARE = 0.8;
+    let streamerCache = { videos: null, byPlayer: new Map() };
+    function streamerChannelsByPlayer() {
+        if (streamerCache.videos === state.videos) return streamerCache.byPlayer;
+        const byChannel = new Map();
+        (state.videos || []).forEach(video => {
+            if (!video.channel) return;
+            const entry = byChannel.get(video.channel) || { videos: 0, players: new Map() };
+            entry.videos += 1;
+            new Set(video.players || []).forEach(player => entry.players.set(player, (entry.players.get(player) || 0) + 1));
+            byChannel.set(video.channel, entry);
+        });
+        const byPlayer = new Map();
+        byChannel.forEach((entry, channel) => {
+            const ranked = Array.from(entry.players.entries()).sort((a, b) => b[1] - a[1]);
+            if (!ranked.length || ranked[0][1] < entry.videos * STREAMER_SHARE) return;
+            if (ranked.length > 1 && ranked[1][1] === ranked[0][1]) return;
+            const list = byPlayer.get(ranked[0][0]) || [];
+            list.push(channel);
+            byPlayer.set(ranked[0][0], list);
+        });
+        streamerCache = { videos: state.videos, byPlayer };
+        return byPlayer;
+    }
+    function streamerChannelsOf(name) {
+        return (streamerChannelsByPlayer().get(name) || []).slice().sort((a, b) => a.localeCompare(b, 'ja'));
+    }
+
+    // プレイヤー名の下に出すタグの楕円（アイコン＋名前だけ）。
+    // 配信者本人なら、その人のチャンネルの配信者タグ（赤）も先頭に自動で付ける
+    function playerTagRow(name) {
+        const row = node('div', null, 'ppt-player-tag-row');
+        const tags = playerTagsOf(name);
+        const channels = streamerChannelsOf(name);
+        row.hidden = !tags.length && !channels.length;
+        channels.forEach(channel => {
+            const link = tagLink(autoTagKey('streamer', channel));
+            link.title = 'YouTube チャンネル「' + channel + '」の配信（自動で紐づけ）';
+            row.append(link);
+        });
+        tags.forEach(tag => {
+            const chip = node('span', null, 'ppt-player-tag-chip');
+            chip.append(playerTagIconFor(tag), document.createTextNode(tag));
+            chip.title = tag;
+            row.append(chip);
+        });
+        return row;
+    }
+
+    // ---- タグの追加・編集のダイアログ ---------------------------------------
+    // 追加: 名前・アイコンの形（8種類）・色（カラーピッカー）
+    function openPlayerTagDialog(name) {
+        const dialog = document.getElementById('player-tag-dialog');
+        if (!dialog) return;
+        const note = document.getElementById('player-tag-dialog-note');
+        const nameInput = document.getElementById('player-tag-name');
+        const colorInput = document.getElementById('player-tag-color');
+        const shapeBox = document.getElementById('player-tag-shapes');
+        const preview = document.getElementById('player-tag-preview');
+        const draft = { shape: PLAYER_TAG_DEFAULT_SHAPE, color: PLAYER_TAG_DEFAULT_COLOR };
+        note.textContent = name + ' に付けるタグ';
+        nameInput.value = '';
+        colorInput.value = draft.color;
+        // 既にあるタグは、押すだけでこの人に付けられる（形と色はそのタグのものを使う）
+        const existingBox = document.getElementById('player-tag-existing');
+        const existingField = document.getElementById('player-tag-existing-field');
+        const separator = document.getElementById('player-tag-separator');
+        const attached = new Set(playerTagsOf(name));
+        const choices = Array.from(state.playerTagDefs.keys())
+            .filter(tag => !attached.has(tag))
+            .sort((a, b) => a.localeCompare(b, 'ja'));
+        existingBox.replaceChildren();
+        choices.forEach(tag => {
+            const def = playerTagDef(tag);
+            const button = node('button', null, 'ppt-tag-existing');
+            button.type = 'button';
+            button.title = '「' + tag + '」をこの人に付ける';
+            button.append(playerTagIcon(def.shape, def.color), document.createTextNode(tag));
+            button.addEventListener('click', async () => {
+                button.disabled = true;
+                try {
+                    await addPlayerTag(name, tag, def.shape, def.color);
+                    await loadPlayerTags();
+                    dialog.close();
+                    render();
+                    notify('「' + name + '」に「' + tag + '」を付けました。');
+                } catch (error) {
+                    toast(error.message);
+                    button.disabled = false;
+                }
+            });
+            existingBox.append(button);
+        });
+        existingField.hidden = !choices.length;
+        separator.hidden = !choices.length;
+        // 同じ名前のタグが既にあれば、形と色はそちらを使う（サーバーもそうする）
+        const existingDef = () => state.playerTagDefs.get(nameInput.value.trim());
+        const drawShapes = () => {
+            shapeBox.replaceChildren();
+            PLAYER_TAG_SHAPES.forEach(shape => {
+                const button = node('button', null, 'ppt-shape-button');
+                button.type = 'button';
+                button.dataset.shape = shape.key;
+                button.setAttribute('aria-pressed', String(shape.key === draft.shape));
+                button.setAttribute('aria-label', shape.label);
+                button.title = shape.label;
+                button.append(playerTagIcon(shape.key, draft.color));
+                button.addEventListener('click', () => {
+                    draft.shape = shape.key;
+                    drawShapes();
+                    drawPreview();
+                });
+                shapeBox.append(button);
+            });
+        };
+        const drawPreview = () => {
+            const tag = nameInput.value.trim();
+            const existing = existingDef();
+            const chip = node('span', null, 'ppt-player-tag-chip');
+            chip.append(playerTagIcon(existing ? existing.shape : draft.shape,
+                existing ? existing.color : draft.color), document.createTextNode(tag || 'タグ名'));
+            preview.replaceChildren(chip);
+            note.textContent = name + ' に付けるタグ'
+                + (existing ? '（「' + tag + '」は既にあるので、その形と色を使います）' : '');
+        };
+        colorInput.oninput = () => {
+            draft.color = colorInput.value;
+            drawShapes();
+            drawPreview();
+        };
+        nameInput.oninput = drawPreview;
+        document.getElementById('player-tag-cancel').onclick = () => dialog.close();
+        document.getElementById('player-tag-form').onsubmit = async event => {
+            event.preventDefault();
+            const tag = nameInput.value.trim();
+            if (!tag) {
+                nameInput.focus();
+                return;
+            }
+            const save = document.getElementById('player-tag-save');
+            save.disabled = true;
+            try {
+                await addPlayerTag(name, tag, draft.shape, draft.color);
+                await loadPlayerTags();
+                dialog.close();
+                render();
+                notify('「' + name + '」に「' + tag + '」を付けました。');
+            } catch (error) {
+                toast(error.message);
+            } finally {
+                save.disabled = false;
+            }
+        };
+        drawShapes();
+        drawPreview();
+        dialog.showModal();
+        nameInput.focus();
+    }
+
+    // 編集: そのプレイヤーに付けたタグの名前・形・色を変える／外す
+    function playerTagEditRow(tag) {
+        const def = playerTagDef(tag);
+        const row = node('div', null, 'ppt-tag-edit-row');
+        row.dataset.tag = tag;
+        const iconBox = node('span', null, 'ppt-tag-edit-icon');
+        iconBox.append(playerTagIcon(def.shape, def.color));
+        const nameInput = node('input', null, 'ppt-tag-edit-name');
+        nameInput.type = 'text';
+        nameInput.value = tag;
+        nameInput.maxLength = 40;
+        nameInput.setAttribute('aria-label', 'タグ名');
+        const shapeSelect = node('select', null, 'ppt-tag-edit-shape');
+        PLAYER_TAG_SHAPES.forEach(shape => {
+            const option = node('option', shape.label);
+            option.value = shape.key;
+            shapeSelect.append(option);
+        });
+        shapeSelect.value = def.shape;
+        shapeSelect.setAttribute('aria-label', 'アイコンの形');
+        const colorInput = node('input', null, 'ppt-tag-edit-color');
+        colorInput.type = 'color';
+        colorInput.value = def.color;
+        colorInput.setAttribute('aria-label', '色');
+        const remove = node('button', '外す', 'btn-outline ppt-tag-edit-remove');
+        remove.type = 'button';
+        remove.title = 'このプレイヤーから外す';
+        const refresh = () => iconBox.replaceChildren(playerTagIcon(shapeSelect.value, colorInput.value));
+        shapeSelect.addEventListener('change', refresh);
+        colorInput.addEventListener('input', refresh);
+        remove.addEventListener('click', () => row.remove());
+        row.append(iconBox, nameInput, shapeSelect, colorInput, remove);
+        return row;
+    }
+
+    function openPlayerTagEditDialog(name) {
+        const dialog = document.getElementById('player-tag-edit-dialog');
+        if (!dialog) return;
+        const note = document.getElementById('player-tag-edit-dialog-note');
+        const rows = document.getElementById('player-tag-edit-rows');
+        const tags = playerTagsOf(name);
+        note.textContent = name + ' のタグ（名前・アイコン・色は、そのタグを付けている全員に効きます）';
+        rows.replaceChildren();
+        if (!tags.length) rows.append(node('p', 'タグはありません。', 'lab-help-text'));
+        tags.forEach(tag => rows.append(playerTagEditRow(tag)));
+        document.getElementById('player-tag-edit-cancel').onclick = () => dialog.close();
+        document.getElementById('player-tag-edit-form').onsubmit = async event => {
+            event.preventDefault();
+            const current = Array.from(rows.querySelectorAll('.ppt-tag-edit-row'));
+            const kept = new Set(current.map(row => row.dataset.tag));
+            const removed = tags.filter(tag => !kept.has(tag));
+            const edits = [];
+            for (const row of current) {
+                const tag = row.dataset.tag;
+                const next = {
+                    name: row.querySelector('.ppt-tag-edit-name').value.trim(),
+                    shape: row.querySelector('.ppt-tag-edit-shape').value,
+                    color: row.querySelector('.ppt-tag-edit-color').value
+                };
+                if (!next.name) {
+                    toast('タグ名を入力してください');
+                    row.querySelector('.ppt-tag-edit-name').focus();
+                    return;
+                }
+                const def = playerTagDef(tag);
+                if (next.name !== tag || next.shape !== def.shape || next.color !== def.color) {
+                    edits.push({ tag, name: next.name, shape: next.shape, color: next.color });
+                }
+            }
+            const save = document.getElementById('player-tag-edit-save');
+            save.disabled = true;
+            try {
+                for (const tag of removed) await removePlayerTag(name, tag);
+                for (const item of edits) {
+                    await editPlayerTag(item.tag, item.name, item.shape, item.color);
+                }
+                await loadPlayerTags();
+                dialog.close();
+                render();
+            } catch (error) {
+                toast(error.message);
+            } finally {
+                save.disabled = false;
+            }
+        };
+        dialog.showModal();
+    }
+
     function crownMark(review) {
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         svg.setAttribute('viewBox', '0 0 24 24');
@@ -450,7 +855,8 @@
     function selectedPlayerForVideo() {
         if (state.view !== 'tags') return '';
         const wanted = selectedTags();
-        return wanted.length === 1 && tagKind(wanted[0]) === 'player' ? wanted[0] : '';
+        // タグのキーは「player:名前」。動画の絞り込みの選択肢は名前だけなので、名前の部分を渡す
+        return wanted.length === 1 && tagKind(wanted[0]) === 'player' ? tagName(wanted[0]) : '';
     }
 
     function renderLabCard(container, video, matchCount) {
@@ -507,6 +913,14 @@
         });
         title.append(link);
         card.append(title);
+
+        // 配信日（YouTube に上がった日。無ければ PPT Lab に登録した日）をタイトルの下に小さく
+        const dateText = formatDate(videoDate(video));
+        if (dateText) {
+            const dateNode = node('time', dateText, 'ppt-tile-date');
+            dateNode.dateTime = dateText;
+            card.append(dateNode);
+        }
 
         const players = (video.players || []).slice(0, 3).join(' / ');
         card.append(node('p', players || 'プレイヤー未登録', 'ppt-tile-players'));
@@ -672,7 +1086,8 @@
         const add = value => {
             const label = String(value === undefined || value === null ? '' : value).trim();
             const key = normalizeText(label);
-            if (!key || key.includes('?')) return;
+            // 「?」を含むのは OCR の読み残し。ただし「???」はその名前のプレイヤーがいる
+            if (!key || (key.includes('?') && label !== '???')) return;
             if (!labels.has(key)) labels.set(key, label);
         };
         (matches || []).forEach(row => { add(shownName(row, 'p1')); add(shownName(row, 'p2')); });
@@ -1728,7 +2143,13 @@
             ...Array.from(autoCounts, ([key, count]) => ({ key, name: tagName(key), count }))
                 .sort((a, b) => a.name.localeCompare(b.name, 'ja'))
         ];
-        const tags = allTags.filter(tag => !simple || tag.name.toLowerCase().includes(simple));
+        const tags = allTags.filter(tag => {
+            if (!simple) return true;
+            if (tag.name.toLowerCase().includes(simple)) return true;
+            // プレイヤーは、自分で付けたタグの名前でも見つけられる
+            return tagKind(tag.key) === 'player'
+                && playerTagsOf(tag.name).some(value => value.toLowerCase().includes(simple));
+        });
         const list = node('div', null, 'ppt-tag-cloud');
         if (!tags.length) {
             list.append(node('p', allTags.length
@@ -1737,16 +2158,9 @@
         }
         const groups = { streamer: [], free: [], opening: [], midgame: [], player: [] };
         tags.forEach(tag => groups[tagKind(tag.key)].push(tag));
-        const groupBoxes = {};
-        TAG_KIND_ORDER.forEach(kind => {
-            if (!groups[kind].length) return;
-            const box = node('div', null, 'ppt-tag-group');
-            box.append(node('p', TAG_KIND_LABELS[kind] + '（' + groups[kind].length + '）', 'ppt-tag-group-title'));
-            groupBoxes[kind] = box;
-            list.append(box);
-        });
         const selectedKeys = new Set(selectedTags());
-        tags.forEach(tag => {
+        // タグの丸（押すと絞り込み）
+        const makePill = tag => {
             const active = selectedKeys.has(tag.key);
             const kind = tagKind(tag.key);
             const pill = node('button', tag.name + ' (' + (tag.count || 0) + ')',
@@ -1762,20 +2176,68 @@
                 history.replaceState(null, '', '#tags' + (names.length ? '/' + names.map(encodeURIComponent).join('+') : ''));
                 render();
             });
-            groupBoxes[kind].append(pill);
+            return pill;
+        };
+        TAG_KIND_ORDER.forEach(kind => {
+            if (!groups[kind].length) return;
+            const box = node('div', null, 'ppt-tag-group');
+            if (kind === 'player') {
+                // 「プレイヤー」の見出しの下に、開閉できる「すべてのプレイヤー」と、
+                // 自分で付けたタグごとのまとまり（そのタグを付けたプレイヤーだけ）を並べる
+                box.append(node('p', TAG_KIND_LABELS[kind] + '（' + groups[kind].length + '）', 'ppt-tag-group-title'));
+                const open = allPlayersOpen();
+                const toggle = node('button', null, 'ppt-tag-group-toggle ppt-all-players-toggle');
+                toggle.type = 'button';
+                toggle.setAttribute('aria-expanded', String(open));
+                toggle.title = open ? 'すべてのプレイヤーをたたむ' : 'すべてのプレイヤーを開く';
+                toggle.append(groupTwisty(open), document.createTextNode('すべてのプレイヤー'));
+                const everyone = node('div', null, 'ppt-tag-group-body');
+                everyone.id = 'ppt-all-players';
+                everyone.hidden = !open;
+                toggle.setAttribute('aria-controls', everyone.id);
+                toggle.addEventListener('click', () => {
+                    setAllPlayersOpen(!open);
+                    render();
+                });
+                box.append(toggle, everyone);
+                groups[kind].forEach(tag => everyone.append(makePill(tag)));
+                // 付けたタグごとのまとまり。同じプレイヤーは「すべてのプレイヤー」にも出る
+                const byTag = new Map();
+                groups[kind].forEach(tag => {
+                    playerTagsOf(tag.name).forEach(name => {
+                        if (!byTag.has(name)) byTag.set(name, []);
+                        byTag.get(name).push(tag);
+                    });
+                });
+                Array.from(byTag.keys()).sort((a, b) => a.localeCompare(b, 'ja')).forEach(name => {
+                    const group = node('div', null, 'ppt-player-tag-group');
+                    const heading = node('p', null, 'ppt-player-tag-group-title');
+                    heading.append(playerTagIconFor(name), document.createTextNode(name));
+                    const members = node('div', null, 'ppt-player-tag-list');
+                    byTag.get(name).forEach(tag => members.append(makePill(tag)));
+                    group.append(heading, members);
+                    box.append(group);
+                });
+            } else {
+                box.append(node('p', TAG_KIND_LABELS[kind] + '（' + groups[kind].length + '）', 'ppt-tag-group-title'));
+                groups[kind].forEach(tag => box.append(makePill(tag)));
+            }
+            list.append(box);
         });
         root.append(list);
 
         if (!selected.size && !query) return;
 
-        // 選んだタグ（AND）と条件式に合う項目を並べる
+        // 選んだタグ（AND）と条件式に合う項目を並べる。
+        // 動画は一覧と同じ並び（既定は新しい順）にする（タグ検索でも新しい配信が上）
+        if (!state.sortChosen) state.filters.sort = defaultSort();
         const ast = parseQuery(state.tagQuery);
         const wanted = state.view === 'tags' ? selectedTags() : [];
-        const videos = state.videos.filter(video => {
+        const videos = sortEntries(state.videos.filter(video => {
             const names = videoTagNames(video);
             const text = [video.title, ...(video.players || [])].join(' ');
             return hasAllTags(videoTagKeys(video), wanted) && matchQuery(ast, names, text);
-        });
+        }));
         const tetofu = state.tetofu.filter(item => {
             const tags = item.tags || [];
             return hasAllTags(tags, wanted) && matchQuery(ast, tags, item.title + ' ' + item.url);
@@ -1839,6 +2301,19 @@
             });
             bar.append(remove);
         }
+        // プレイヤーを1人だけ選んだとき: タグの編集と追加
+        if (wanted.length === 1 && !query && tagKind(wanted[0]) === 'player') {
+            const name = tagName(wanted[0]);
+            const editTags = node('button', 'タグを編集', 'btn-outline ppt-tag-edit');
+            editTags.type = 'button';
+            editTags.title = 'このプレイヤーのタグの名前・アイコン・色を変える';
+            editTags.addEventListener('click', () => { openPlayerTagEditDialog(name); });
+            const addTag = node('button', 'タグを追加', 'btn-outline ppt-player-tag-add');
+            addTag.type = 'button';
+            addTag.title = 'このプレイヤーにタグを付ける';
+            addTag.addEventListener('click', () => { openPlayerTagDialog(name); });
+            bar.append(editTags, addTag);
+        }
         root.append(bar);
         // プレイヤーのタグを1人だけ選んだら、その人の戦績を出す
         if (wanted.length === 1 && !query && tagKind(wanted[0]) === 'player') {
@@ -1861,6 +2336,87 @@
 
     // テンプレの割合の円グラフ（items: [{name, count}]。無ければ灰色の輪だけ）
     const PIE_COLORS = ['#7fb8e6', '#8fd08a', '#f0c96a', '#e79a9a', '#b7a3e3', '#7fd1c4', '#c9c9c9'];
+    // 火力の内訳の六角形（1分あたりの火力。足すと APM）。
+    // 目盛りは軸ごと: 0 → 中心、全員の中央値 → 半径の半分、全員の最高値 → 枠（その軸で一番の人が枠に張り付く）。
+    // そのため「平均的なプレイヤー」（点線）は必ず半分の大きさの正六角形になる。値はすべてサーバー（Web 版は書き出し時）で計算済み。
+    // 並び（上から時計回り）: T-SPIN → TETRIS → REN → PC → B2B（T-SPIN の左）。
+    // 2・3段消しの火力（lines）は APM には入っているが、グラフには出さない
+    const ATTACK_AXES = [
+        { key: 'tspin', label: 'T-SPIN', note: 'T-spin・Mini の火力' },
+        { key: 'tetris', label: 'TETRIS', note: '4段消しの火力' },
+        { key: 'ren', label: 'REN', note: 'REN の上乗せ' },
+        { key: 'pc', label: 'PC', note: 'パーフェクトクリアの火力' },
+        { key: 'b2b', label: 'B2B', note: 'B2B の上乗せ' },
+    ];
+    function attackRadius(value, median, top) {
+        const v = Math.max(0, Number(value) || 0);
+        if (median > 0 && v <= median) return 0.5 * v / median;
+        if (top > median) return Math.min(1, 0.5 + 0.5 * (v - median) / (top - median));
+        return v > 0 ? 1 : 0;
+    }
+    function attackHexagon(mix, baseline) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '-150 -128 300 256');
+        svg.setAttribute('class', 'ppt-attack-hex');
+        svg.setAttribute('role', 'img');
+        const point = (index, radius) => {
+            const angle = -Math.PI / 2 + index * Math.PI * 2 / ATTACK_AXES.length;
+            return [100 * radius * Math.cos(angle), 100 * radius * Math.sin(angle)];
+        };
+        const polygon = (radii, cls) => {
+            const shape = document.createElementNS(ns, 'polygon');
+            shape.setAttribute('points', radii.map((radius, index) => point(index, radius).map(n => n.toFixed(2)).join(',')).join(' '));
+            shape.setAttribute('class', cls);
+            svg.append(shape);
+            return shape;
+        };
+        polygon(ATTACK_AXES.map(() => 1), 'ppt-attack-frame');
+        ATTACK_AXES.forEach((axis, index) => {
+            const [x, y] = point(index, 1);
+            const spoke = document.createElementNS(ns, 'line');
+            spoke.setAttribute('x1', '0');
+            spoke.setAttribute('y1', '0');
+            spoke.setAttribute('x2', x.toFixed(2));
+            spoke.setAttribute('y2', y.toFixed(2));
+            spoke.setAttribute('class', 'ppt-attack-spoke');
+            svg.append(spoke);
+        });
+        polygon(ATTACK_AXES.map(() => 0.5), 'ppt-attack-average');
+        const radii = ATTACK_AXES.map(axis => attackRadius(mix[axis.key], baseline.median[axis.key], baseline.top[axis.key]));
+        polygon(radii, 'ppt-attack-player');
+        const total = Object.values(mix).reduce((sum, value) => sum + (Number(value) || 0), 0) || 1;   // = APM
+        ATTACK_AXES.forEach((axis, index) => {
+            const value = Number(mix[axis.key]) || 0;
+            const tip = axis.label + '（' + axis.note + '）: 1分あたり ' + value.toFixed(2) + ' 段・APM の '
+                + Math.round(value / total * 100) + '%\n全員の中央値 ' + Number(baseline.median[axis.key] || 0).toFixed(2)
+                + ' 段・最高 ' + Number(baseline.top[axis.key] || 0).toFixed(2) + ' 段'
+                + ((baseline.topPlayers || {})[axis.key] ? '（' + baseline.topPlayers[axis.key] + '）' : '');
+            const [x, y] = point(index, radii[index]);
+            const dot = document.createElementNS(ns, 'circle');
+            dot.setAttribute('cx', x.toFixed(2));
+            dot.setAttribute('cy', y.toFixed(2));
+            dot.setAttribute('r', '4.5');
+            dot.setAttribute('class', 'ppt-attack-dot');
+            const [lx, ly] = point(index, 1.2);
+            const label = document.createElementNS(ns, 'text');
+            label.setAttribute('x', lx.toFixed(2));
+            label.setAttribute('y', (ly + 5).toFixed(2));
+            label.setAttribute('text-anchor', Math.abs(lx) < 5 ? 'middle' : lx > 0 ? 'start' : 'end');
+            label.setAttribute('class', 'ppt-attack-label');
+            label.textContent = axis.label;
+            [dot, label].forEach(item => {
+                const title = document.createElementNS(ns, 'title');
+                title.textContent = tip;
+                item.append(title);
+                svg.append(item);
+            });
+        });
+        svg.setAttribute('aria-label', '火力の内訳: ' + ATTACK_AXES.map(axis => axis.label + ' '
+            + (Number(mix[axis.key]) || 0).toFixed(1)).join('、') + '（1分あたり）');
+        return svg;
+    }
+
     function templatePie(items) {
         const ns = 'http://www.w3.org/2000/svg';
         const svg = document.createElementNS(ns, 'svg');
@@ -1920,6 +2476,8 @@
         });
         titleRow.append(periods);
         left.append(titleRow);
+        // このプレイヤーに付けたタグ（名前の下に楕円だけ。統計の読み込みを待たずに出す）
+        left.append(playerTagRow(name));
         panel.append(left);
         if (!cached) {
             left.append(node('p', '集計中…', 'ppt-player-empty'));
@@ -1935,7 +2493,7 @@
         }
         const totals = cached.totals || {};
         const pps = cached.pps || {};
-        // 左半分: 数字（APM はあとで追加）
+        // 左半分: 数字
         const stats = node('div', null, 'ppt-player-stats');
         const stat = (label, value) => {
             const box = node('div', null, 'ppt-player-stat');
@@ -1955,10 +2513,18 @@
                 + (pps.reliable === false ? '。' + (pps.minPieces || 200) + ' 手未満なので参考値' : '');
         }
         stat('勝敗', (totals.wins || 0) + ' - ' + (totals.losses || 0) + (totals.draws ? ' - ' + totals.draws : ''));
-        stat('APM', '—');
+        // APM: 1分あたりに出した火力（相殺に使った分も含む）。火力のつじつまが途中で合わない試合は数えない
+        const apm = cached.apm || {};
+        const apmText = apm.value ? apm.value.toFixed(1) : '—';
+        stat('APM', apm.value && apm.reliable === false ? '(' + apmText + ')' : apmText);
+        if (apm.value) {
+            stats.lastChild.title = '数えた試合 ' + (apm.matches || 0) + ' 試合・' + (apm.minutes || 0) + ' 分'
+                + (apm.excluded ? '（火力のつじつまが合わない ' + apm.excluded + ' 試合を除く）' : '')
+                + (apm.reliable === false ? '。' + (apm.minMinutes || 10) + ' 分未満なので参考値' : '');
+        }
         left.append(stats);
 
-        // 右半分: 上に相手ごとの戦績（スクロール）、下にテンプレの円グラフ
+        // 右半分: 上に相手ごとの戦績（スクロール）、下にテンプレの円グラフと火力の六角形
         const right = node('div', null, 'ppt-player-right');
         const versus = node('div', null, 'ppt-player-versus');
         versus.append(node('h4', '戦績'));
@@ -2014,7 +2580,20 @@
             pie.append(legend);
         }
         templates.append(pie);
-        right.append(versus, templates);
+        // テンプレの円グラフの右に、火力の内訳の六角形
+        const attackBox = node('div', null, 'ppt-player-attack');
+        attackBox.append(node('h4', '火力'));
+        const mix = (cached.apm || {}).mix;
+        const baseline = cached.mixBaseline;
+        if (mix && baseline && baseline.median && baseline.top) {
+            attackBox.append(attackHexagon(mix, baseline));
+            attackBox.title = '1分あたりの火力の内訳。点線は全員（' + (baseline.players || 0) + ' 人）の中央値、枠は全員の最高値';
+        } else {
+            attackBox.append(node('p', mix ? '全員の基準を計算中です。しばらくしてから開き直してください。' : '火力のデータがありません', 'ppt-player-empty'));
+        }
+        const charts = node('div', null, 'ppt-player-charts');
+        charts.append(templates, attackBox);
+        right.append(versus, charts);
         panel.append(right);
     }
 
@@ -2416,7 +2995,7 @@
         // --- GitHub Pages（公開Lab）と同期（デスクトップ版だけ）---
         const publish = card('GitHub Pages と同期');
         publish.append(node('p', '解析データとテンプレ判定のうち、変わったものを公開Lab（GitHub Pages）に反映します。'
-            + '載せない配信は tools/ppt-lab/private-streams.json に書きます。', 'lab-help-text'));
+            + '載せる配信は、デスクトップ版で解析したものになります。', 'lab-help-text'));
         const publishButton = node('button', 'GitHub Pages と同期', 'btn-outline');
         publishButton.type = 'button';
         const publishStatus = node('p', '', 'ppt-setting-value');
@@ -5307,6 +5886,8 @@
             }
             else if (state.view === 'tags') {
                 await loadTags();
+                // プレイヤー名に付けたタグ（タグ画面で使う。無くても表示は続ける）
+                await loadPlayerTags();
                 await loadVideos();
                 await loadTetofu();
             } else if (state.view === 'settings') {
