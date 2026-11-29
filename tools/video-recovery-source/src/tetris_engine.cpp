@@ -1983,6 +1983,28 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
         const SourceShiftObservation shiftObservation = sourceShiftObservation(item.observed);
         const SourceScoreTable sourceTable =
             makeSourceScoreTable(item.observed, settings.weights, itemEvidence);
+        // v86 (experimental): the learned phase reader's estimate of this phase's board right
+        // after the previous lock (before its line clear) is compared with each candidate's
+        // fullBoard. Off unless TR_PHASE_READER_WEIGHT > 0 and the step carries reader evidence.
+        static const double phaseReaderWeight = [] {
+            const char* value = std::getenv("TR_PHASE_READER_WEIGHT");
+            return value ? std::max(0.0, std::atof(value)) : 0.0;
+        }();
+        const bool useReader = phaseReaderWeight > 0 && item.hasReaderEvidence;
+        SourceScoreTable readerTable{};
+        if (useReader) readerTable = makeSourceScoreTable(item.observed, settings.weights, &item.readerProbabilities);
+        const auto readerScore = [&](const Board& full) {
+            if (!useReader) return 0.0;
+            double value = 0;
+            for (int y = VisibleRows; y < BoardHeight; ++y) {
+                for (int x = 0; x < BoardWidth; ++x) {
+                    const int visibleCell = (y - VisibleRows) * BoardWidth + x;
+                    value += readerTable[static_cast<std::size_t>(visibleCell) * CellClassCount +
+                                         static_cast<std::size_t>(full[index(x, y)])];
+                }
+            }
+            return phaseReaderWeight * value;
+        };
         const GarbageHoleScoreContext garbageScoreContext =
             makeGarbageHoleScoreContext(item.observed, itemEvidence);
         const GarbageHoleHints holeHints = garbageHoleLookaheadHints(raw, step);
@@ -2104,7 +2126,7 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                                               parent.score + observationScore *
                                                   (protectFromPcEffect
                                                        ? settings.perfectClearEffectObservationWeight
-                                                       : 1.0) - correctionPenalty,
+                                                       : 1.0) - correctionPenalty + readerScore(base),
                                               parentIndex, step, rise, placementInfo(placement)});
                     }
                 };
@@ -2175,7 +2197,7 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                                 isPiece(previous.piece) && piece != previous.piece
                                 ? 2.0 : 0.0;
                             candidates.push_back({shifted, move.fullBoard,
-                                                  parent.score + observationScore *
+                                                  parent.score + readerScore(move.fullBoard) + observationScore *
                                                       (protectFromPcEffect
                                                            ? settings.perfectClearEffectObservationWeight
                                                            : 1.0) +

@@ -361,6 +361,12 @@ struct TimelineStep {
     Board observed{};
     Confidence confidence{};
     BoardProbabilities probabilities{};
+    // v86 (experimental): the phase reader's estimate of this phase's board right after the
+    // previous lock and before its line clear (the learned model from the board-estimator
+    // extension). The beam compares it with each candidate's fullBoard when
+    // TR_PHASE_READER_WEIGHT > 0.
+    BoardProbabilities readerProbabilities{};
+    bool hasReaderEvidence = false;
     Board board{};
     Board fullBoard{};
     GarbageRise garbage;

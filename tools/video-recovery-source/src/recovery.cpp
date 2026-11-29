@@ -4657,6 +4657,108 @@ void assignBoardObservation(TimelineStep& step, const BoardObservation& averaged
 
 void makeOpeningTimelineEmpty(TimelineStep& step);
 
+#ifndef __EMSCRIPTEN__
+// v86 (experimental): the phase reader from extensions/ppt-board-estimator (phase_reader_v2.onnx).
+// It reads one phase's board from 6 per-frame CNN outputs (log-probabilities, class order
+// '_GSZLJOIT') plus the phase's active and HOLD minos. Loaded only when TR_PHASE_READER_MODEL
+// names the ONNX file; otherwise nothing changes.
+class PhaseReaderModel {
+public:
+    static const PhaseReaderModel* instance() {
+        static const std::unique_ptr<PhaseReaderModel> model = create();
+        return model.get();
+    }
+
+    bool read(const std::vector<BoardObservation>& samples, Cell active, Cell hold,
+              BoardProbabilities& out) const {
+        if (samples.empty()) return false;
+        constexpr int K = 6;
+        static const std::array<Cell, CellClassCount> order{
+            Cell::Empty, Cell::Garbage, Cell::S, Cell::Z, Cell::L, Cell::J, Cell::O, Cell::I, Cell::T};
+        std::vector<float> logits(static_cast<std::size_t>(K) * 200 * CellClassCount);
+        for (int k = 0; k < K; ++k) {
+            const std::size_t pick = samples.size() == 1 ? 0 : static_cast<std::size_t>(
+                std::lround(static_cast<double>(k) * (samples.size() - 1) / (K - 1)));
+            const auto& probabilities = samples[pick].probabilities;
+            for (int cell = 0; cell < 200; ++cell) {
+                for (int c = 0; c < CellClassCount; ++c) {
+                    const float p = probabilities[probabilityIndex(cell, order[static_cast<std::size_t>(c)])];
+                    logits[(static_cast<std::size_t>(k) * 200 + cell) * CellClassCount + c] =
+                        std::log(std::max(p, 1e-6f));
+                }
+            }
+        }
+        static const std::string pieces = "IJLOSTZ";
+        std::array<float, 7> activeHot{}, holdHot{};
+        const auto setHot = [&](Cell piece, std::array<float, 7>& hot) {
+            if (!isPiece(piece)) return;
+            const auto at = pieces.find(cellChar(piece));
+            if (at != std::string::npos) hot[at] = 1.0f;
+        };
+        setHot(active, activeHot);
+        setHot(hold, holdHot);
+        std::array<float, 1> shortFlag{0.0f};
+        const std::array<int64_t, 4> logitsShape{1, K, 200, CellClassCount};
+        const std::array<int64_t, 2> pieceShape{1, 7};
+        const std::array<int64_t, 2> shortShape{1, 1};
+        Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        std::array<Ort::Value, 4> inputs{
+            Ort::Value::CreateTensor<float>(memory, logits.data(), logits.size(), logitsShape.data(), logitsShape.size()),
+            Ort::Value::CreateTensor<float>(memory, activeHot.data(), activeHot.size(), pieceShape.data(), pieceShape.size()),
+            Ort::Value::CreateTensor<float>(memory, holdHot.data(), holdHot.size(), pieceShape.data(), pieceShape.size()),
+            Ort::Value::CreateTensor<float>(memory, shortFlag.data(), shortFlag.size(), shortShape.data(), shortShape.size())};
+        const char* inputNames[] = {"logits", "active", "hold", "short"};
+        const char* outputNames[] = {"board"};
+        try {
+            auto result = session_->Run(Ort::RunOptions{nullptr}, inputNames, inputs.data(), inputs.size(),
+                                        outputNames, 1);
+            const float* board = result.front().GetTensorData<float>();   // (1, 9, 20, 10) logits
+            out.fill(0.0f);
+            for (int cell = 0; cell < 200; ++cell) {
+                double maxLogit = -1e30;
+                for (int c = 0; c < CellClassCount; ++c) maxLogit = std::max<double>(maxLogit, board[c * 200 + cell]);
+                double total = 0;
+                std::array<double, CellClassCount> e{};
+                for (int c = 0; c < CellClassCount; ++c) {
+                    e[static_cast<std::size_t>(c)] = std::exp(board[c * 200 + cell] - maxLogit);
+                    total += e[static_cast<std::size_t>(c)];
+                }
+                for (int c = 0; c < CellClassCount; ++c) {
+                    out[probabilityIndex(cell, order[static_cast<std::size_t>(c)])] =
+                        static_cast<float>(e[static_cast<std::size_t>(c)] / total);
+                }
+            }
+            return true;
+        } catch (const std::exception& error) {
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true)) std::cerr << "phase_reader_error=" << error.what() << '\n';
+            return false;
+        }
+    }
+
+private:
+    static std::unique_ptr<PhaseReaderModel> create() {
+        const char* path = std::getenv("TR_PHASE_READER_MODEL");
+        if (!path || !*path) return nullptr;
+        try {
+            auto model = std::make_unique<PhaseReaderModel>();
+            Ort::SessionOptions options;
+            options.SetIntraOpNumThreads(1);
+            const std::filesystem::path file(path);
+            model->session_ = std::make_unique<Ort::Session>(model->env_, file.c_str(), options);
+            std::cerr << "phase_reader_loaded=" << path << '\n';
+            return model;
+        } catch (const std::exception& error) {
+            std::cerr << "phase_reader_load_error=" << error.what() << '\n';
+            return nullptr;
+        }
+    }
+
+    Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "phase-reader"};
+    std::unique_ptr<Ort::Session> session_;
+};
+#endif
+
 // v84: with the start-before range start the first phase still shows the GO
 // piece as NEXT head, and the next transition (within a few frames) spawns it
 // as the active piece, or puts it straight into HOLD. Nothing can lock in the
@@ -4694,6 +4796,13 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
         step.holdUsed = phases[i].holdUsed;
         step.queueManuallyFixed = phases[i].queueManuallyFixed;
         assignBoardObservation(step, averaged);
+#ifndef __EMSCRIPTEN__
+        if (const PhaseReaderModel* reader = PhaseReaderModel::instance();
+            reader && i < samples.size() && !samples[i].empty()) {
+            step.hasReaderEvidence = reader->read(samples[i], phases[i].active, phases[i].hold,
+                                                  step.readerProbabilities);
+        }
+#endif
         result.push_back(std::move(step));
     }
     // v58: the piece that spawned at GO is never in the NEXT window, so the
