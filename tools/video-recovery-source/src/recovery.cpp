@@ -4626,8 +4626,26 @@ void assignBoardObservation(TimelineStep& step, const BoardObservation& averaged
 
 void makeOpeningTimelineEmpty(TimelineStep& step);
 
+// v84: with the start-before range start the first phase still shows the GO
+// piece as NEXT head, and the next transition (within a few frames) spawns it
+// as the active piece, or puts it straight into HOLD. Nothing can lock in the
+// first phase then, so it must stay "no piece" instead of becoming a flexible
+// hidden-piece slot (main56 match 9 P2: the board repair moved the I there and
+// left the real I turn empty).
+bool openingPieceVisibleInRaw(bool settingVisible, const std::vector<TimelineStep>& raw) {
+    if (!settingVisible || raw.size() < 2) return false;
+    const TimelineStep& first = raw[0];
+    const TimelineStep& second = raw[1];
+    if (isPiece(first.piece) || first.manuallyFixed || first.next.empty() || !isPiece(first.next.front()))
+        return false;
+    const Cell goPiece = first.next.front();
+    if (second.piece != goPiece && second.hold != goPiece) return false;
+    return second.startSeconds - first.startSeconds <= 0.2;
+}
+
 std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases,
-                                           const std::vector<std::vector<BoardObservation>>& samples) {
+                                           const std::vector<std::vector<BoardObservation>>& samples,
+                                           bool openingPieceVisible = false) {
     std::vector<TimelineStep> result;
     result.reserve(phases.size());
     for (std::size_t i = 0; i < phases.size(); ++i) {
@@ -4654,7 +4672,14 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
     if (const char* opening = std::getenv("TR_OPENING_PIECE_FLEXIBLE")) {
         if (std::string(opening) == "1" && !result.empty() &&
             !isPiece(result.front().piece) && !result.front().manuallyFixed) {
-            result.front().pieceIdentityFlexible = true;
+            if (openingPieceVisibleInRaw(openingPieceVisible, result)) {
+                static std::atomic<int> logged{0};
+                if (logged.fetch_add(1) < 64)
+                    std::cerr << "opening_piece_visible=1 piece=" << cellChar(result.front().next.front())
+                              << " spawn=" << result[1].startSeconds << '\n';
+            } else {
+                result.front().pieceIdentityFlexible = true;
+            }
         }
     }
     // v61: a player may hard-drop the GO piece and the next one before the
@@ -4723,7 +4748,8 @@ QueueObservation intermediateQueueAfterOneSlide(const QueueObservation& before,
 }
 
 std::vector<TimelineStep> buildRawTimelineFromFlatBoards(const std::vector<QueuePhase>& phases,
-                                                         const std::vector<BoardObservation>& flatSamples) {
+                                                         const std::vector<BoardObservation>& flatSamples,
+                                                         bool openingPieceVisible = false) {
     std::vector<std::vector<BoardObservation>> grouped(phases.size());
     for (const auto& sample : flatSamples) {
         for (std::size_t phase = 0; phase < phases.size(); ++phase) {
@@ -4750,7 +4776,7 @@ std::vector<TimelineStep> buildRawTimelineFromFlatBoards(const std::vector<Queue
             grouped[phase].push_back(*nearest);
         }
     }
-    return buildRawTimeline(phases, grouped);
+    return buildRawTimeline(phases, grouped, openingPieceVisible);
 }
 
 void makeOpeningBoardEmpty(BoardObservation& observation) {
@@ -6837,7 +6863,8 @@ bool repairSuspiciousQueueIdentityForPlayer(const Settings& baseSettings,
             (void)distance;
             std::vector<TimelineStep> candidateRaw = buildRawTimelineFromFlatBoards(
                 logicalAlternatives[index], player == 1
-                    ? output.boardObservationsP1 : output.boardObservationsP2);
+                    ? output.boardObservationsP1 : output.boardObservationsP2,
+                baseSettings.openingPieceVisible);
             if (candidateRaw.size() < 3) continue;
             std::vector<TimelineStep> candidateSolved =
                 TetrisEngine::beamSearch(candidateRaw, logicalSettings);
@@ -6886,7 +6913,10 @@ bool repairSuspiciousQueueIdentityForPlayer(const Settings& baseSettings,
             raw.size() - 2, anomaly.phase + LookaheadPhases);
 
         std::vector<TimelineStep> flexibleRaw = raw;
+        // v84: the first phase cannot lock anything when the GO piece is still visible in it.
+        const bool keepOpeningEmpty = openingPieceVisibleInRaw(baseSettings.openingPieceVisible, raw);
         for (std::size_t phase = firstSource; phase <= lastSource; ++phase) {
+            if (phase == 0 && keepOpeningEmpty) continue;
             if (!flexibleRaw[phase].manuallyFixed &&
                 !flexibleRaw[phase].queueManuallyFixed) {
                 flexibleRaw[phase].pieceIdentityFlexible = true;
@@ -6918,6 +6948,7 @@ bool repairSuspiciousQueueIdentityForPlayer(const Settings& baseSettings,
         for (std::size_t source = firstSource; source <= lastSource; ++source) {
             if (correctedRaw[source].manuallyFixed ||
                 correctedRaw[source].queueManuallyFixed) continue;
+            if (source == 0 && keepOpeningEmpty) continue;
             const Cell selected = flexible[source + 1].placedPiece;
             const Cell previous = correctedRaw[source].piece;
             if (isPiece(previous)) beforePieces << cellChar(previous);
@@ -7746,7 +7777,9 @@ void forceRecoveryOpeningEmpty(RecoveryOutput& output, const Settings* settings)
         if (!inheritedOpeningCells &&
             (isPiece(solved[1].placedPiece) || solved[1].board == solved[0].board)) return;
         std::vector<TimelineStep> retryRaw = raw;
-        if (!isPiece(retryRaw.front().piece)) retryRaw.front().pieceIdentityFlexible = true;
+        if (!isPiece(retryRaw.front().piece) &&
+            !openingPieceVisibleInRaw(settings->openingPieceVisible, retryRaw))
+            retryRaw.front().pieceIdentityFlexible = true;
         std::vector<TimelineStep> retried = TetrisEngine::beamSearch(retryRaw, *settings);
         std::cerr << "opening_resolve=1 player=" << player
                   << " phases=" << retried.size() << '/' << raw.size() << '\n';
@@ -8190,8 +8223,8 @@ bool refinePlacementOrderObservations(
     auto refinedBoardsP2 = output.boardObservationsP2;
     refinedBoardsP1.insert(refinedBoardsP1.end(), extraP1.begin(), extraP1.end());
     refinedBoardsP2.insert(refinedBoardsP2.end(), extraP2.begin(), extraP2.end());
-    auto refinedRawP1 = buildRawTimelineFromFlatBoards(p1Phases, refinedBoardsP1);
-    auto refinedRawP2 = buildRawTimelineFromFlatBoards(p2Phases, refinedBoardsP2);
+    auto refinedRawP1 = buildRawTimelineFromFlatBoards(p1Phases, refinedBoardsP1, settings.openingPieceVisible);
+    auto refinedRawP2 = buildRawTimelineFromFlatBoards(p2Phases, refinedBoardsP2, settings.openingPieceVisible);
 
     // v69: the rebuilt raw timeline re-derives every identity from NEXT, which
     // silently discarded a validated board-driven identity repair from the
@@ -8815,6 +8848,9 @@ struct VideoRangeAnalyzer::Impl {
     std::filesystem::path modelPath;
     Settings settings;
     ReusableAnalysisModels models;
+    // v84: the start returned by the last findQueueMoveStart() when it was the
+    // quiet frame before the queue moved (-1 otherwise).
+    double quietStartSeconds = -1;
 
     Impl(std::filesystem::path inputValue,
          std::filesystem::path modelValue,
@@ -8862,6 +8898,10 @@ bool VideoRangeAnalyzer::analyze(double startSeconds, double endSeconds,
     status.success.store(false);
     status.cancel.store(false);
     error.clear();
+    // v84: the range start is the quiet frame before the GO spawn (the caller rounds it to a
+    // frame, so allow under one frame of difference).
+    impl_->settings.openingPieceVisible = impl_->quietStartSeconds >= 0 &&
+        std::abs(startSeconds - impl_->quietStartSeconds) < 0.02;
     if (!analyzeVideoImpl(
             impl_->input, impl_->modelPath, impl_->settings, status,
             output, error, endSeconds, &impl_->models, false,
@@ -8936,6 +8976,7 @@ bool VideoRangeAnalyzer::findQueueMoveStart(
         error = "The range analyzer is not initialized";
         return false;
     }
+    impl_->quietStartSeconds = -1;
     if (!std::isfinite(goFirstSeconds) || !std::isfinite(searchEndSeconds) ||
         goFirstSeconds < 0 || searchEndSeconds <= goFirstSeconds + .000001) {
         error = "Invalid queue-move search range";
@@ -9036,14 +9077,17 @@ bool VideoRangeAnalyzer::findQueueMoveStart(
             // not from the frame where three slots had already changed. Starting at the detection
             // frame lost the pre-move NEXT/HOLD state and could miss the first lock or HOLD
             // (aMzI 56: start 0.27 s after GO exit).
-            // v83e: opt-in (TR_QUEUE_MOVE_START_BEFORE=1). Starting before the slide makes the GO
-            // piece visible as NEXT head, but the opening path (TR_OPENING_PIECE_FLEXIBLE) still
-            // assumes the GO piece is hidden and adds a flexible lock, which placed the GO piece twice
-            // in main56 match 9. The opening path must learn about this before it can be the default.
+            // v84: on by default again (TR_QUEUE_MOVE_START_BEFORE=0 restores the detection
+            // frame). The GO piece is then visible as NEXT head in the first phase, and
+            // analyze() marks the range with Settings::openingPieceVisible so the opening
+            // adds no hidden flexible piece (v83 placed the GO piece's lock in the first
+            // phase in main56 match 9).
             const char* before = std::getenv("TR_QUEUE_MOVE_START_BEFORE");
-            const bool startBefore = before && std::string(before) == "1";
-            const std::int64_t startTick = startBefore && lastQuietTick >= 0 ? lastQuietTick : frame.time100ns;
+            const bool startBefore = !(before && std::string(before) == "0");
+            const bool quiet = startBefore && lastQuietTick >= 0;
+            const std::int64_t startTick = quiet ? lastQuietTick : frame.time100ns;
             result.startSeconds = static_cast<double>(startTick) / 10000000.0;
+            if (impl_ && quiet) impl_->quietStartSeconds = result.startSeconds;
             result.endSeconds = result.startSeconds;
             result.consecutiveFrames = changed;
             return true;
@@ -9732,8 +9776,8 @@ bool prepareRecoveryObservations(double videoDurationSeconds, const Settings& se
         ? buildQueuePhasesFromSamples(output.queueObservationsP2, settings, videoDurationSeconds)
         : std::vector<QueuePhase>{};
 
-    output.rawP1 = buildRawTimelineFromFlatBoards(p1Phases, output.boardObservationsP1);
-    output.rawP2 = buildRawTimelineFromFlatBoards(p2Phases, output.boardObservationsP2);
+    output.rawP1 = buildRawTimelineFromFlatBoards(p1Phases, output.boardObservationsP1, settings.openingPieceVisible);
+    output.rawP2 = buildRawTimelineFromFlatBoards(p2Phases, output.boardObservationsP2, settings.openingPieceVisible);
     if (settings.forceEmptyOpening) {
         const auto occupied = [](const std::vector<BoardObservation>& boards) {
             return boards.empty() ? 0 : static_cast<int>(std::count_if(
@@ -9900,8 +9944,8 @@ bool reanalyzeQueueObservations(const Settings& settings, RecoveryOutput& output
         ? buildQueuePhasesFromSamples(output.queueObservationsP2, settings, output.videoDurationSeconds)
         : std::vector<QueuePhase>{};
 
-    auto rawP1 = buildRawTimelineFromFlatBoards(p1Phases, output.boardObservationsP1);
-    auto rawP2 = buildRawTimelineFromFlatBoards(p2Phases, output.boardObservationsP2);
+    auto rawP1 = buildRawTimelineFromFlatBoards(p1Phases, output.boardObservationsP1, settings.openingPieceVisible);
+    auto rawP2 = buildRawTimelineFromFlatBoards(p2Phases, output.boardObservationsP2, settings.openingPieceVisible);
     const auto carryManualAnchors = [](const std::vector<TimelineStep>& previous,
                                        std::vector<TimelineStep>& rebuilt) {
         std::vector<bool> claimed(rebuilt.size(), false);

@@ -185,6 +185,11 @@ struct Settings {
     // when the fading ceremony graphic overlaps the board CNN crop. Generic
     // single-video analysis keeps this off because it may start mid-game.
     bool forceEmptyOpening = false;
+    // v84: the range starts at the last quiet frame before the queue moved
+    // (TR_QUEUE_MOVE_START_BEFORE=1), so the GO piece is still shown as NEXT
+    // head in the first phase and spawns at the next transition. The opening
+    // then needs no hidden flexible piece. Set per range by analyze().
+    bool openingPieceVisible = false;
     // PERFECT CLEAR's white/orange board effect is systematically decoded as
     // a tall L/G stack.  Experimental builds can quarantine only those short
     // observation runs, retain both rise/no-rise physics, and let the first
