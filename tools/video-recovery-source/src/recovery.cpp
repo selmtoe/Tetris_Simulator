@@ -4640,7 +4640,10 @@ bool openingPieceVisibleInRaw(bool settingVisible, const std::vector<TimelineSte
         return false;
     const Cell goPiece = first.next.front();
     if (second.piece != goPiece && second.hold != goPiece) return false;
-    return second.startSeconds - first.startSeconds <= 0.2;
+    // The GO spawn follows the quiet start frame within one frame (0.013-0.02 s in main56).
+    // A later "spawn" is the second piece after a hidden GO piece locked fast (main56 match
+    // 41/51 P2: 0.18 s), so that opening keeps its flexible hidden-piece slot.
+    return second.startSeconds - first.startSeconds <= 0.07;
 }
 
 std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases,
@@ -4674,7 +4677,7 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
             !isPiece(result.front().piece) && !result.front().manuallyFixed) {
             if (openingPieceVisibleInRaw(openingPieceVisible, result)) {
                 static std::atomic<int> logged{0};
-                if (logged.fetch_add(1) < 64)
+                if (logged.fetch_add(1) < 4096)
                     std::cerr << "opening_piece_visible=1 piece=" << cellChar(result.front().next.front())
                               << " spawn=" << result[1].startSeconds << '\n';
             } else {
