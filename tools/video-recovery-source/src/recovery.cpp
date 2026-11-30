@@ -1186,6 +1186,113 @@ std::string logicalLockedPieces(
     return result;
 }
 
+#ifndef __EMSCRIPTEN__
+// v87 (experimental): the event model (tools/event-model). From the raw HOLD and NEXT readings of
+// every scan (never the decoder's own ACTIVE / decoded values) it gives, per scan, the probability
+// that a piece locked and that HOLD was pressed. The logical queue decoder adds the HOLD
+// probability as evidence for or against each candidate's HOLD operations, so a swap hidden by a
+// grey or frozen HOLD box can still be chosen. Loaded only when TR_EVENT_MODEL names the ONNX
+// file and TR_EVENT_MODEL_WEIGHT > 0; otherwise nothing changes.
+class EventModel {
+public:
+    static const EventModel* instance() {
+        static const std::unique_ptr<EventModel> model = create();
+        return model.get();
+    }
+
+    static double weight() {
+        static const double value = [] {
+            const char* text = std::getenv("TR_EVENT_MODEL_WEIGHT");
+            return text && *text ? std::max(0.0, std::atof(text)) : 0.0;
+        }();
+        return value;
+    }
+
+    // Probabilities (lock, hold) per sample; empty on failure.
+    std::vector<std::array<float, 2>> run(const std::vector<QueueRecognitionSample>& samples) const {
+        const std::size_t n = samples.size();
+        std::vector<std::array<float, 2>> out;
+        if (n == 0) return out;
+        static const std::string pieces = "IJLOSTZ";
+        const auto code = [&](Cell piece) -> int64_t {
+            if (!isPiece(piece)) return 0;
+            const auto at = pieces.find(cellChar(piece));
+            return at == std::string::npos ? 0 : static_cast<int64_t>(at + 1);
+        };
+        std::vector<int64_t> obs(n * 7, 0);
+        std::vector<float> flag(n * 7, 0.0f), dt(n, 0.0f);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& o = samples[i].observation;
+            obs[i * 7 + 1] = code(o.hold);           // slot 0 (ACTIVE) stays 0: it is decoder output
+            for (std::size_t s = 0; s < 5; ++s) obs[i * 7 + 2 + s] = s < o.next.size() ? code(o.next[s]) : 0;
+            flag[i * 7] = o.holdUnclear ? 1.0f : 0.0f;
+            for (std::size_t s = 0; s < 5; ++s) flag[i * 7 + 1 + s] = o.nextUnclear[s] ? 1.0f : 0.0f;
+            if (i > 0) {
+                dt[i] = static_cast<float>(std::clamp(
+                    std::round((samples[i].timeSeconds - samples[i - 1].timeSeconds) * 1000.0), 0.0, 65535.0));
+            }
+        }
+        // The decoder is run several times on the same samples (repair passes); reuse the answer.
+        std::uint64_t key = 1469598103934665603ull ^ n;
+        const auto mix = [&](std::uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+        for (std::size_t i = 0; i < n * 7; ++i) mix(static_cast<std::uint64_t>(obs[i]) * 3 + (flag[i] > 0 ? 1 : 0));
+        for (std::size_t i = 0; i < n; ++i) mix(static_cast<std::uint64_t>(dt[i]));
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto found = cache_.find(key);
+            if (found != cache_.end()) return found->second;
+        }
+        const std::array<int64_t, 3> shape{1, static_cast<int64_t>(n), 7};
+        const std::array<int64_t, 2> dtShape{1, static_cast<int64_t>(n)};
+        Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        std::array<Ort::Value, 3> inputs{
+            Ort::Value::CreateTensor<int64_t>(memory, obs.data(), obs.size(), shape.data(), shape.size()),
+            Ort::Value::CreateTensor<float>(memory, flag.data(), flag.size(), shape.data(), shape.size()),
+            Ort::Value::CreateTensor<float>(memory, dt.data(), dt.size(), dtShape.data(), dtShape.size())};
+        const char* inputNames[] = {"obs", "flag", "dt"};
+        const char* outputNames[] = {"prob"};
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto result = session_->Run(Ort::RunOptions{nullptr}, inputNames, inputs.data(), inputs.size(),
+                                        outputNames, 1);
+            const float* prob = result.front().GetTensorData<float>();
+            out.resize(n);
+            for (std::size_t i = 0; i < n; ++i) out[i] = {prob[i * 2], prob[i * 2 + 1]};
+            if (cache_.size() > 64) cache_.clear();
+            cache_[key] = out;
+        } catch (const std::exception& error) {
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true)) std::cerr << "event_model_error=" << error.what() << '\n';
+            out.clear();
+        }
+        return out;
+    }
+
+private:
+    static std::unique_ptr<EventModel> create() {
+        const char* path = std::getenv("TR_EVENT_MODEL");
+        if (!path || !*path || weight() <= 0) return nullptr;
+        try {
+            auto model = std::make_unique<EventModel>();
+            Ort::SessionOptions options;
+            options.SetIntraOpNumThreads(2);
+            const std::filesystem::path file(path);
+            model->session_ = std::make_unique<Ort::Session>(model->env_, file.c_str(), options);
+            std::cerr << "event_model_loaded=" << path << " weight=" << weight() << '\n';
+            return model;
+        } catch (const std::exception& error) {
+            std::cerr << "event_model_load_error=" << error.what() << '\n';
+            return nullptr;
+        }
+    }
+
+    Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "event-model"};
+    std::unique_ptr<Ort::Session> session_;
+    mutable std::mutex mutex_;
+    mutable std::map<std::uint64_t, std::vector<std::array<float, 2>>> cache_;
+};
+#endif
+
 std::vector<QueuePhase> decodeLogicalQueuePhases(
     std::vector<QueueRecognitionSample>& samples,
     const Settings& settings, double duration, double startSeconds = 0,
@@ -1194,6 +1301,30 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
         samples, resolveQueueConfirmSamples(settings),
         settings.queueUnclearHoldIsEvidence && !holdUnclearNotEvidenceEnabled());
     if (runs.empty()) return {};
+    // v87: HOLD probability of the event model, per sample (empty when the model is off).
+    std::vector<float> eventHold;
+#ifndef __EMSCRIPTEN__
+    if (const EventModel* model = EventModel::instance()) {
+        const auto probabilities = model->run(samples);
+        eventHold.reserve(probabilities.size());
+        for (const auto& p : probabilities) eventHold.push_back(p[1]);
+    }
+#endif
+    // Evidence for the HOLD operations of the transition into runs[event]: the strongest HOLD
+    // probability between the previous run's confirmation and a few scans after this one's.
+    const auto eventHoldScore = [&](std::size_t event, int holds) -> double {
+        if (eventHold.empty() || event == 0) return 0;
+        const std::size_t lo = runs[event - 1].confirmed + 1;
+        const std::size_t hi = std::min(eventHold.size() - 1, runs[event].confirmed + 3);
+        float best = 0;
+        for (std::size_t i = lo; i <= hi && i < eventHold.size(); ++i) best = std::max(best, eventHold[i]);
+        const double p = std::clamp(static_cast<double>(best), .02, .98);
+#ifndef __EMSCRIPTEN__
+        return EventModel::weight() * (holds > 0 ? std::log(p) : std::log(1.0 - p));
+#else
+        return 0;
+#endif
+    };
 
     LogicalQueueNode seed;
     seed.state.queue = runs.front().queue;
@@ -1311,7 +1442,8 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
                 LogicalQueueNode node;
                 node.state = transition.first;
                 node.score = parent.score + emission - holds * .35 +
-                             logicalOperationOrderScore(transition.second);
+                             logicalOperationOrderScore(transition.second) +
+                             eventHoldScore(event, holds);
                 node.parent = parentIndex;
                 node.event = static_cast<int>(event);
                 node.queueAdvance = advance;
