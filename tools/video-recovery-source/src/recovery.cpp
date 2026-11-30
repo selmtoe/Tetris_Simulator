@@ -1686,8 +1686,7 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
             for (const Cell c : runs[e].queue) std::cerr << (isPiece(c) ? cellChar(c) : '-');
             std::cerr << " p=" << best << " holds=" << (node.totalHolds - prev.totalHolds)
                       << " active=" << (isPiece(node.state.active) ? cellChar(node.state.active) : '-')
-                      << " step=" << (node.score - prev.score) << '
-';
+                      << " step=" << (node.score - prev.score) << '\n';
         }
     }
     std::vector<QueuePhase> selected = buildPath(selectedPath, true);
