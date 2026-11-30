@@ -43,6 +43,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 
 namespace tr {
 
@@ -1232,15 +1233,30 @@ public:
                     std::round((samples[i].timeSeconds - samples[i - 1].timeSeconds) * 1000.0), 0.0, 65535.0));
             }
         }
-        // The decoder is run several times on the same samples (repair passes); reuse the answer.
-        std::uint64_t key = 1469598103934665603ull ^ n;
-        const auto mix = [&](std::uint64_t v) { key = (key ^ v) * 1099511628211ull; };
-        for (std::size_t i = 0; i < n * 7; ++i) mix(static_cast<std::uint64_t>(obs[i]) * 3 + (flag[i] > 0 ? 1 : 0));
-        for (std::size_t i = 0; i < n; ++i) mix(static_cast<std::uint64_t>(dt[i]));
+        // The decoder runs many times on overlapping ranges of the same scans (start search,
+        // repair passes), so remember the answer per scan (its time and readings) and reuse it
+        // when nearly every scan of the request is already known.
+        std::vector<std::uint64_t> keys(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            std::uint64_t key = 1469598103934665603ull ^ static_cast<std::uint64_t>(
+                std::llround(samples[i].timeSeconds * 1000.0));
+            const auto mix = [&](std::uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+            for (std::size_t s = 0; s < 7; ++s) mix(static_cast<std::uint64_t>(obs[i * 7 + s]) * 3 + (flag[i * 7 + s] > 0 ? 1 : 0));
+            keys[i] = key;
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const auto found = cache_.find(key);
-            if (found != cache_.end()) return found->second;
+            std::size_t known = 0;
+            for (const auto key : keys) known += memo_.count(key);
+            if (known * 50 >= n * 49) {       // 98% or more already known
+                out.assign(n, {0.0f, 0.0f});
+                for (std::size_t i = 0; i < n; ++i) {
+                    const auto found = memo_.find(keys[i]);
+                    if (found != memo_.end()) out[i] = found->second;
+                    else if (i > 0) out[i] = out[i - 1];
+                }
+                return out;
+            }
         }
         const std::array<int64_t, 3> shape{1, static_cast<int64_t>(n), 7};
         const std::array<int64_t, 2> dtShape{1, static_cast<int64_t>(n)};
@@ -1252,14 +1268,17 @@ public:
         const char* inputNames[] = {"obs", "flag", "dt"};
         const char* outputNames[] = {"prob"};
         try {
-            std::lock_guard<std::mutex> lock(mutex_);
+            // Ort::Session::Run is thread-safe; only the memo needs the lock.
             auto result = session_->Run(Ort::RunOptions{nullptr}, inputNames, inputs.data(), inputs.size(),
                                         outputNames, 1);
             const float* prob = result.front().GetTensorData<float>();
             out.resize(n);
             for (std::size_t i = 0; i < n; ++i) out[i] = {prob[i * 2], prob[i * 2 + 1]};
-            if (cache_.size() > 64) cache_.clear();
-            cache_[key] = out;
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (memo_.size() > 4000000) memo_.clear();
+            for (std::size_t i = 0; i < n; ++i) memo_[keys[i]] = out[i];
+            ++runs_;
+            if (std::getenv("TR_EVENT_MODEL_DIAG")) std::cerr << "event_model_run n=" << n << " runs=" << runs_ << '\n';
         } catch (const std::exception& error) {
             static std::atomic<bool> reported{false};
             if (!reported.exchange(true)) std::cerr << "event_model_error=" << error.what() << '\n';
@@ -1289,7 +1308,8 @@ private:
     Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "event-model"};
     std::unique_ptr<Ort::Session> session_;
     mutable std::mutex mutex_;
-    mutable std::map<std::uint64_t, std::vector<std::array<float, 2>>> cache_;
+    mutable std::unordered_map<std::uint64_t, std::array<float, 2>> memo_;
+    mutable std::uint64_t runs_ = 0;
 };
 #endif
 
