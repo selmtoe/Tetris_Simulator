@@ -1351,7 +1351,21 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
         const std::size_t lo = runs[event].first >= 4 ? runs[event].first - 4 : 0;
         const std::size_t hi = std::min(eventHold.size() - 1, runs[event].confirmed + 2);
         float best = 0;
-        for (std::size_t i = lo; i <= hi && i < eventHold.size(); ++i) best = std::max(best, eventHold[i]);
+        const std::size_t here = runs[event].first;
+        const std::size_t before = runs[event - 1].first;
+        const std::size_t after = event + 1 < runs.size() ? runs[event + 1].first : SIZE_MAX;
+        for (std::size_t i = lo; i <= hi && i < eventHold.size(); ++i) {
+            // v87f (gate 2): a model peak belongs to the nearest run edge only, so a
+            // HOLD-box flicker that splits one hold into two close edges is not
+            // rewarded twice.
+            if (EventModel::gate() == 2) {
+                const std::size_t own = i > here ? i - here : here - i;
+                const std::size_t prev = i > before ? i - before : before - i;
+                const std::size_t next = after == SIZE_MAX ? SIZE_MAX : (i > after ? i - after : after - i);
+                if (prev < own || next < own) continue;
+            }
+            best = std::max(best, eventHold[i]);
+        }
         const double p = std::clamp(static_cast<double>(best), .02, .98);
 #ifndef __EMSCRIPTEN__
         if (EventModel::gate() == 1) {
