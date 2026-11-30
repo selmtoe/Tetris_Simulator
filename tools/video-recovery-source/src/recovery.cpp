@@ -1338,12 +1338,16 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
         settings.queueUnclearHoldIsEvidence && !holdUnclearNotEvidenceEnabled());
     if (runs.empty()) return {};
     // v87: HOLD probability of the event model, per sample (empty when the model is off).
-    std::vector<float> eventHold;
+    std::vector<float> eventHold, eventLock;
 #ifndef __EMSCRIPTEN__
     if (const EventModel* model = EventModel::instance()) {
         const auto probabilities = model->run(samples);
         eventHold.reserve(probabilities.size());
-        for (const auto& p : probabilities) eventHold.push_back(p[1]);
+        eventLock.reserve(probabilities.size());
+        for (const auto& p : probabilities) {
+            eventHold.push_back(p[1]);
+            eventLock.push_back(p[0]);
+        }
     }
 #endif
     // v87k (gate 5): every model HOLD peak (p >= .5) must be explained by exactly one HOLD
@@ -1353,7 +1357,7 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
     std::vector<char> peakCovered;
     std::vector<std::vector<std::pair<std::size_t, double>>> peakDue;
 #ifndef __EMSCRIPTEN__
-    if (!eventHold.empty() && EventModel::gate() == 5) {
+    if (!eventHold.empty() && (EventModel::gate() == 5 || EventModel::gate() == 6)) {
         peakCovered.assign(runs.size(), 0);
         peakDue.assign(runs.size(), {});
         const double origin = samples.front().timeSeconds;
@@ -1362,10 +1366,23 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
             if (v < .5f || v <= eventHold[i - 1] || v < eventHold[i + 1]) continue;
             const double t = samples[i].timeSeconds;
             if (t - origin < 1.0) continue;
+            // v87l (gate 6): the HOLD cannot move past the model's next lock (a lock peak
+            // without HOLD says that piece was placed, not swapped: 4z5O #2 P2 8.50 s).
+            double upper = t + .35;
+            if (EventModel::gate() == 6) {
+                for (std::size_t j = i + 1; j + 1 < eventLock.size() && j < samples.size(); ++j) {
+                    if (samples[j].timeSeconds > upper) break;
+                    if (samples[j].timeSeconds < t + .05) continue;
+                    if (eventLock[j] >= .5f && eventLock[j] > eventLock[j - 1] && eventLock[j] >= eventLock[j + 1]) {
+                        upper = std::min(upper, samples[j].timeSeconds - .02);
+                        break;
+                    }
+                }
+            }
             std::size_t first = runs.size(), last = 0;
             for (std::size_t e = 1; e < runs.size(); ++e) {
                 const double edge = samples[runs[e].first].timeSeconds;
-                if (edge < t - .06 || edge > t + .35) continue;
+                if (edge < t - .06 || edge > upper) continue;
                 first = std::min(first, e);
                 last = std::max(last, e);
                 peakCovered[e] = 1;
