@@ -1331,11 +1331,16 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
     }
 #endif
     // Evidence for the HOLD operations of the transition into runs[event]: the strongest HOLD
-    // probability between the previous run's confirmation and a few scans after this one's.
+    // probability near the edge where this run's readings appear (the model marks a HOLD where
+    // the HOLD box changes, or at the lock when the box never shows it).
+    // v87c: the window is only the edge (a wider one borrowed a neighbouring HOLD: main56 match
+    // 11 P2 28.95 s), and the opening second is left to the opening rules (the GO piece makes
+    // the model see a false HOLD there: main56 match 20).
     const auto eventHoldScore = [&](std::size_t event, int holds) -> double {
         if (eventHold.empty() || event == 0) return 0;
-        const std::size_t lo = runs[event - 1].confirmed + 1;
-        const std::size_t hi = std::min(eventHold.size() - 1, runs[event].confirmed + 3);
+        if (samples[runs[event].first].timeSeconds - samples.front().timeSeconds < 1.0) return 0;
+        const std::size_t lo = runs[event].first >= 4 ? runs[event].first - 4 : 0;
+        const std::size_t hi = std::min(eventHold.size() - 1, runs[event].confirmed + 2);
         float best = 0;
         for (std::size_t i = lo; i <= hi && i < eventHold.size(); ++i) best = std::max(best, eventHold[i]);
         const double p = std::clamp(static_cast<double>(best), .02, .98);
