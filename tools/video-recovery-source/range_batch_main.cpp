@@ -1567,7 +1567,15 @@ int wmain(int argc, wchar_t** argv) {
                 continue;
             }
             for (int side = 1; side <= 2; ++side) {
-                const auto& raw = side == 1 ? output.rawP1 : output.rawP2;
+                auto raw = side == 1 ? output.rawP1 : output.rawP2;
+                // TR_BOARD_BENCH_GARBAGE=1: keep the solved garbage rises (only the board
+                // readings are under test, not the garbage search).
+                if (const char* keep = std::getenv("TR_BOARD_BENCH_GARBAGE"); keep && *keep == '1') {
+                    const auto& solvedLabels = side == 1 ? output.p1 : output.p2;
+                    for (std::size_t i = 0; i < raw.size() && i < solvedLabels.size(); ++i) {
+                        raw[i].garbage = solvedLabels[i].garbage;
+                    }
+                }
                 const auto solved = tr::TetrisEngine::beamSearch(raw, settings);
                 out << "CASE " << line << " p" << side << ' ' << solved.size() << '\n';
                 for (const auto& step : solved) {
