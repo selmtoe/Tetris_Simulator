@@ -1551,6 +1551,7 @@ int wmain(int argc, wchar_t** argv) {
             std::cerr << "settings_error=" << error << '\n';
             return 1;
         }
+        settings.forceEmptyOpening = true;
         std::ifstream list{std::filesystem::path(argv[2])};
         std::ofstream out{std::filesystem::path(argv[3])};
         std::string line;
