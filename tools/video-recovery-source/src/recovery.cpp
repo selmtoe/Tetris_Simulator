@@ -1671,6 +1671,25 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
     };
 
     const std::vector<int> selectedPath = nodePath(beam.front());
+    if (const char* trace = std::getenv("TR_EVENT_EDGE_TRACE"); trace && *trace) {
+        // Per edge on the selected path: time, HOLD reading, unclear, model HOLD max, holds, score step.
+        for (std::size_t e = 1; e < selectedPath.size() && e < runs.size(); ++e) {
+            if (selectedPath[e] < 0 || selectedPath[e - 1] < 0) continue;
+            const auto& node = nodes[static_cast<std::size_t>(selectedPath[e])];
+            const auto& prev = nodes[static_cast<std::size_t>(selectedPath[e - 1])];
+            float best = 0;
+            const std::size_t lo = runs[e].first >= 4 ? runs[e].first - 4 : 0;
+            for (std::size_t i = lo; i <= runs[e].confirmed + 2 && i < eventHold.size(); ++i) best = std::max(best, eventHold[i]);
+            std::cerr << "edge " << e << " t=" << samples[runs[e].first].timeSeconds
+                      << " hold=" << (isPiece(runs[e].observedHold) ? cellChar(runs[e].observedHold) : '-')
+                      << " q=";
+            for (const Cell c : runs[e].queue) std::cerr << (isPiece(c) ? cellChar(c) : '-');
+            std::cerr << " p=" << best << " holds=" << (node.totalHolds - prev.totalHolds)
+                      << " active=" << (isPiece(node.state.active) ? cellChar(node.state.active) : '-')
+                      << " step=" << (node.score - prev.score) << '
+';
+        }
+    }
     std::vector<QueuePhase> selected = buildPath(selectedPath, true);
     if (alternativePhases) {
         alternativePhases->clear();
