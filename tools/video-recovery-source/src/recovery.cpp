@@ -41,6 +41,7 @@
 #include <numeric>
 #include <ostream>
 #include <set>
+#include <random>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -9120,6 +9121,148 @@ bool refinePlacementOrderObservations(
     return true;
 }
 
+// Board-reading noise for robustness benchmarks (TR_BOARD_NOISE=<strength>, TR_BOARD_NOISE_SEED).
+// It imitates the misreads measured on 6,239 clean matches (tools/board-noise): small blobs of
+// 1-4 cells around the top of the stack (mostly empty read as a piece, then a piece read as
+// empty, a wrong colour, garbage read as empty), occasional 2-3 row bands (line-clear and
+// effect flashes), short whole-board one-row shifts (garbage rise timing) and short blank
+// frames. Each event lasts several frames like a real misread. Off unless the variable is set.
+static void applyBoardNoise(std::vector<BoardObservation>& samples, int player) {
+    const char* text = std::getenv("TR_BOARD_NOISE");
+    if (!text || !*text || samples.empty()) return;
+    const double strength = std::atof(text);
+    if (!(strength > 0)) return;
+    const char* seedText = std::getenv("TR_BOARD_NOISE_SEED");
+    std::mt19937_64 rng(static_cast<std::uint64_t>(seedText ? std::atoll(seedText) : 1) * 1000003ull +
+                        static_cast<std::uint64_t>(player));
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    const auto randint = [&](int lo, int hi) {
+        return std::min(hi, lo + static_cast<int>(unit(rng) * (hi - lo + 1)));
+    };
+    std::sort(samples.begin(), samples.end(),
+              [](const BoardObservation& a, const BoardObservation& b) { return a.timeSeconds < b.timeSeconds; });
+    const double start = samples.front().timeSeconds;
+    const double end = samples.back().timeSeconds;
+    const auto setCell = [](BoardObservation& o, int cell, Cell value) {
+        o.board[static_cast<std::size_t>(cell)] = value;
+        for (int c = 0; c < CellClassCount; ++c) {
+            o.probabilities[probabilityIndex(cell, static_cast<Cell>(c))] =
+                c == static_cast<int>(value) ? .97f : .03f / 8;
+        }
+    };
+    const auto stackTop = [](const BoardObservation& o) {
+        for (int y = 2; y < VisibleRows; ++y) {
+            int filled = 0;
+            for (int x = 0; x < BoardWidth; ++x) filled += o.board[static_cast<std::size_t>(index(x, y))] != Cell::Empty;
+            if (filled >= 3) return y;
+        }
+        return VisibleRows;
+    };
+    const Cell pieces[7] = {Cell::I, Cell::L, Cell::O, Cell::Z, Cell::T, Cell::J, Cell::S};
+    struct Event {
+        double t0 = 0, t1 = 0;
+        int kind = 0;
+        std::vector<int> cells;
+        Cell value = Cell::Empty;
+        int depth = 0;
+    };
+    std::vector<Event> events;
+    const auto poisson = [&](double ratePerSecond) {
+        std::vector<double> times;
+        if (ratePerSecond <= 0) return times;
+        double t = start;
+        while (true) {
+            t += -std::log(std::max(1e-12, unit(rng))) / ratePerSecond;
+            if (t >= end) break;
+            times.push_back(t);
+        }
+        return times;
+    };
+    for (const double t : poisson(1.0 * strength)) {     // small blobs
+        Event e;
+        e.t0 = t;
+        e.t1 = t + (60 + unit(rng) * 340) / 1000.0;
+        const double k = unit(rng);
+        e.kind = k < .55 ? 0 : k < .80 ? 1 : k < .92 ? 2 : 3;   // E->P, P->E, P->P, G->E
+        const double d = unit(rng);
+        e.depth = d < .15 ? -1 : d < .35 ? 0 : d < .55 ? 1 : d < .70 ? 2 : d < .80 ? 3 : randint(4, 10);
+        const double s = unit(rng);
+        const int size = s < .33 ? 1 : s < .63 ? 2 : s < .83 ? 3 : 4;
+        e.value = pieces[randint(0, 6)];
+        int x = randint(0, BoardWidth - 1);
+        int dy = 0;
+        for (int i = 0; i < size; ++i) {
+            e.cells.push_back(dy * BoardWidth + x);
+            if (unit(rng) < .7) x = std::clamp(x + (unit(rng) < .5 ? -1 : 1), 0, BoardWidth - 1);
+            else dy += 1;
+        }
+        events.push_back(std::move(e));
+    }
+    for (const double t : poisson(.03 * strength)) {     // 2-3 row bands (effects)
+        Event e;
+        e.t0 = t;
+        e.t1 = t + (100 + unit(rng) * 200) / 1000.0;
+        e.kind = 4;
+        e.value = unit(rng) < .5 ? pieces[randint(0, 6)] : Cell::Empty;
+        e.depth = randint(0, 3);
+        const int rows = randint(2, 3);
+        for (int r = 0; r < rows; ++r) for (int x = 0; x < BoardWidth; ++x) e.cells.push_back(r * BoardWidth + x);
+        events.push_back(std::move(e));
+    }
+    for (const double t : poisson(.02 * strength)) {     // board read one row early (rise timing)
+        Event e;
+        e.t0 = t;
+        e.t1 = t + (60 + unit(rng) * 140) / 1000.0;
+        e.kind = 5;
+        e.depth = randint(0, BoardWidth - 1);
+        events.push_back(std::move(e));
+    }
+    for (const double t : poisson(.02 * strength)) {     // blank frames
+        Event e;
+        e.t0 = t;
+        e.t1 = t + (30 + unit(rng) * 70) / 1000.0;
+        e.kind = 6;
+        events.push_back(std::move(e));
+    }
+    std::size_t changed = 0;
+    for (const Event& e : events) {
+        for (auto& o : samples) {
+            if (o.timeSeconds < e.t0 || o.timeSeconds > e.t1) continue;
+            ++changed;
+            if (e.kind == 6) {
+                for (int c = 0; c < BoardWidth * VisibleRows; ++c) setCell(o, c, Cell::Empty);
+                continue;
+            }
+            if (e.kind == 5) {
+                const auto old = o.board;
+                for (int y = 0; y < VisibleRows; ++y) {
+                    for (int x = 0; x < BoardWidth; ++x) {
+                        const Cell v = y + 1 < VisibleRows ? old[static_cast<std::size_t>(index(x, y + 1))]
+                                                           : (x == e.depth ? Cell::Empty : Cell::Garbage);
+                        setCell(o, index(x, y), v);
+                    }
+                }
+                continue;
+            }
+            const int base = std::clamp(stackTop(o) + e.depth, 0, VisibleRows - 1);
+            for (const int rel : e.cells) {
+                const int y = base + rel / BoardWidth;
+                const int x = rel % BoardWidth;
+                if (y < 0 || y >= VisibleRows) continue;
+                const int cell = index(x, y);
+                const Cell now = o.board[static_cast<std::size_t>(cell)];
+                if (e.kind == 4) setCell(o, cell, e.value);
+                else if (e.kind == 0 && now == Cell::Empty) setCell(o, cell, e.value);
+                else if (e.kind == 1 && isPiece(now)) setCell(o, cell, Cell::Empty);
+                else if (e.kind == 2 && isPiece(now)) setCell(o, cell, e.value != now ? e.value : (now == Cell::I ? Cell::T : Cell::I));
+                else if (e.kind == 3 && now == Cell::Garbage) setCell(o, cell, Cell::Empty);
+            }
+        }
+    }
+    std::cerr << "board_noise player=" << player << " strength=" << strength << " events=" << events.size()
+              << " frames_touched=" << changed << " frames=" << samples.size() << '\n';
+}
+
 bool analyzeVideoImpl(const std::filesystem::path& input,
                       const std::filesystem::path& modelPath,
                       const Settings& settings, Status& status,
@@ -9296,6 +9439,8 @@ bool analyzeVideoImpl(const std::filesystem::path& input,
         error = "The source contains no decodable time inside the analysis range";
         return false;
     }
+    applyBoardNoise(output.boardObservationsP1, 1);
+    applyBoardNoise(output.boardObservationsP2, 2);
     if (!prepareRecoveryObservations(reconstructedDuration, settings,
                                      output.queueObservationsP1, output.queueObservationsP2,
                                      output.boardObservationsP1, output.boardObservationsP2,
