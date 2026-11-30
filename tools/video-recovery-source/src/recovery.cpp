@@ -1352,6 +1352,10 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
     // the model see a false HOLD there: main56 match 20).
     const auto eventHoldScore = [&](std::size_t event, int holds) -> double {
         if (eventHold.empty() || event == 0) return 0;
+#ifndef __EMSCRIPTEN__
+        // v87h (gate 3): the model only judges a proposed HOLD; "no HOLD" is never punished.
+        if (EventModel::gate() == 3 && holds <= 0) return 0;
+#endif
         if (samples[runs[event].first].timeSeconds - samples.front().timeSeconds < 1.0) return 0;
         const std::size_t lo = runs[event].first >= 4 ? runs[event].first - 4 : 0;
         const std::size_t hi = std::min(eventHold.size() - 1, runs[event].confirmed + 2);
