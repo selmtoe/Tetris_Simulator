@@ -118,6 +118,8 @@ class Diagnostics:
             return {'cause': 'video', 'note': f'ゲーム画面が止まっている（{first[0]}秒〜 {first[1]}秒間）' if first[0] is not None else 'ゲーム画面が止まっている'}
         if cls == 'engine':
             return {'cause': 'engine', 'note': '矛盾の前に画面の停止なし'}
+        if cls == 'puyo':
+            return {'cause': 'puyo', 'note': 'テトリス対ぷよぷよ（相手がぷよぷよで、テトリスとして解析できない）'}
         return {'cause': 'unchecked', 'note': str(cls or '')}
 
     # ---- 1 試合 ---------------------------------------------------------------
@@ -190,7 +192,7 @@ def summarize(per_video: list[tuple[dict, list[dict]]]) -> dict:
     """全動画の集計と、問題のある試合の一覧。"""
     total = 0
     counts = {'failed': 0, 'opening': 0, 'quality': 0, 'attack': 0, 'order': 0, 'attackOrOrder': 0}
-    causes = {'video': 0, 'engine': 0, 'unchecked': 0, 'excluded': 0}
+    causes = {'video': 0, 'engine': 0, 'puyo': 0, 'unchecked': 0, 'excluded': 0}
     rows = []
     for video, diags in per_video:
         for d in diags:

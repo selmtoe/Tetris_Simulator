@@ -2921,7 +2921,7 @@
     const DIAG_FLAGS = [
         ['attack', '火力が合わない'], ['order', 'ミノ順が合わない'], ['quality', '盤面の一致率が低い'],
         ['opening', '開始盤面の読み違い'], ['failed', '解析が止まった']];
-    const DIAG_CAUSES = [['video', '動画側'], ['engine', 'エンジン側'], ['unchecked', '未確認'], ['excluded', '数えない']];
+    const DIAG_CAUSES = [['video', '動画側'], ['engine', 'エンジン側'], ['puyo', 'ぷよぷよ相手'], ['unchecked', '未確認'], ['excluded', '数えない']];
     const diagFlagLabel = key => (DIAG_FLAGS.find(item => item[0] === key) || [key, key])[1];
     const diagCauseLabel = key => (DIAG_CAUSES.find(item => item[0] === key) || [key, key])[1];
 
@@ -2994,7 +2994,7 @@
             card(counts.attack || 0, '火力が合わない'), card(counts.order || 0, 'ミノ順が合わない'),
             card(counts.quality || 0, '盤面の一致率が低い'), card(counts.opening || 0, '開始盤面の読み違い'),
             card(counts.failed || 0, '解析が止まった'),
-            card(causes.video || 0, '└ 動画側'), card(causes.engine || 0, '└ エンジン側'), card(causes.unchecked || 0, '└ 未確認'));
+            card(causes.video || 0, '└ 動画側'), card(causes.engine || 0, '└ エンジン側'), card(causes.puyo || 0, '└ ぷよぷよ相手'), card(causes.unchecked || 0, '└ 未確認'));
         root.append(cards);
 
         state.diagFilter = state.diagFilter || { flag: '', cause: '' };

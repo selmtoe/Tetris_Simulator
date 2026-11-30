@@ -353,3 +353,4 @@ html[data-readonly] [data-local-only]{display:none!important}
 :root[data-lab-theme="dark"] .lab-diag-badge{color:#e6e1d6!important}
 .lab-match-diag{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
 .lab-diag-filters button[aria-pressed="true"]{background:color-mix(in srgb,currentColor 14%,transparent);font-weight:600}
+.lab-diag-badge.is-puyo{color:#2f6b45;background:color-mix(in srgb,#4a9a6a 14%,transparent)}
