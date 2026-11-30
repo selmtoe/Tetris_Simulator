@@ -121,3 +121,28 @@
 - **おじゃまの穴の位置で火力の区切りを決める**: 1 回の火力でも穴の列が途中で変わる（6 段から 2 段相殺した残り 4 段が [16,16,1,1]）。使えない。
 - **HOLD 欄の「不明」への切り替わりを「HOLD が押された」証拠にする**: きれいな 800 試合で、切り替わりのうち本当に HOLD が
   押されていたのは 32%、HOLD が押されたうち切り替わっていたのは 6%（`scratch/attack-recheck/unclear_onset.py`）。使えない。
+
+### 3.5 Noisy-reading benchmark: old beam search vs event model (2026-11-30)
+
+`tools/event-model/bench_queue.py` + engine `--queue-bench` (b42d44f). 1,385 player-sides from the
+8 videos held out of event-model training; their raw HOLD/NEXT readings are corrupted with the
+training noise (`train_events.corrupt`) at strength 0.5 / 1.0 (/ 1.5), and both decoders solve the
+same readings. Truth = the real analysis labels (last cut-off move excluded).
+Caveat: the noise is the same family the model was trained on, so it favours the model somewhat.
+
+| noise | decoder | exact sequence | per move (piece+HOLD) |
+|---|---|---|---|
+| none | old (weight 0) | 98.8% | 99.92% |
+| none | v87 (weight 2, no gate) | 97.2% | 99.87% |
+| none | v87e gate=1 weight 1 | 98.8% | 99.92% |
+| 0.5 | old | 19.6% | 90.45% |
+| 0.5 | v87 | 31.8% | 93.29% |
+| 0.5 | v87e gate=1 weight 1 | 33.0% | 93.54% |
+| 1.0 | old | 6.5% | 80.06% |
+| 1.0 | v87 | 9.5% | 83.23% |
+| 1.0 | v87e gate=1 weight 1 | 9.7% | 83.33% |
+
+v87 without the gate put a HOLD one move early on 28 clean sides (the model's HOLD peak leaks into
+the neighbouring edge). `TR_EVENT_MODEL_GATE=1` (v87e, 50eda42) consults the model only where the
+HOLD box was unclear near the edge: clean results become identical to the old decoder while the
+noisy gains stay. Engines frozen: 8ff59413102f_v87d-bench, ec27fe5bcb5f_v87e-gate.
