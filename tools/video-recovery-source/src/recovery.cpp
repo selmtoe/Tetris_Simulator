@@ -5051,7 +5051,8 @@ public:
     // main56 time). Each request is (samples, active, hold); ok[i] tells whether out[i] is valid.
     void readMany(const std::vector<const std::vector<BoardObservation>*>& samples,
                   const std::vector<Cell>& active, const std::vector<Cell>& hold,
-                  std::vector<BoardProbabilities>& out, std::vector<char>& ok) const {
+                  std::vector<BoardProbabilities>& out, std::vector<char>& ok,
+                  const std::vector<std::pair<double, double>>* windows = nullptr) const {
         constexpr int K = 6;
         static const std::array<Cell, CellClassCount> order{
             Cell::Empty, Cell::Garbage, Cell::S, Cell::Z, Cell::L, Cell::J, Cell::O, Cell::I, Cell::T};
@@ -5065,11 +5066,22 @@ public:
         const std::size_t m = used.size();
         std::vector<float> logits(m * K * 200 * CellClassCount);
         std::vector<float> activeHot(m * 7, 0.0f), holdHot(m * 7, 0.0f), shortFlag(m, 0.0f);
+        // v88 (reader v4): each frame's position inside the phase window (0 = start, 1 = end of
+        // the used part, the same rule as the training data). Only for models with a "pos" input.
+        std::vector<float> position(m * K, 0.0f);
         for (std::size_t j = 0; j < m; ++j) {
             const auto& list = *samples[used[j]];
             for (int k = 0; k < K; ++k) {
                 const std::size_t pick = list.size() == 1 ? 0 : static_cast<std::size_t>(
                     std::lround(static_cast<double>(k) * (list.size() - 1) / (K - 1)));
+                if (windows && used[j] < windows->size()) {
+                    const auto [from, to] = (*windows)[used[j]];
+                    position[j * K + static_cast<std::size_t>(k)] = to > from
+                        ? static_cast<float>(std::clamp((list[pick].timeSeconds - from) / (to - from), 0.0, 1.0))
+                        : 0.0f;
+                } else {
+                    position[j * K + static_cast<std::size_t>(k)] = static_cast<float>(k) / (K - 1);
+                }
                 const auto& probabilities = list[pick].probabilities;
                 float* base = logits.data() + ((j * K + static_cast<std::size_t>(k)) * 200) * CellClassCount;
                 for (int cell = 0; cell < 200; ++cell) {
@@ -5091,12 +5103,16 @@ public:
         const std::array<int64_t, 2> pieceShape{static_cast<int64_t>(m), 7};
         const std::array<int64_t, 2> shortShape{static_cast<int64_t>(m), 1};
         Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        std::array<Ort::Value, 4> inputs{
-            Ort::Value::CreateTensor<float>(memory, logits.data(), logits.size(), logitsShape.data(), logitsShape.size()),
-            Ort::Value::CreateTensor<float>(memory, activeHot.data(), activeHot.size(), pieceShape.data(), pieceShape.size()),
-            Ort::Value::CreateTensor<float>(memory, holdHot.data(), holdHot.size(), pieceShape.data(), pieceShape.size()),
-            Ort::Value::CreateTensor<float>(memory, shortFlag.data(), shortFlag.size(), shortShape.data(), shortShape.size())};
-        const char* inputNames[] = {"logits", "active", "hold", "short"};
+        const std::array<int64_t, 2> positionShape{static_cast<int64_t>(m), K};
+        std::vector<Ort::Value> inputs;
+        inputs.push_back(Ort::Value::CreateTensor<float>(memory, logits.data(), logits.size(), logitsShape.data(), logitsShape.size()));
+        inputs.push_back(Ort::Value::CreateTensor<float>(memory, activeHot.data(), activeHot.size(), pieceShape.data(), pieceShape.size()));
+        inputs.push_back(Ort::Value::CreateTensor<float>(memory, holdHot.data(), holdHot.size(), pieceShape.data(), pieceShape.size()));
+        inputs.push_back(Ort::Value::CreateTensor<float>(memory, shortFlag.data(), shortFlag.size(), shortShape.data(), shortShape.size()));
+        if (hasPosition_) {
+            inputs.push_back(Ort::Value::CreateTensor<float>(memory, position.data(), position.size(), positionShape.data(), positionShape.size()));
+        }
+        const char* inputNames[] = {"logits", "active", "hold", "short", "pos"};
         const char* outputNames[] = {"board"};
         try {
             auto result = session_->Run(Ort::RunOptions{nullptr}, inputNames, inputs.data(), inputs.size(),
@@ -5137,7 +5153,8 @@ private:
             options.SetIntraOpNumThreads(1);
             const std::filesystem::path file(path);
             model->session_ = std::make_unique<Ort::Session>(model->env_, file.c_str(), options);
-            std::cerr << "phase_reader_loaded=" << path << '\n';
+            model->hasPosition_ = model->session_->GetInputCount() >= 5;
+            std::cerr << "phase_reader_loaded=" << path << " position_input=" << model->hasPosition_ << '\n';
             return model;
         } catch (const std::exception& error) {
             std::cerr << "phase_reader_load_error=" << error.what() << '\n';
@@ -5147,6 +5164,7 @@ private:
 
     Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "phase-reader"};
     std::unique_ptr<Ort::Session> session_;
+    bool hasPosition_ = false;
 };
 #endif
 
@@ -5200,7 +5218,13 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
         }
         std::vector<BoardProbabilities> read;
         std::vector<char> ok;
-        reader->readMany(requests, actives, holds, read, ok);
+        std::vector<std::pair<double, double>> windows(result.size());
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const double from = phases[i].start, duration = phases[i].end - phases[i].start;
+            const double usable = duration > .85 ? duration - (duration <= .90 ? .80 : .85) : duration;
+            windows[i] = {from, from + std::max(usable, 1.0 / 30)};
+        }
+        reader->readMany(requests, actives, holds, read, ok, &windows);
         for (std::size_t i = 0; i < result.size(); ++i) {
             if (!ok[i]) continue;
             result[i].readerProbabilities = read[i];
