@@ -1208,6 +1208,15 @@ public:
         }();
         return value;
     }
+    // v87e: TR_EVENT_MODEL_GATE=1 uses the model only where the HOLD box was
+    // unclear near the edge (on clean readings the queue evidence decides).
+    static int gate() {
+        static const int value = [] {
+            const char* text = std::getenv("TR_EVENT_MODEL_GATE");
+            return text && *text ? std::atoi(text) : 0;
+        }();
+        return value;
+    }
 
     // Probabilities (lock, hold) per sample; empty on failure.
     std::vector<std::array<float, 2>> run(const std::vector<QueueRecognitionSample>& samples) const {
@@ -1345,6 +1354,12 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
         for (std::size_t i = lo; i <= hi && i < eventHold.size(); ++i) best = std::max(best, eventHold[i]);
         const double p = std::clamp(static_cast<double>(best), .02, .98);
 #ifndef __EMSCRIPTEN__
+        if (EventModel::gate() == 1) {
+            bool unclear = false;
+            for (std::size_t i = runs[event - 1].first; i <= hi && i < samples.size() && !unclear; ++i)
+                unclear = samples[i].observation.holdUnclear;
+            if (!unclear) return 0;
+        }
         return EventModel::weight() * (holds > 0 ? std::log(p) : std::log(1.0 - p));
 #else
         return 0;
