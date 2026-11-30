@@ -1541,6 +1541,47 @@ CompletedRange analyzeRange(DetectedRange range, std::size_t totalHint,
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
+    // Board solver benchmark: <exe> --board-bench <list.txt> <out.txt> <settings.ini>
+    // list.txt names training/v2 (autosave) files, one per line. Each is re-solved from its
+    // per-move board readings ("observed") and the placements are written per side.
+    if (argc >= 5 && std::wcscmp(argv[1], L"--board-bench") == 0) {
+        tr::Settings settings;
+        std::string error;
+        if (!tr::loadSettings(std::filesystem::path(argv[4]), settings, error)) {
+            std::cerr << "settings_error=" << error << '\n';
+            return 1;
+        }
+        std::ifstream list{std::filesystem::path(argv[2])};
+        std::ofstream out{std::filesystem::path(argv[3])};
+        std::string line;
+        int cases = 0;
+        while (std::getline(list, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            tr::RecoveryOutput output;
+            tr::TrainingImportInfo info;
+            const std::filesystem::path path = std::filesystem::u8path(line);
+            if (!tr::loadTrainingAnnotation(path, output, info, error)) {
+                out << "CASE " << line << " ERROR " << error << '\n';
+                continue;
+            }
+            for (int side = 1; side <= 2; ++side) {
+                const auto& raw = side == 1 ? output.rawP1 : output.rawP2;
+                const auto solved = tr::TetrisEngine::beamSearch(raw, settings);
+                out << "CASE " << line << " p" << side << ' ' << solved.size() << '\n';
+                for (const auto& step : solved) {
+                    out << (tr::isPiece(step.placedPiece) ? tr::cellChar(step.placedPiece) : '-')
+                        << step.placementX << ',' << step.placementY << ',' << step.placementRotation
+                        << (step.recoveryUnresolved ? "!" : "") << ' ';
+                }
+                out << '\n';
+            }
+            out.flush();
+            ++cases;
+        }
+        std::cerr << "board_bench_cases=" << cases << '\n';
+        return 0;
+    }
     // Queue decoder benchmark: <exe> --queue-bench <in.txt> <out.txt> <settings.ini>
     if (argc >= 5 && std::wcscmp(argv[1], L"--queue-bench") == 0) {
         tr::Settings settings;
