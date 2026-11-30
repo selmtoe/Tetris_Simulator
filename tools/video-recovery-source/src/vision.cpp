@@ -1387,6 +1387,40 @@ Board VisionAnalyzer::makeFullBoard(const VisibleBoard& visible) {
 BoardObservation VisionAnalyzer::aggregate(const std::vector<BoardObservation>& samples) {
     BoardObservation result;
     if (samples.empty()) return result;
+    // v89 (TR_CLEAR_GAP_REJECT=1): a frame in which an empty row has a stack of 5+ cells above it
+    // and more blocks below is the middle of a line-clear animation (the cleared rows flash white
+    // and read as empty, the rows above have not dropped yet). A settled board can never look like
+    // that, so such frames are dropped while other frames remain. Without this, a short phase that
+    // contains the next lock's clear animation makes an earlier identical piece look like it
+    // cleared those rows (XTve #31 P2 L,L; O1rC0 #43 L,L; UEKo #38 I,I; NECYJ #30 L,L).
+    static const bool rejectClearGap = [] {
+        const char* v = std::getenv("TR_CLEAR_GAP_REJECT");
+        return v && std::string(v) == "1";
+    }();
+    if (rejectClearGap && samples.size() > 1) {
+        const auto inClearAnimation = [](const BoardObservation& sample) {
+            std::array<int, VisibleRows> filled{};
+            for (int y = 0; y < VisibleRows; ++y) {
+                for (int x = 0; x < BoardWidth; ++x) {
+                    filled[static_cast<std::size_t>(y)] += sample.board[static_cast<std::size_t>(y * BoardWidth + x)] != Cell::Empty;
+                }
+            }
+            for (int y = 1; y + 1 < VisibleRows; ++y) {
+                if (filled[static_cast<std::size_t>(y)] > 1) continue;
+                bool stackAbove = false, blocksBelow = false;
+                for (int above = 0; above < y; ++above) stackAbove = stackAbove || filled[static_cast<std::size_t>(above)] >= 5;
+                for (int below = y + 1; below < VisibleRows; ++below) blocksBelow = blocksBelow || filled[static_cast<std::size_t>(below)] >= 5;
+                if (stackAbove && blocksBelow) return true;
+            }
+            return false;
+        };
+        std::vector<BoardObservation> settled;
+        settled.reserve(samples.size());
+        for (const BoardObservation& sample : samples) {
+            if (!inClearAnimation(sample)) settled.push_back(sample);
+        }
+        if (!settled.empty() && settled.size() < samples.size()) return aggregate(settled);
+    }
     // 白いエフェクトに覆われたサンプルは捨てる（全部該当するならそのまま使う）。
     const float EffectRejectRatio = [] {
         if (const char* v = std::getenv("TR_EFFECT_REJECT_RATIO")) {
