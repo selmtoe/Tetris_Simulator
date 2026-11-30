@@ -2914,6 +2914,124 @@
         }
     }
 
+
+    // ---- 試合の診断（手元の PPT Lab だけ） ---------------------------------------
+    // 「解析失敗」1 つではなく、何が合わないのか（火力・ミノ順・盤面の一致率・開始盤面・解析の停止）と、
+    // 原因の見立て（ゲーム画面の停止＝動画側 / 停止なし＝エンジン側 / 未確認）を出す。
+    const DIAG_FLAGS = [
+        ['attack', '火力が合わない'], ['order', 'ミノ順が合わない'], ['quality', '盤面の一致率が低い'],
+        ['opening', '開始盤面の読み違い'], ['failed', '解析が止まった']];
+    const DIAG_CAUSES = [['video', '動画側'], ['engine', 'エンジン側'], ['unchecked', '未確認'], ['excluded', '数えない']];
+    const diagFlagLabel = key => (DIAG_FLAGS.find(item => item[0] === key) || [key, key])[1];
+    const diagCauseLabel = key => (DIAG_CAUSES.find(item => item[0] === key) || [key, key])[1];
+
+    function diagBadges(diag) {
+        const wrap = node('span', null, 'lab-match-diag');
+        (diag.flags || []).forEach(flag => {
+            let text = diagFlagLabel(flag);
+            if (flag === 'attack' && diag.attack && diag.attack.count) text += ' ×' + diag.attack.count;
+            if (flag === 'order' && diag.order && diag.order.count) text += ' ×' + diag.order.count;
+            wrap.append(node('span', text, 'lab-diag-badge is-' + flag));
+        });
+        if (diag.cause) wrap.append(node('span', diagCauseLabel(diag.cause), 'lab-diag-badge is-' + diag.cause));
+        return wrap;
+    }
+
+    function diagDetailText(diag) {
+        const parts = [];
+        const sideText = side => (side === 'p1' ? '1P' : side === 'p2' ? '2P' : '');
+        if (diag.attack && diag.attack.count) {
+            parts.push('説明できないおじゃま ' + diag.attack.count + ' 回（計 ' + diag.attack.lines + ' 段）、最初は '
+                + diag.attack.first + ' 秒 ' + sideText(diag.attack.side));
+        }
+        if (diag.order && diag.order.count) {
+            parts.push('ミノ順の警告 ' + diag.order.count + ' 件、最初は ' + diag.order.first + ' 秒 ' + sideText(diag.order.side));
+        }
+        if (diag.status && diag.status !== 'complete') parts.push('解析の状態: ' + diag.status);
+        if (diag.note) parts.push(diagCauseLabel(diag.cause) + ': ' + diag.note);
+        return parts.join(' / ');
+    }
+
+    async function loadDiagnostics(refresh) {
+        state.diagnostics = await api('/api/diagnostics' + (refresh ? '?refresh=1' : ''));
+        if (state.diagnostics.pending) {
+            clearTimeout(state.diagTimer);
+            state.diagTimer = setTimeout(async () => {
+                if (state.view !== 'diagnosis') return;
+                try { await loadDiagnostics(); } catch (error) { return; }
+                if (state.view === 'diagnosis') renderDiagnosis();
+            }, 3000);
+        }
+    }
+
+    function renderDiagnosis() {
+        const root = node('section', null, 'lab-video-library');
+        mainView.replaceChildren(root);
+        const header = node('div', null, 'lab-video-library-heading');
+        header.append(node('h2', '試合の診断'));
+        const refresh = node('button', '集計し直す', 'btn-outline');
+        refresh.type = 'button';
+        refresh.addEventListener('click', async () => {
+            try { await loadDiagnostics(true); } catch (error) { toast(error.message); }
+            renderDiagnosis();
+        });
+        header.append(refresh);
+        root.append(header);
+        root.append(node('p', '手元の PPT Lab だけの画面です（公開版には出ません）。火力・ミノ順のつじつまが合わない試合は、'
+            + '最初の矛盾より前にゲーム画面が止まっていれば「動画側」、止まっていなければ「エンジン側」と見立てます'
+            + '（動画を調べていない試合は「未確認」）。', 'lab-diag-note'));
+        const data = state.diagnostics || {};
+        if (data.error) { root.append(node('p', data.error, 'lab-diag-note')); return; }
+        if (!data.rows) {
+            root.append(node('p', '集計しています… ' + (data.done || 0) + ' / ' + (data.total || '?') + ' 本（初回だけ数分かかります）', 'lab-diag-note'));
+            return;
+        }
+        const counts = data.counts || {}, causes = data.causes || {};
+        const cards = node('div', null, 'lab-diag-cards');
+        const card = (value, label) => { const c = node('div', null, 'lab-diag-card'); c.append(node('b', value), node('span', label)); return c; };
+        cards.append(card(data.total, '試合（全部）'),
+            card(counts.attackOrOrder || 0, '火力かミノ順が合わない'),
+            card(counts.attack || 0, '火力が合わない'), card(counts.order || 0, 'ミノ順が合わない'),
+            card(counts.quality || 0, '盤面の一致率が低い'), card(counts.opening || 0, '開始盤面の読み違い'),
+            card(counts.failed || 0, '解析が止まった'),
+            card(causes.video || 0, '└ 動画側'), card(causes.engine || 0, '└ エンジン側'), card(causes.unchecked || 0, '└ 未確認'));
+        root.append(cards);
+
+        state.diagFilter = state.diagFilter || { flag: '', cause: '' };
+        const filterRow = (label, items, key) => {
+            const row = node('div', null, 'lab-diag-filters');
+            row.append(node('span', label, 'lab-diag-label'));
+            [['', 'すべて']].concat(items).forEach(([value, text]) => {
+                const button = node('button', text, 'btn-outline');
+                button.type = 'button';
+                button.setAttribute('aria-pressed', String(state.diagFilter[key] === value));
+                button.addEventListener('click', () => { state.diagFilter[key] = value; renderDiagnosis(); });
+                row.append(button);
+            });
+            return row;
+        };
+        root.append(filterRow('問題', DIAG_FLAGS, 'flag'), filterRow('原因', DIAG_CAUSES, 'cause'));
+
+        const rows = (data.rows || []).filter(item =>
+            (!state.diagFilter.flag || (item.flags || []).includes(state.diagFilter.flag))
+            && (!state.diagFilter.cause || item.cause === state.diagFilter.cause));
+        root.append(node('p', rows.length + ' 試合', 'lab-diag-note'));
+        const list = node('div', null, 'lab-diag-list');
+        rows.forEach(item => {
+            const row = node('button', null, 'lab-diag-row');
+            row.type = 'button';
+            row.append(node('strong', '試合 ' + item.index), node('span', item.title, 'lab-diag-title'), diagBadges(item));
+            const detail = diagDetailText(item);
+            if (detail) row.append(node('span', detail, 'lab-diag-detail'));
+            row.addEventListener('click', () => {
+                state.pendingMatch = Number(item.index) || 0;
+                location.hash = '#video/' + item.videoId;
+            });
+            list.append(row);
+        });
+        root.append(list);
+    }
+
     function renderSettings() {
         const root = node('section', null, 'lab-video-library');
         mainView.replaceChildren(root);
@@ -3217,6 +3335,7 @@
         else if (state.view === 'names') renderNames();
         else if (state.view === 'tetofu') renderTetofu();
         else if (state.view === 'tags') renderTags();
+        else if (state.view === 'diagnosis') renderDiagnosis();
         else if (state.view === 'settings') {
             const parts = String(location.hash || '').replace(/^#/, '').split('/');
             if (parts[1]) state.settingsTab = decodeURIComponent(parts[1]);
@@ -4576,6 +4695,12 @@
                         '試合 ' + row.index + '（' + failureLabel + '）');
                     jump.append(node('span', failureLabel, 'lab-match-failed'));
                 }
+                const diag = state.diagByIndex && state.diagByIndex.get(Number(row.index));
+                if (diag && diag.flags && diag.flags.length) {
+                    const badges = diagBadges(diag);
+                    badges.title = diagDetailText(diag);
+                    jump.append(badges);
+                }
                 jump.append(playerNames(row));
                 // 開幕テンプレ（名前を付けた1巡目）
                 const openingNames = [row.p1Opening, row.p2Opening].filter(Boolean);
@@ -4872,6 +4997,14 @@
         state.matches = Array.isArray(body.matches) ? body.matches : [];
         state.matchGroups = Array.isArray(body.groups) ? body.groups : [];
         state.warning = body.warning || '';
+        // 試合ごとの診断（手元の PPT Lab だけ）。取れなくても一覧はそのまま出す
+        state.diagByIndex = new Map();
+        if (window.PPT_STATIC !== true) {
+            try {
+                const diag = await api('/api/diagnostics/' + videoId);
+                (diag.matches || []).forEach(item => state.diagByIndex.set(Number(item.index), item));
+            } catch (error) { /* 診断が無くても続ける */ }
+        }
     }
 
     function applyName(row, side, value) {
@@ -5810,7 +5943,7 @@
 
     function viewFromHash() {
         const name = hashParts()[0];
-        return ['videos', 'tetofu', 'tags', 'names', 'video', 'settings'].includes(name) ? name : 'videos';
+        return ['videos', 'tetofu', 'tags', 'names', 'video', 'settings', 'diagnosis'].includes(name) ? name : 'videos';
     }
 
     async function route() {
@@ -5892,6 +6025,9 @@
                 await loadTetofu();
             } else if (state.view === 'settings') {
                 await loadSettings();
+            }
+            else if (state.view === 'diagnosis') {
+                await loadDiagnostics();
             }
             else await loadVideos();
         } catch (error) {

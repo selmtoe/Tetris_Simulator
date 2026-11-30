@@ -2180,6 +2180,17 @@ class Handler(BaseHTTPRequestHandler):
             if not source.is_file():
                 return self.send_error_json('動画ファイルが見つかりません', 404)
             return self.send_media(source)
+        if path == '/api/diagnostics':
+            query = parse_qs(urlsplit(self.path).query)
+            return self.send_json(diagnostics_summary(refresh=query.get('refresh', [''])[0] == '1'))
+        if path.startswith('/api/diagnostics/'):
+            video = STORE.video(path[len('/api/diagnostics/'):])
+            if not video:
+                return self.send_error_json('動画が見つかりません', 404)
+            rows = diagnose_video(video)
+            if DIAG is not None:
+                threading.Thread(target=DIAG.save, daemon=True).start()
+            return self.send_json({'matches': rows})
         if path.startswith('/api/videos/') and path.endswith('/matches'):
             video_id = path[len('/api/videos/'):-len('/matches')]
             video = STORE.video(video_id)
@@ -2779,6 +2790,69 @@ def make_visual_name_recall(crop_dir: Path, store, threshold: float = 0.985):
     return recall
 
 
+
+# ---- 試合の診断（手元の PPT Lab 限定。公開版には出さない） -------------------------
+DIAG = None
+_DIAG_SUMMARY: dict = {'value': None}
+_DIAG_LOCK = threading.Lock()
+
+
+def _diag_winners(video: dict, manifest: Path) -> dict[int, str]:
+    try:
+        light = REVIEW.light(str(video['id']), manifest) if REVIEW is not None else {}
+    except Exception:  # noqa: BLE001 - 勝敗が取れなくても診断は出す
+        light = {}
+    out = {}
+    for row in light.get('matches') or []:
+        try:
+            out[int(row.get('index') or 0)] = str(row.get('winner') or '')
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def diagnose_video(video: dict) -> list[dict]:
+    manifest = Path(video.get('manifest') or '')
+    if DIAG is None or not manifest.is_file():
+        return []
+    return DIAG.video(video, match_analysis_info(manifest), _diag_winners(video, manifest))
+
+
+def _diagnose_all() -> None:
+    import diagnosis as diagnosis_module
+    state = DIAG.state
+    with _DIAG_LOCK:
+        if state['running']:
+            return
+        state.update(running=True, done=0, error='')
+    try:
+        videos = [v for v in STORE.videos() if v.get('manifest') and Path(v['manifest']).is_file()]
+        state['total'] = len(videos)
+        per_video = []
+        for video in videos:
+            try:
+                per_video.append((video, diagnose_video(video)))
+            except Exception as error:  # noqa: BLE001 - 1 本が壊れていても残りは出す
+                state['error'] = f"{video.get('id')}: {error}"[:200]
+            state['done'] += 1
+        DIAG.save()
+        _DIAG_SUMMARY['value'] = diagnosis_module.summarize(per_video)
+        state['finishedAt'] = time.time()
+    finally:
+        state['running'] = False
+
+
+def diagnostics_summary(refresh: bool = False) -> dict:
+    if DIAG is None:
+        return {'error': '診断は使えません'}
+    if refresh or _DIAG_SUMMARY['value'] is None:
+        if not DIAG.state['running']:
+            threading.Thread(target=_diagnose_all, daemon=True, name='ppt-diagnostics').start()
+        if _DIAG_SUMMARY['value'] is None or refresh:
+            return {'pending': True, 'done': DIAG.state['done'], 'total': DIAG.state['total']}
+    return dict(_DIAG_SUMMARY['value'], pending=bool(DIAG.state['running']))
+
+
 def main() -> int:
     global STORE, JOBS, REVIEW
     parser = argparse.ArgumentParser(description='PPT Lab local server')
@@ -2803,6 +2877,11 @@ def main() -> int:
     MATCH_SUMMARY_FILE = args.data / 'cache' / 'match-summary.json'
     MOVE_TIMES = MoveTimes(args.data / 'cache' / 'move-times.json')
     DRIFT = DriftCache(args.data / 'cache' / 'board-drift.json')
+    global DIAG
+    from diagnosis import Diagnostics
+    DIAG = Diagnostics(args.data / 'cache' / 'diagnostics.json')
+    # 全試合の診断を裏で作っておく（手元の画面の「診断」で使う）
+    threading.Thread(target=_diagnose_all, daemon=True, name='ppt-diagnostics').start()
     # 設定「プレイヤー名の記憶を自動適用」がオフなら、記憶から名前を引かない（OCR のまま出す）
     AUTO_APPLY_NAMES[0] = bool(STORE.settings().get('autoApplyNames', True))
 
