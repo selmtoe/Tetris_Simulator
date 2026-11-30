@@ -1350,14 +1350,20 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
     // v87c: the window is only the edge (a wider one borrowed a neighbouring HOLD: main56 match
     // 11 P2 28.95 s), and the opening second is left to the opening rules (the GO piece makes
     // the model see a false HOLD there: main56 match 20).
-    const auto eventHoldScore = [&](std::size_t event, int holds) -> double {
+    const auto eventHoldScore = [&](std::size_t event, int holds, int parentHolds) -> double {
         if (eventHold.empty() || event == 0) return 0;
 #ifndef __EMSCRIPTEN__
         // v87h (gate 3): the model only judges a proposed HOLD; "no HOLD" is never punished.
         if (EventModel::gate() == 3 && holds <= 0) return 0;
 #endif
         if (samples[runs[event].first].timeSeconds - samples.front().timeSeconds < 1.0) return 0;
-        const std::size_t lo = runs[event].first >= 4 ? runs[event].first - 4 : 0;
+        std::size_t lo = runs[event].first >= 4 ? runs[event].first - 4 : 0;
+#ifndef __EMSCRIPTEN__
+        // v87i (gate 4): when the previous edge already used a HOLD, a peak at or
+        // before this edge belongs to that HOLD; "no HOLD here" is judged only on
+        // the frames after this edge (one HOLD is not punished twice).
+        if (EventModel::gate() == 4 && holds <= 0 && parentHolds > 0) lo = runs[event].first + 1;
+#endif
         const std::size_t hi = std::min(eventHold.size() - 1, runs[event].confirmed + 2);
         float best = 0;
         const std::size_t here = runs[event].first;
@@ -1506,7 +1512,9 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
                 node.state = transition.first;
                 node.score = parent.score + emission - holds * .35 +
                              logicalOperationOrderScore(transition.second) +
-                             eventHoldScore(event, holds);
+                             eventHoldScore(event, holds,
+                                            parent.totalHolds - (parent.parent >= 0
+                                                ? nodes[static_cast<std::size_t>(parent.parent)].totalHolds : 0));
                 node.parent = parentIndex;
                 node.event = static_cast<int>(event);
                 node.queueAdvance = advance;
