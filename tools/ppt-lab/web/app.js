@@ -2968,7 +2968,7 @@
         const root = node('section', null, 'lab-video-library');
         mainView.replaceChildren(root);
         const header = node('div', null, 'lab-video-library-heading');
-        header.append(node('h2', '試合の診断'));
+        header.append(node('h2', 'Diagnosis'));
         const refresh = node('button', '集計し直す', 'btn-outline');
         refresh.type = 'button';
         refresh.addEventListener('click', async () => {
