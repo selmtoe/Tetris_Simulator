@@ -146,3 +146,23 @@ v87 without the gate put a HOLD one move early on 28 clean sides (the model's HO
 the neighbouring edge). `TR_EVENT_MODEL_GATE=1` (v87e, 50eda42) consults the model only where the
 HOLD box was unclear near the edge: clean results become identical to the old decoder while the
 noisy gains stay. Engines frozen: 8ff59413102f_v87d-bench, ec27fe5bcb5f_v87e-gate.
+
+### 3.6 Making the event model safe on clean readings (v87e–v87l, 2026-11-30)
+
+Subset benchmark (1,385 clean + 1,385 at noise 0.5 + 1,385 at noise 1.0; exact sequence / per move, piece+HOLD):
+
+| decoder | clean | noise 0.5 | noise 1.0 |
+|---|---|---|---|
+| old | 98.8% / 99.92% | 19.6% / 90.45% | 6.5% / 80.06% |
+| v87 (gate 0, w2) | 97.2% / 99.87% | 31.8% / 93.29% | 9.5% / 83.23% |
+| v87e gate 1 (unclear only) | 98.8% / 99.92% | 33.0% / 93.54% | 9.7% / 83.33% |
+| v87h gate 3 (score proposed HOLDs only) | 98.8% / 99.92% | 20.1% / 90.71% | 6.5% / 80.53% |
+| v87k gate 5 (each peak = exactly one HOLD within -0.06..+0.35 s) | 98.8% / 99.92% | 32.8% / 93.63% | 11.8% / 86.31% |
+| v87l gate 6 (gate 5, range ends before the model's next lock) | 98.7% / 99.91% | 37.9% / 94.90% | 15.5% / 88.07% |
+
+- The memo did not contaminate the benchmark (TR_EVENT_MODEL_MEMO=0 gives identical numbers).
+- The gain comes from the "missing HOLD" penalty. The clean false HOLDs came from the same penalty: the model puts the HOLD peak at the spawn, the HOLD box changes ~0.2 s later at the next edge, and per-edge windows charged one peak twice. Gate 5 fixes that by construction.
+- 21 non-video failure clips: v85d 15, v87 16 (4z5O #2 fixed only by a near tie: luck), v87e 15, v87k 15, **v87l 16** (4z5O #2 fixed on purpose; gGD3 #49 14 -> 7 errors).
+- main56 A/B (alternating, same PC state): v87l per-match sum 337.5 / 338.0 s vs v85d 321.4 / 325.1 s (+4.5%); matches 11 and 20 no longer slow. Deterministic across two runs.
+- main56 v87l differs from v85d in matches 9, 22, 24, 47 (9 and 24: last move). **Match 47 P1 move 42 (20.51 s) is a v87l regression**, confirmed on the video (green S is placed; v87l says T via HOLD). The HOLD box shows a Z shape from 20.8 s while S is still falling, and the model gives a false HOLD peak (0.83) at the S spawn. Match 22 P2 move 29 not yet checked.
+- Not deployable yet. Engines frozen: v87e ec27fe5bcb5f, v87f b4092ae05e35, v87g 82ecde87842d, v87h cd5682db97d4, v87i 6a4e97504e5f, v87j a6ec3832e44f, v87k 764e5916dc44, v87l e0add3f1ff82.
