@@ -877,6 +877,8 @@ struct LogicalQueueNode {
     // HOLD,T,lock,HOLD,I,lock = TI). Keep that distinction until board
     // evidence has had a chance to choose between them.
     std::string lockedSignature;
+    // v87k (event model gate 5): last edge on this path that used a HOLD.
+    int lastHoldEvent = -1;
 };
 
 bool sameLogicalQueueState(const LogicalQueueState& left, const LogicalQueueState& right) {
@@ -1344,6 +1346,34 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
         for (const auto& p : probabilities) eventHold.push_back(p[1]);
     }
 #endif
+    // v87k (gate 5): every model HOLD peak (p >= .5) must be explained by exactly one HOLD
+    // at an edge from 0.06 s before to 0.35 s after it (the HOLD box is often read one edge
+    // after the spawn where the model puts the peak). The missing-HOLD cost is charged once,
+    // at the last allowed edge; a HOLD at an edge no peak covers keeps the window cost.
+    std::vector<char> peakCovered;
+    std::vector<std::vector<std::pair<std::size_t, double>>> peakDue;
+#ifndef __EMSCRIPTEN__
+    if (!eventHold.empty() && EventModel::gate() == 5) {
+        peakCovered.assign(runs.size(), 0);
+        peakDue.assign(runs.size(), {});
+        const double origin = samples.front().timeSeconds;
+        for (std::size_t i = 1; i + 1 < eventHold.size() && i < samples.size(); ++i) {
+            const float v = eventHold[i];
+            if (v < .5f || v <= eventHold[i - 1] || v < eventHold[i + 1]) continue;
+            const double t = samples[i].timeSeconds;
+            if (t - origin < 1.0) continue;
+            std::size_t first = runs.size(), last = 0;
+            for (std::size_t e = 1; e < runs.size(); ++e) {
+                const double edge = samples[runs[e].first].timeSeconds;
+                if (edge < t - .06 || edge > t + .35) continue;
+                first = std::min(first, e);
+                last = std::max(last, e);
+                peakCovered[e] = 1;
+            }
+            if (first < runs.size()) peakDue[last].push_back({first, static_cast<double>(v)});
+        }
+    }
+#endif
     // Evidence for the HOLD operations of the transition into runs[event]: the strongest HOLD
     // probability near the edge where this run's readings appear (the model marks a HOLD where
     // the HOLD box changes, or at the lock when the box never shows it).
@@ -1390,6 +1420,29 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
             if (!unclear) return 0;
         }
         return EventModel::weight() * (holds > 0 ? std::log(p) : std::log(1.0 - p));
+#else
+        return 0;
+#endif
+    };
+    const auto eventPeakScore = [&](std::size_t event, int holds, int lastHold) -> double {
+#ifndef __EMSCRIPTEN__
+        if (event == 0 || samples[runs[event].first].timeSeconds - samples.front().timeSeconds < 1.0) return 0;
+        double score = 0;
+        if (holds > 0 && !peakCovered[event]) {
+            const std::size_t lo = runs[event].first >= 4 ? runs[event].first - 4 : 0;
+            const std::size_t hi = std::min(eventHold.size() - 1, runs[event].confirmed + 2);
+            float best = 0;
+            for (std::size_t i = lo; i <= hi; ++i) best = std::max(best, eventHold[i]);
+            score += EventModel::weight() * std::log(std::clamp(static_cast<double>(best), .02, .98));
+        }
+        if (holds <= 0) {
+            for (const auto& [first, p] : peakDue[event]) {
+                if (lastHold < static_cast<int>(first)) {
+                    score += EventModel::weight() * std::log(1.0 - std::clamp(p, .02, .98));
+                }
+            }
+        }
+        return score;
 #else
         return 0;
 #endif
@@ -1512,9 +1565,12 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
                 node.state = transition.first;
                 node.score = parent.score + emission - holds * .35 +
                              logicalOperationOrderScore(transition.second) +
-                             eventHoldScore(event, holds,
-                                            parent.totalHolds - (parent.parent >= 0
-                                                ? nodes[static_cast<std::size_t>(parent.parent)].totalHolds : 0));
+                             (peakDue.empty()
+                                  ? eventHoldScore(event, holds,
+                                                   parent.totalHolds - (parent.parent >= 0
+                                                       ? nodes[static_cast<std::size_t>(parent.parent)].totalHolds : 0))
+                                  : eventPeakScore(event, holds, parent.lastHoldEvent));
+                node.lastHoldEvent = holds > 0 ? static_cast<int>(event) : parent.lastHoldEvent;
                 node.parent = parentIndex;
                 node.event = static_cast<int>(event);
                 node.queueAdvance = advance;
