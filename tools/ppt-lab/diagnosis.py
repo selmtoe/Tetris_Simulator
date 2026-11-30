@@ -173,6 +173,9 @@ class Diagnostics:
                 d.update(self._cause(video, index))
             else:
                 d['cause'] = '' if not flags else 'unchecked'
+            if d.get('cause') == 'puyo':
+                # 相手がぷよぷよの試合はエラー扱いしない（テトリスとして解析できないのは当然なので）
+                d['flags'], d['puyo'] = [], True
             rows.append(d)
         return rows
 
@@ -194,9 +197,11 @@ def summarize(per_video: list[tuple[dict, list[dict]]]) -> dict:
     counts = {'failed': 0, 'opening': 0, 'quality': 0, 'attack': 0, 'order': 0, 'attackOrOrder': 0}
     causes = {'video': 0, 'engine': 0, 'puyo': 0, 'unchecked': 0, 'excluded': 0}
     rows = []
+    puyo = 0
     for video, diags in per_video:
         for d in diags:
             total += 1
+            puyo += bool(d.get('puyo'))
             for flag in d['flags']:
                 counts[flag] += 1
             if 'attack' in d['flags'] or 'order' in d['flags']:
@@ -205,4 +210,5 @@ def summarize(per_video: list[tuple[dict, list[dict]]]) -> dict:
             if d['flags']:
                 rows.append(dict(d, videoId=video['id'], title=str(video.get('title') or ''),
                                  youtube=youtube_id(str(video.get('source') or ''))))
+    causes['puyo'] = puyo
     return {'total': total, 'counts': counts, 'causes': causes, 'rows': rows, 'at': time.time()}
