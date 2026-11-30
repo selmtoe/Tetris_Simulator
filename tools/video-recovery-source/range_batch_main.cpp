@@ -1541,6 +1541,17 @@ CompletedRange analyzeRange(DetectedRange range, std::size_t totalHint,
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
+    // Queue decoder benchmark: <exe> --queue-bench <in.txt> <out.txt> <settings.ini>
+    if (argc >= 5 && std::wcscmp(argv[1], L"--queue-bench") == 0) {
+        tr::Settings settings;
+        std::string error;
+        if (!tr::loadSettings(std::filesystem::path(argv[4]), settings, error)) {
+            std::cerr << "settings_error=" << error << '\n';
+            return 1;
+        }
+        settings.forceEmptyOpening = true;
+        return tr::runQueueDecodeBench(std::filesystem::path(argv[2]), std::filesystem::path(argv[3]), settings);
+    }
     // Metadata-only edit used by the study manager. Keeping this operation
     // native avoids a fragile textual rewrite of the large autosave JSON.
     const bool setPlayerNamesOnly = argc >= 2 &&

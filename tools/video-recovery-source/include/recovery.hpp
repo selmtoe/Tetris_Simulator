@@ -208,6 +208,9 @@ bool firstRecoveryUnresolved(const RecoveryOutput& output,
                              std::size_t& phase);
 
 bool loadSettings(const std::filesystem::path& path, Settings& settings, std::string& error);
+// Benchmark: decode raw queue readings from a text file (see recovery.cpp).
+int runQueueDecodeBench(const std::filesystem::path& input, const std::filesystem::path& output,
+                        const Settings& settings);
 // Analysis stops at an editable, source-compatible solved timeline.  It does
 // not write files or launch a browser; the native review UI decides when the
 // user has approved the result.

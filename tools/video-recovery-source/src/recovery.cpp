@@ -10666,4 +10666,59 @@ bool recoverVideo(const std::filesystem::path& input, const std::filesystem::pat
     return true;
 }
 
+// Queue decoder benchmark (TR_QUEUE_BENCH): reads raw HOLD/NEXT readings from a
+// text file and writes the decoded phases, so decoders can be compared on the
+// same (optionally corrupted) readings without decoding video.
+// Input: "CASE <id>" then rows "<seconds> <hold|-> <next5> <holdUnclear> <nextUnclear5>", then "END".
+// Output: "CASE <id> <phases>" then one token per phase "<active><hold><h|.>".
+int runQueueDecodeBench(const std::filesystem::path& input, const std::filesystem::path& output,
+                        const Settings& settings) {
+    std::ifstream in(input);
+    std::ofstream out(output);
+    if (!in || !out) return 1;
+    const auto cell = [](char c) {
+        switch (c) {
+        case 'I': return Cell::I; case 'J': return Cell::J; case 'L': return Cell::L; case 'O': return Cell::O;
+        case 'S': return Cell::S; case 'T': return Cell::T; case 'Z': return Cell::Z; default: return Cell::Empty;
+        }
+    };
+    std::string line, id;
+    std::vector<QueueRecognitionSample> samples;
+    int cases = 0;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("CASE ", 0) == 0) { id = line.substr(5); samples.clear(); continue; }
+        if (line == "END") {
+            const double duration = samples.empty() ? 0 : samples.back().timeSeconds + .01;
+            const double start = samples.empty() ? 0 : samples.front().timeSeconds;
+            auto phases = buildQueuePhasesFromSamples(samples, settings, duration, start);
+            out << "CASE " << id << ' ' << phases.size() << '\n';
+            for (const auto& phase : phases) {
+                out << (isPiece(phase.active) ? cellChar(phase.active) : '-')
+                    << (isPiece(phase.hold) ? cellChar(phase.hold) : '-')
+                    << (phase.holdUsed ? 'h' : '.') << ' ';
+            }
+            out << '\n';
+            out.flush();
+            ++cases;
+            continue;
+        }
+        std::istringstream row(line);
+        double t = 0; std::string hold, next, hu, nu;
+        if (!(row >> t >> hold >> next >> hu >> nu)) continue;
+        QueueRecognitionSample sample;
+        sample.timeSeconds = t;
+        sample.observation.cnnUsed = true;
+        sample.observation.hold = cell(hold[0]);
+        for (char c : next) if (cell(c) != Cell::Empty) sample.observation.next.push_back(cell(c));
+        sample.observation.holdUnclear = hu == "1";
+        for (std::size_t k = 0; k < sample.observation.nextUnclear.size() && k < nu.size(); ++k)
+            sample.observation.nextUnclear[k] = nu[k] == '1';
+        samples.push_back(std::move(sample));
+    }
+    std::cerr << "queue_bench_cases=" << cases << '\n';
+    return 0;
+}
+
 } // namespace tr
+
