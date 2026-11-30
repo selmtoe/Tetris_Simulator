@@ -8,7 +8,7 @@ usage: py -3.11 scratch/attack-recheck/census_classify.py
 出力: scratch/attack-recheck/census-classified.json（plan.json は書き換えない）
 """
 from __future__ import annotations
-import copy, json, math, subprocess, sys
+import copy, json, math, os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -65,8 +65,10 @@ def main():
         key = (yt, row['index'])
         if key in DEFECTS:
             continue
-        if key in SKIP:
+        if key in SKIP and not os.environ.get('CENSUS_ONLY_SKIPPED'):
             skipped.append(key); continue
+        if os.environ.get('CENSUS_ONLY_SKIPPED') and key not in SKIP:
+            continue
         targets.append((row, yt))
     yt_dlp = str(ROOT / 'tools' / 'video-recovery-runtime' / 'tools' / 'yt-dlp' / 'yt-dlp.exe')
     ffmpeg = server.find_ffmpeg()
@@ -139,7 +141,7 @@ def main():
         entry['class'] = 'video' if before else 'engine'
         result.append(entry)
         print(entry['class'], j['name'], 'first error', fe, 'freezes', entry['freezes'][:3], flush=True)
-    (HERE / 'census-classified.json').write_text(json.dumps(dict(skipped=skipped, rows=result), ensure_ascii=False, indent=1), encoding='utf-8')
+    (HERE / ('census-skipped.json' if os.environ.get('CENSUS_ONLY_SKIPPED') else 'census-classified.json')).write_text(json.dumps(dict(skipped=skipped, rows=result), ensure_ascii=False, indent=1), encoding='utf-8')
     from collections import Counter
     print(Counter(e['class'] for e in result), 'skipped (not counted by user)', len(skipped))
 
