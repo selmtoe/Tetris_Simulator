@@ -1253,7 +1253,11 @@ public:
             for (std::size_t s = 0; s < 7; ++s) mix(static_cast<std::uint64_t>(obs[i * 7 + s]) * 3 + (flag[i * 7 + s] > 0 ? 1 : 0));
             keys[i] = key;
         }
-        {
+        static const bool memoOff = [] {
+            const char* text = std::getenv("TR_EVENT_MODEL_MEMO");
+            return text && std::string(text) == "0";
+        }();
+        if (!memoOff) {
             std::lock_guard<std::mutex> lock(mutex_);
             std::size_t known = 0;
             for (const auto key : keys) known += memo_.count(key);
@@ -1283,6 +1287,7 @@ public:
             const float* prob = result.front().GetTensorData<float>();
             out.resize(n);
             for (std::size_t i = 0; i < n; ++i) out[i] = {prob[i * 2], prob[i * 2 + 1]};
+            if (memoOff) return out;
             std::lock_guard<std::mutex> lock(mutex_);
             if (memo_.size() > 4000000) memo_.clear();
             for (std::size_t i = 0; i < n; ++i) memo_[keys[i]] = out[i];
