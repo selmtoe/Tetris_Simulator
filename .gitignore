@@ -23,3 +23,7 @@ frozen/models/*/*.zip
 tools/ppt-lab/webdata/
 tools/video-recovery-runtime/tools/
 test-clips/
+
+# event model (操作を当てるモデル) のデータと重み: 大きくなるので git に入れない。消さない。
+dataset-events/
+models-event/
