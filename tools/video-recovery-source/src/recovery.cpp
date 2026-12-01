@@ -5193,8 +5193,47 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
                                            bool openingPieceVisible = false) {
     std::vector<TimelineStep> result;
     result.reserve(phases.size());
+    std::vector<BoardObservation> averagedAll(phases.size());
     for (std::size_t i = 0; i < phases.size(); ++i) {
-        const BoardObservation averaged = i < samples.size() ? VisionAnalyzer::aggregate(samples[i]) : BoardObservation{};
+        if (i < samples.size()) averagedAll[i] = VisionAnalyzer::aggregate(samples[i]);
+    }
+#ifndef __EMSCRIPTEN__
+    // v89g (TR_PHASE_DISTINCT=1): a placed piece always changes the board, so a "place" phase
+    // whose combined board equals the previous or the next phase's board read the wrong moment
+    // (in a fast phase the frames are: before the previous lock / the previous clear / this piece
+    // already placed). Then keep only the frames that differ from both neighbours (bTL5 #12 P2 T,T).
+    static const bool phaseDistinct = [] {
+        const char* v = std::getenv("TR_PHASE_DISTINCT");
+        return v && std::string(v) == "1";
+    }();
+    if (phaseDistinct && phases.size() >= 3) {
+        const auto distance = [](const BoardObservation& a, const BoardObservation& b) {
+            int d = 0;
+            for (std::size_t c = 0; c < a.board.size(); ++c) d += (a.board[c] == Cell::Empty) != (b.board[c] == Cell::Empty);
+            return d;
+        };
+        const std::vector<BoardObservation> original = averagedAll;
+        for (std::size_t i = 1; i + 1 < phases.size() && i + 1 < samples.size(); ++i) {
+            if (phases[i].action != "place" || samples[i].size() < 2) continue;
+            const BoardObservation& before = original[i - 1];
+            const BoardObservation& after = original[i + 1];
+            if (distance(original[i], before) > 1 && distance(original[i], after) > 1) continue;
+            std::vector<BoardObservation> distinct;
+            for (const BoardObservation& sample : samples[i]) {
+                const BoardObservation single = VisionAnalyzer::aggregate(std::vector<BoardObservation>{sample});
+                if (distance(single, before) > 0 && distance(single, after) > 0) distinct.push_back(sample);
+            }
+            if (!distinct.empty() && distinct.size() < samples[i].size()) {
+                averagedAll[i] = VisionAnalyzer::aggregate(distinct);
+                if (std::getenv("TR_AGG_DUMP"))
+                    std::fprintf(stderr, "[distinct] phase %.3f-%.3f kept %zu of %zu\n", phases[i].start, phases[i].end,
+                                 distinct.size(), samples[i].size());
+            }
+        }
+    }
+#endif
+    for (std::size_t i = 0; i < phases.size(); ++i) {
+        const BoardObservation& averaged = averagedAll[i];
 #ifndef __EMSCRIPTEN__
         if (const char* dump = std::getenv("TR_AGG_DUMP")) {
             double a = -1, b = -1;
