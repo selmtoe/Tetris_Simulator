@@ -1401,6 +1401,30 @@ BoardObservation VisionAnalyzer::aggregate(const std::vector<BoardObservation>& 
         const char* v = std::getenv("TR_FULL_ROW_REJECT");
         return v && std::string(v) == "1";
     }();
+    // TR_AGG_DUMP=<from>,<to>: print each sample's board (rows top->bottom, . = empty) for phases
+    // whose last sample time lies in [from, to] seconds — for checking what a phase's frames read.
+    static const std::pair<double, double> dumpRange = [] {
+        const char* v = std::getenv("TR_AGG_DUMP");
+        double a = -1, b = -1;
+        if (v && std::sscanf(v, "%lf,%lf", &a, &b) == 2) return std::make_pair(a, b);
+        return std::make_pair(-1.0, -1.0);
+    }();
+    if (dumpRange.first >= 0 && samples.back().timeSeconds >= dumpRange.first && samples.back().timeSeconds <= dumpRange.second) {
+        for (const BoardObservation& sample : samples) {
+            std::string text;
+            for (int y = 0; y < VisibleRows; ++y) {
+                std::string row;
+                bool any = false;
+                for (int x = 0; x < BoardWidth; ++x) {
+                    const Cell c = sample.board[static_cast<std::size_t>(y * BoardWidth + x)];
+                    row += c == Cell::Empty ? '.' : c == Cell::Garbage ? 'G' : '#';
+                    any = any || c != Cell::Empty;
+                }
+                if (any || !text.empty()) text += row + "|";
+            }
+            std::fprintf(stderr, "[agg] n=%zu t=%.3f effect=%.3f %s\n", samples.size(), sample.timeSeconds, sample.effectRatio, text.c_str());
+        }
+    }
     if ((rejectClearGap || rejectFullRows) && samples.size() > 1) {
         const bool rejectGap = rejectClearGap, rejectFullRow = rejectFullRows;
         const auto inClearAnimation = [rejectGap, rejectFullRow](const BoardObservation& sample) {
