@@ -5195,6 +5195,26 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
     result.reserve(phases.size());
     for (std::size_t i = 0; i < phases.size(); ++i) {
         const BoardObservation averaged = i < samples.size() ? VisionAnalyzer::aggregate(samples[i]) : BoardObservation{};
+#ifndef __EMSCRIPTEN__
+        if (const char* dump = std::getenv("TR_AGG_DUMP")) {
+            double a = -1, b = -1;
+            if (std::sscanf(dump, "%lf,%lf", &a, &b) == 2 && phases[i].end >= a && phases[i].start <= b) {
+                std::string text;
+                for (int y = 0; y < VisibleRows; ++y) {
+                    std::string row;
+                    bool any = false;
+                    for (int x = 0; x < BoardWidth; ++x) {
+                        const Cell c = averaged.board[static_cast<std::size_t>(y * BoardWidth + x)];
+                        row += c == Cell::Empty ? '.' : c == Cell::Garbage ? 'G' : '#';
+                        any = any || c != Cell::Empty;
+                    }
+                    if (any || !text.empty()) text += row + "|";
+                }
+                std::fprintf(stderr, "[phase] %.3f-%.3f active=%c samples=%zu %s\n", phases[i].start, phases[i].end,
+                             cellChar(phases[i].active), i < samples.size() ? samples[i].size() : 0, text.c_str());
+            }
+        }
+#endif
         TimelineStep step;
         step.startSeconds = phases[i].start;
         step.timeSeconds = phases[i].end;
