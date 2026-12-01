@@ -23,6 +23,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     d = np.load(data)
     X, Y, G = d['X'], d['Y'], d['G']
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from features import features
+    X = features(X)
     val = np.array([zlib.crc32(str(g).encode()) % 8 == 0 for g in G])
     if val.sum() == 0 or val.all():   # 試合が少ないとき（動作確認用）
         val = np.arange(len(Y)) % 8 == 0
@@ -31,8 +34,9 @@ def main():
     xv, yv = torch.tensor(X[val]).to(dev), torch.tensor(Y[val]).to(dev)
     counts = np.bincount(Y[~val], minlength=3).astype(np.float32)
     weight = torch.tensor((counts.sum() / (3 * np.maximum(counts, 1))) ** 0.5).to(dev)
-    model = nn.Sequential(nn.Linear(X.shape[1], 256), nn.ReLU(), nn.Dropout(0.1),
-                          nn.Linear(256, 64), nn.ReLU(), nn.Linear(64, 3)).to(dev)
+    model = nn.Sequential(nn.Linear(X.shape[1], 128), nn.ReLU(), nn.Dropout(0.1),
+                          nn.Linear(128, 64), nn.ReLU(), nn.Linear(64, 3)).to(dev)
+    best = (-1.0, None, None)
     opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
     loss_fn = nn.CrossEntropyLoss(weight=weight)
     n = len(xt)
@@ -55,8 +59,14 @@ def main():
         for a, b in zip(yv.cpu().numpy(), pred.cpu().numpy()):
             conf[a, b] += 1
         acc = conf.trace() / max(conf.sum(), 1)
-        print(f'epoch {epoch} loss {total / n:.4f} val acc {acc:.4f} recall',
+        precision_pre = conf[0, 0] / max(conf[:, 0].sum(), 1)
+        print(f'epoch {epoch} loss {total / n:.4f} val acc {acc:.4f} pre-precision {precision_pre:.4f} recall',
               [round(conf[c, c] / max(conf[c].sum(), 1), 3) for c in range(3)], flush=True)
+        if acc > best[0]:
+            best = (acc, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, conf.copy())
+    acc, state, conf = best
+    model.load_state_dict(state)
+    print('best val acc', round(acc, 4))
     model.eval().cpu()
     wrapped = nn.Sequential(model, nn.Softmax(dim=1))
     torch.onnx.export(wrapped, torch.zeros(1, X.shape[1]), str(out / 'frame_state.onnx'),

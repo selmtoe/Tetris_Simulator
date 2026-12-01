@@ -5307,7 +5307,7 @@ const FrameStateModel* frameStateModel() {
         char magic[8]{};
         std::uint32_t dims[4]{};
         if (!in.read(magic, 8) || std::string(magic, 8) != "TRFSTAT1" || !in.read(reinterpret_cast<char*>(dims), sizeof dims)
-            || dims[3] != 3 || dims[0] != 604) {
+            || dims[3] != 3 || dims[0] != 164) {
             std::fprintf(stderr, "[frame-state] could not load %s\n", path);
             return m;
         }
@@ -5329,6 +5329,53 @@ const FrameStateModel* frameStateModel() {
         return m;
     }();
     return model.valid() ? &model : nullptr;
+}
+
+// Same as tools/frame-state/features.py: 164 features from the raw frame / previous board / time.
+std::vector<float> frameStateFeatures(const std::vector<float>& raw) {
+    constexpr int R = VisibleRows, C = BoardWidth;
+    const auto at = [&raw](int plane, int y, int x) { return raw[static_cast<std::size_t>(plane * R * C + y * C + x)]; };
+    std::vector<float> f;
+    f.reserve(164);
+    std::array<std::array<float, R>, 5> rows{};
+    std::array<float, R> full{}, flash{};
+    float occTotal = 0, prevTotal = 0, newTotal = 0, lostTotal = 0;
+    int topOcc = R, topPrev = R, topNew = R, topLost = R;
+    for (int y = 0; y < R; ++y) {
+        float o = 0, g = 0, pv = 0, nw = 0, ls = 0;
+        for (int x = 0; x < C; ++x) {
+            const float occ = at(0, y, x), gar = at(1, y, x), prev = at(2, y, x);
+            o += occ; g += gar; pv += prev; nw += occ * (1 - prev); ls += prev * (1 - occ);
+        }
+        rows[0][static_cast<std::size_t>(y)] = o / 10; rows[1][static_cast<std::size_t>(y)] = g / 10;
+        rows[2][static_cast<std::size_t>(y)] = pv / 10; rows[3][static_cast<std::size_t>(y)] = nw / 10;
+        rows[4][static_cast<std::size_t>(y)] = ls / 10;
+        full[static_cast<std::size_t>(y)] = o == 10 ? 1.0f : 0.0f;
+        flash[static_cast<std::size_t>(y)] = o == 10 && g >= 7 ? 1.0f : 0.0f;
+        occTotal += o; prevTotal += pv; newTotal += nw; lostTotal += ls;
+        if (o > 0 && topOcc == R) topOcc = y;
+        if (pv > 0 && topPrev == R) topPrev = y;
+        if (nw > 0 && topNew == R) topNew = y;
+        if (ls > 0 && topLost == R) topLost = y;
+    }
+    for (const auto& kind : rows) f.insert(f.end(), kind.begin(), kind.end());
+    f.insert(f.end(), full.begin(), full.end());
+    f.insert(f.end(), flash.begin(), flash.end());
+    float fullCount = 0, flashCount = 0;
+    for (int y = 0; y < R; ++y) { fullCount += full[static_cast<std::size_t>(y)]; flashCount += flash[static_cast<std::size_t>(y)]; }
+    f.push_back(occTotal / 200); f.push_back(prevTotal / 200); f.push_back(newTotal / 20); f.push_back(lostTotal / 20);
+    f.push_back(fullCount / 4); f.push_back(flashCount / 4);
+    f.push_back(topOcc / 20.0f); f.push_back(topPrev / 20.0f); f.push_back(topNew / 20.0f); f.push_back(topLost / 20.0f);
+    for (int x = 0; x < C; ++x) {
+        int firstOcc = R, firstPrev = R;
+        for (int y = R - 1; y >= 0; --y) {
+            if (at(0, y, x) > 0) firstOcc = y;
+            if (at(2, y, x) > 0) firstPrev = y;
+        }
+        f.push_back((R - firstOcc) / 20.0f - (R - firstPrev) / 20.0f);
+    }
+    for (int i = 0; i < 4; ++i) f.push_back(raw[static_cast<std::size_t>(3 * R * C + i)]);
+    return f;
 }
 
 std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const std::vector<BoardObservation>& samples,
@@ -5357,7 +5404,7 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
     }
     const double duration = std::max(phase.end - phase.start, 1e-3);
     std::vector<BoardObservation> kept;
-    std::vector<float> x(static_cast<std::size_t>(model->input));
+    std::vector<float> x(static_cast<std::size_t>(3 * Cells + 4));
     std::string debug;
     for (const BoardObservation& sample : samples) {
         for (int c = 0; c < Cells; ++c) {
@@ -5371,7 +5418,7 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
         x[3 * Cells + 1] = static_cast<float>(std::min(since, 2.0));
         x[3 * Cells + 2] = static_cast<float>(std::min(duration, 3.0));
         x[3 * Cells + 3] = static_cast<float>(sample.effectRatio);
-        const auto p = model->predict(x);
+        const auto p = model->predict(frameStateFeatures(x));
         if (p[0] >= minPre) kept.push_back(sample);
         if (std::getenv("TR_AGG_DUMP")) {
             char item[80];

@@ -50,11 +50,14 @@ def match_score(occ: np.ndarray, ref: np.ndarray) -> tuple[int, int]:
     return missing, extra
 
 
-def classify(occ: np.ndarray, pre: np.ndarray, post: np.ndarray) -> int:
+def classify(occ: np.ndarray, pre: np.ndarray, post: np.ndarray, garbage: np.ndarray | None = None) -> int:
+    # 揃った行（消去の光）がある盤面は、落ち着いた盤面ではない
+    if garbage is not None and ((occ.sum(1) == W) & (garbage.sum(1) >= 7)).any():
+        return OTHER
     best, label = None, OTHER
     for ref, cls in ((pre, PRE), (post, POST)):
         missing, extra = match_score(occ, ref)
-        if missing <= 1 and extra <= 9:
+        if missing <= 1 and extra <= 8:
             # 落下中のミノ・ゴースト（最大 8 マス）以外が一致。より近い方。
             cost = missing * 4 + extra
             if best is None or cost < best:
@@ -143,7 +146,7 @@ def main():
                     and end < match_end - 0.8:
                 pre, post = decode(rows[j][11]), decode(rows[j + 1][11])
                 for s, (occ, garbage) in zip(in_phase, grids):
-                    y = classify(occ, pre, post)
+                    y = classify(occ, pre, post, garbage)
                     X.append(phase_features(occ, garbage, s[0], s[1], start, end, prev_occ))
                     Y.append(y)
                     G.append(f'{suite}#{index}{side}')
