@@ -5260,6 +5260,134 @@ std::vector<BoardObservation> headFallbackSamples(const QueuePhase& phase, const
 #endif
 }
 
+#ifndef __EMSCRIPTEN__
+// v90 (TR_FRAME_STATE_MODEL=<frame_state.bin>): a small learned MLP (tools/frame-state) that tells
+// for each board frame whether it shows the settled board this piece falls onto ("pre"), the board
+// after it locked ("post"), or something else (line-clear flash / animation / misread). Only "pre"
+// frames are combined. Inputs: the frame's filled cells, its white (garbage) cells, the previous
+// phase's early-frame majority board, and the frame's time within its phase.
+struct FrameStateModel {
+    int input = 0, hidden1 = 0, hidden2 = 0, output = 0;
+    std::vector<float> w1, b1, w2, b2, w3, b3;
+    bool valid() const { return input > 0; }
+    std::array<float, 3> predict(const std::vector<float>& x) const {
+        std::vector<float> h1(static_cast<std::size_t>(hidden1)), h2(static_cast<std::size_t>(hidden2));
+        for (int o = 0; o < hidden1; ++o) {
+            float v = b1[static_cast<std::size_t>(o)];
+            const float* w = &w1[static_cast<std::size_t>(o) * input];
+            for (int i = 0; i < input; ++i) v += w[i] * x[static_cast<std::size_t>(i)];
+            h1[static_cast<std::size_t>(o)] = std::max(0.0f, v);
+        }
+        for (int o = 0; o < hidden2; ++o) {
+            float v = b2[static_cast<std::size_t>(o)];
+            const float* w = &w2[static_cast<std::size_t>(o) * hidden1];
+            for (int i = 0; i < hidden1; ++i) v += w[i] * h1[static_cast<std::size_t>(i)];
+            h2[static_cast<std::size_t>(o)] = std::max(0.0f, v);
+        }
+        std::array<float, 3> logits{};
+        for (int o = 0; o < 3; ++o) {
+            float v = b3[static_cast<std::size_t>(o)];
+            for (int i = 0; i < hidden2; ++i) v += w3[static_cast<std::size_t>(o) * hidden2 + i] * h2[static_cast<std::size_t>(i)];
+            logits[static_cast<std::size_t>(o)] = v;
+        }
+        const float top = std::max({logits[0], logits[1], logits[2]});
+        float sum = 0;
+        for (float& v : logits) { v = std::exp(v - top); sum += v; }
+        for (float& v : logits) v /= sum;
+        return logits;
+    }
+};
+
+const FrameStateModel* frameStateModel() {
+    static const FrameStateModel model = [] {
+        FrameStateModel m;
+        const char* path = std::getenv("TR_FRAME_STATE_MODEL");
+        if (!path) return m;
+        std::ifstream in(path, std::ios::binary);
+        char magic[8]{};
+        std::uint32_t dims[4]{};
+        if (!in.read(magic, 8) || std::string(magic, 8) != "TRFSTAT1" || !in.read(reinterpret_cast<char*>(dims), sizeof dims)
+            || dims[3] != 3 || dims[0] != 604) {
+            std::fprintf(stderr, "[frame-state] could not load %s\n", path);
+            return m;
+        }
+        const auto readVec = [&in](std::vector<float>& v, std::size_t n) {
+            v.resize(n);
+            return static_cast<bool>(in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n * sizeof(float))));
+        };
+        if (!readVec(m.w1, std::size_t{dims[1]} * dims[0]) || !readVec(m.b1, dims[1]) ||
+            !readVec(m.w2, std::size_t{dims[2]} * dims[1]) || !readVec(m.b2, dims[2]) ||
+            !readVec(m.w3, std::size_t{3} * dims[2]) || !readVec(m.b3, 3)) {
+            std::fprintf(stderr, "[frame-state] truncated %s\n", path);
+            return m;
+        }
+        m.input = static_cast<int>(dims[0]);
+        m.hidden1 = static_cast<int>(dims[1]);
+        m.hidden2 = static_cast<int>(dims[2]);
+        m.output = 3;
+        std::fprintf(stderr, "[frame-state] loaded %s (%d-%d-%d-3)\n", path, m.input, m.hidden1, m.hidden2);
+        return m;
+    }();
+    return model.valid() ? &model : nullptr;
+}
+
+std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const std::vector<BoardObservation>& samples,
+                                                const QueuePhase* previousPhase,
+                                                const std::vector<BoardObservation>* previousSamples) {
+    const FrameStateModel* model = frameStateModel();
+    if (!model || samples.empty() || phase.action != "place") return samples;
+    static const double minPre = [] {
+        const char* v = std::getenv("TR_FRAME_STATE_MIN");
+        return v ? std::atof(v) : 0.5;
+    }();
+    constexpr int Cells = BoardWidth * VisibleRows;
+    std::array<float, Cells> previous{};
+    if (previousPhase && previousSamples && !previousSamples->empty()) {
+        const double half = previousPhase->start + .5 * std::max(previousPhase->end - previousPhase->start, 1e-3);
+        std::array<int, Cells> votes{};
+        int count = 0;
+        for (int pass = 0; pass < 2 && count == 0; ++pass) {
+            for (const BoardObservation& sample : *previousSamples) {
+                if (pass == 0 && sample.timeSeconds > half + 1e-6) continue;
+                ++count;
+                for (int c = 0; c < Cells; ++c) votes[static_cast<std::size_t>(c)] += sample.board[static_cast<std::size_t>(c)] != Cell::Empty;
+            }
+        }
+        for (int c = 0; c < Cells; ++c) previous[static_cast<std::size_t>(c)] = 2 * votes[static_cast<std::size_t>(c)] >= count && count > 0 ? 1.0f : 0.0f;
+    }
+    const double duration = std::max(phase.end - phase.start, 1e-3);
+    std::vector<BoardObservation> kept;
+    std::vector<float> x(static_cast<std::size_t>(model->input));
+    std::string debug;
+    for (const BoardObservation& sample : samples) {
+        for (int c = 0; c < Cells; ++c) {
+            const Cell cell = sample.board[static_cast<std::size_t>(c)];
+            x[static_cast<std::size_t>(c)] = cell != Cell::Empty ? 1.0f : 0.0f;
+            x[static_cast<std::size_t>(Cells + c)] = cell == Cell::Garbage ? 1.0f : 0.0f;
+            x[static_cast<std::size_t>(2 * Cells + c)] = previous[static_cast<std::size_t>(c)];
+        }
+        const double since = sample.timeSeconds - phase.start;
+        x[3 * Cells + 0] = static_cast<float>(since / duration);
+        x[3 * Cells + 1] = static_cast<float>(std::min(since, 2.0));
+        x[3 * Cells + 2] = static_cast<float>(std::min(duration, 3.0));
+        x[3 * Cells + 3] = static_cast<float>(sample.effectRatio);
+        const auto p = model->predict(x);
+        if (p[0] >= minPre) kept.push_back(sample);
+        if (std::getenv("TR_AGG_DUMP")) {
+            char item[80];
+            std::snprintf(item, sizeof item, " %.3f:%.2f/%.2f/%.2f", sample.timeSeconds, p[0], p[1], p[2]);
+            debug += item;
+        }
+    }
+    if (const char* dump = std::getenv("TR_AGG_DUMP")) {
+        double a = -1, b = -1;
+        if (std::sscanf(dump, "%lf,%lf", &a, &b) == 2 && phase.end >= a && phase.start <= b)
+            std::fprintf(stderr, "[frame-state] phase %.3f-%.3f kept %zu/%zu%s\n", phase.start, phase.end, kept.size(), samples.size(), debug.c_str());
+    }
+    return kept.empty() ? samples : kept;
+}
+#endif
+
 std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases,
                                            const std::vector<std::vector<BoardObservation>>& samples,
                                            bool openingPieceVisible = false) {
@@ -5267,7 +5395,15 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
     result.reserve(phases.size());
     std::vector<BoardObservation> averagedAll(phases.size());
     for (std::size_t i = 0; i < phases.size(); ++i) {
-        if (i < samples.size()) averagedAll[i] = VisionAnalyzer::aggregate(headFallbackSamples(phases[i], samples[i]));
+        if (i >= samples.size()) continue;
+#ifndef __EMSCRIPTEN__
+        if (frameStateModel()) {
+            averagedAll[i] = VisionAnalyzer::aggregate(frameStateSamples(phases[i], samples[i],
+                i > 0 ? &phases[i - 1] : nullptr, i > 0 ? &samples[i - 1] : nullptr));
+            continue;
+        }
+#endif
+        averagedAll[i] = VisionAnalyzer::aggregate(headFallbackSamples(phases[i], samples[i]));
     }
 #ifndef __EMSCRIPTEN__
     // v89g (TR_PHASE_DISTINCT=1): a placed piece always changes the board, so a "place" phase
