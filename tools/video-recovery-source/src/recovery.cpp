@@ -6851,6 +6851,19 @@ std::vector<double> boardSampleTimes(double startSeconds, double endSeconds, int
             ? BorderlineTailSeconds : LineClearTailSeconds;
         usableDuration = std::max(0.0, duration - excludedTail);
     }
+#ifndef __EMSCRIPTEN__
+    // v89b (TR_SHORT_PHASE_HEAD_FRACTION, e.g. 0.45): a short phase still contains this piece's
+    // own lock and line-clear animation at its end (the next piece appears only after the clear),
+    // while its start is always settled. Read only the first part of such a phase. Without this,
+    // 2 of 3 frames of a 0.84 s phase fell inside the next clear (XTve #31 P2 L,L).
+    else if (const char* head = std::getenv("TR_SHORT_PHASE_HEAD_FRACTION")) {
+        try {
+            const double fraction = std::stod(head);
+            if (fraction > 0.0 && fraction < 1.0) usableDuration = duration * fraction;
+        } catch (...) {
+        }
+    }
+#endif
 
     std::vector<double> result;
     result.reserve(static_cast<std::size_t>(samples));
