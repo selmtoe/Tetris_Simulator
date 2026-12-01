@@ -5229,22 +5229,18 @@ std::vector<BoardObservation> headFallbackSamples(const QueuePhase& phase, const
         flash = flash || isFlash(sample);
     }
     if (!flash) return head.empty() ? samples : head;
-    // The head shows the previous piece's clear: frames up to its last flash frame show the
-    // board before that clear settled. Keep the whole-phase frames after it.
-    // (only the first run of flash frames: a later flash is this piece's own clear at the end).
-    std::vector<const BoardObservation*> ordered;
-    for (const BoardObservation& sample : samples) ordered.push_back(&sample);
-    std::stable_sort(ordered.begin(), ordered.end(),
-        [](const BoardObservation* a, const BoardObservation* b) { return a->timeSeconds < b->timeSeconds; });
-    std::size_t k = 0;
-    while (k < ordered.size() && !isFlash(*ordered[k])) ++k;
-    while (k < ordered.size() && isFlash(*ordered[k])) ++k;
-    // v89l: when the head still has a settled frame after the flash, the head reads fine (UEKo #38
-    // P2 I,I needs those head frames); fall back only when the head ends inside the flash (bTL5).
-    if (k < ordered.size() && ordered[k]->timeSeconds <= cutoff) return head;
-    std::vector<BoardObservation> after;
-    for (; k < ordered.size(); ++k) after.push_back(*ordered[k]);
-    return after.empty() ? samples : after;
+    // v89m: a head that shows the previous piece's clear flash still reads right (the flash rows
+    // read as that lock's board; UEKo #38 P2 I,I), but a head frame from before the flash shows
+    // the board before the previous lock (bTL5 #12 P2 T,T: 1 pre-lock + 2 flash frames). Drop the
+    // head frames earlier than the first flash frame. (v89k/l used the frames after the flash
+    // instead: those are mid-animation in UEKo.)
+    double firstFlash = 1e18;
+    for (const BoardObservation& sample : head)
+        if (isFlash(sample)) firstFlash = std::min(firstFlash, sample.timeSeconds);
+    std::vector<BoardObservation> kept;
+    for (const BoardObservation& sample : head)
+        if (sample.timeSeconds >= firstFlash) kept.push_back(sample);
+    return kept.empty() ? head : kept;
 #else
     (void)phase;
     return samples;
@@ -6985,10 +6981,10 @@ std::vector<double> boardSampleTimes(double startSeconds, double endSeconds, int
         } catch (...) {
         }
     }
-    // v89k (TR_SHORT_PHASE_HEAD_FALLBACK=1): also request the whole-phase frames, so that a
-    // head that only shows a clear flash can fall back to them (see headFallbackSamples).
+    // v89k (TR_SHORT_PHASE_HEAD_WHOLE=1): also request the whole-phase frames (v89k/l fallback;
+    // v89m's TR_SHORT_PHASE_HEAD_FALLBACK only uses the head frames).
     static const bool headFallback = [] {
-        const char* v = std::getenv("TR_SHORT_PHASE_HEAD_FALLBACK");
+        const char* v = std::getenv("TR_SHORT_PHASE_HEAD_WHOLE");
         return v && std::string(v) == "1";
     }();
     const bool addWhole = headFallback && usableDuration < duration && duration <= LineClearTailSeconds;
