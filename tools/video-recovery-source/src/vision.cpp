@@ -1435,11 +1435,21 @@ BoardObservation VisionAnalyzer::aggregate(const std::vector<BoardObservation>& 
         return v && std::string(v) == "1";
     }();
     if (collapseFullRows) {
+        // v89i (TR_FULL_ROW_MIN_GARBAGE, default 0): a flashing row turns white and reads as
+        // garbage; a row completed only by the falling piece or its ghost does not (bTL5 #12 P1
+        // I,I: the ghost in the well made 3 rows look full and collapse removed them).
+        static const int minGarbage = [] {
+            const char* v = std::getenv("TR_FULL_ROW_MIN_GARBAGE");
+            return v ? std::atoi(v) : 0;
+        }();
         const auto isFull = [](const BoardObservation& sample, int y) {
+            int garbage = 0;
             for (int x = 0; x < BoardWidth; ++x) {
-                if (sample.board[static_cast<std::size_t>(y * BoardWidth + x)] == Cell::Empty) return false;
+                const Cell c = sample.board[static_cast<std::size_t>(y * BoardWidth + x)];
+                if (c == Cell::Empty) return false;
+                garbage += c == Cell::Garbage;
             }
-            return true;
+            return garbage >= minGarbage;
         };
         bool anyFull = false;
         for (const BoardObservation& sample : samples) {
