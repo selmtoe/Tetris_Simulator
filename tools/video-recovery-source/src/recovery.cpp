@@ -26,6 +26,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -5419,7 +5420,20 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
         x[3 * Cells + 1] = static_cast<float>(std::min(since, 2.0));
         x[3 * Cells + 2] = static_cast<float>(std::min(duration, 3.0));
         x[3 * Cells + 3] = static_cast<float>(sample.effectRatio);
-        const auto p = model->predict(frameStateFeatures(x));
+        // The timeline is rebuilt for every queue candidate with the same frames: cache by input.
+        static thread_local std::unordered_map<std::uint64_t, std::array<float, 3>> cache;
+        std::uint64_t key = 1469598103934665603ull;
+        for (const float v : x) {
+            std::uint32_t bits;
+            std::memcpy(&bits, &v, sizeof bits);
+            key = (key ^ bits) * 1099511628211ull;
+        }
+        auto found = cache.find(key);
+        if (found == cache.end()) {
+            if (cache.size() > 400000) cache.clear();
+            found = cache.emplace(key, model->predict(frameStateFeatures(x))).first;
+        }
+        const auto p = found->second;
         if (p[0] >= minPre) kept.push_back(sample);
         preProbability.push_back(p[0]);
         if (std::getenv("TR_AGG_DUMP")) {
