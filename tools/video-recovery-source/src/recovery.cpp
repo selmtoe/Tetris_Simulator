@@ -5477,6 +5477,36 @@ std::vector<TimelineStep> buildRawTimelineFromFlatBoards(const std::vector<Queue
             grouped[phase].push_back(*nearest);
         }
     }
+#ifndef __EMSCRIPTEN__
+    // TR_SAMPLE_DUMP=<dir>: write every board sample with its queue phases (one JSON file per
+    // call) as training data for the frame-state model (which frames show the settled board).
+    if (const char* dumpDir = std::getenv("TR_SAMPLE_DUMP")) {
+        static std::atomic<int> counter{0};
+        const std::string path = std::string(dumpDir) + "/dump_" + std::to_string(GetCurrentProcessId()) + "_" +
+            std::to_string(counter.fetch_add(1)) + ".json";
+        std::ofstream out(path);
+        out << "{\"phases\":[";
+        for (std::size_t i = 0; i < phases.size(); ++i) {
+            if (i) out << ',';
+            out << '[' << std::fixed << std::setprecision(4) << phases[i].start << ',' << phases[i].end << ",\""
+                << (isPiece(phases[i].active) ? std::string(1, cellChar(phases[i].active)) : std::string()) << "\",\""
+                << phases[i].action << "\"]";
+        }
+        out << "],\"samples\":[";
+        for (std::size_t i = 0; i < flatSamples.size(); ++i) {
+            const BoardObservation& sample = flatSamples[i];
+            std::string board;
+            for (int c = 0; c < BoardWidth * VisibleRows; ++c) {
+                const Cell cell = sample.board[static_cast<std::size_t>(c)];
+                board += cell == Cell::Empty ? '.' : cell == Cell::Garbage ? 'G' : '#';
+            }
+            if (i) out << ',';
+            out << '[' << std::fixed << std::setprecision(4) << sample.timeSeconds << ',' << sample.effectRatio
+                << ",\"" << board << "\"]";
+        }
+        out << "]}\n";
+    }
+#endif
     return buildRawTimeline(phases, grouped, openingPieceVisible);
 }
 
