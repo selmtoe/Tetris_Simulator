@@ -1446,7 +1446,22 @@ BoardObservation VisionAnalyzer::aggregate(const std::vector<BoardObservation>& 
             for (int y = 0; y < VisibleRows && !anyFull; ++y) anyFull = isFull(sample, y);
         }
         if (anyFull) {
-            std::vector<BoardObservation> collapsed = samples;
+            std::vector<BoardObservation> collapsed;
+            // v89h (TR_FULL_ROW_DROP_EARLIER=1): the previous piece locked before its clear flash,
+            // so frames earlier than the first flash frame still show the board before that lock.
+            static const bool dropEarlier = [] {
+                const char* v = std::getenv("TR_FULL_ROW_DROP_EARLIER");
+                return v && std::string(v) == "1";
+            }();
+            double firstFull = 1e18;
+            for (const BoardObservation& sample : samples) {
+                for (int y = 0; y < VisibleRows; ++y) {
+                    if (isFull(sample, y)) { firstFull = std::min(firstFull, sample.timeSeconds); break; }
+                }
+            }
+            for (const BoardObservation& sample : samples) {
+                if (!dropEarlier || sample.timeSeconds >= firstFull) collapsed.push_back(sample);
+            }
             for (BoardObservation& sample : collapsed) {
                 const BoardObservation original = sample;
                 int target = VisibleRows - 1;
