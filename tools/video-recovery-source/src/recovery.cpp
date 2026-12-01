@@ -5384,6 +5384,23 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
                                                 const std::vector<BoardObservation>* previousSamples) {
     const FrameStateModel* model = frameStateModel();
     if (!model || samples.empty() || phase.action != "place") return samples;
+    // TR_FRAME_STATE_STATS=1: print call / frame / cache-miss counts and time at exit.
+    struct Stats {
+        std::atomic<long long> calls{0}, frames{0}, misses{0}, nanos{0};
+        ~Stats() {
+            if (std::getenv("TR_FRAME_STATE_STATS"))
+                std::fprintf(stderr, "[frame-state-stats] calls %lld frames %lld misses %lld ms %lld\n",
+                             calls.load(), frames.load(), misses.load(), nanos.load() / 1000000);
+        }
+    };
+    static Stats stats;
+    const auto started = std::chrono::steady_clock::now();
+    struct AddTime {
+        Stats& s; std::chrono::steady_clock::time_point t;
+        ~AddTime() { s.nanos += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count(); }
+    } addTime{stats, started};
+    ++stats.calls;
+    stats.frames += static_cast<long long>(samples.size());
     static const double minPre = [] {
         const char* v = std::getenv("TR_FRAME_STATE_MIN");
         return v ? std::atof(v) : 0.5;
@@ -5431,6 +5448,7 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
         auto found = cache.find(key);
         if (found == cache.end()) {
             if (cache.size() > 400000) cache.clear();
+            ++stats.misses;
             found = cache.emplace(key, model->predict(frameStateFeatures(x))).first;
         }
         const auto p = found->second;
