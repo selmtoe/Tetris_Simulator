@@ -1425,6 +1425,58 @@ BoardObservation VisionAnalyzer::aggregate(const std::vector<BoardObservation>& 
             std::fprintf(stderr, "[agg] n=%zu t=%.3f effect=%.3f %s\n", samples.size(), sample.timeSeconds, sample.effectRatio, text.c_str());
         }
     }
+    // v89e (TR_FULL_ROW_COLLAPSE=1): a full row is a row being cleared (it flashes white and reads
+    // as G x9 + one cell). Instead of dropping such a frame, remove the full rows and drop the rows
+    // above them: that is the settled board right after the clear. In Puyo Puyo Tetris the flash of
+    // the previous lock covers the start of a fast phase, so with head-only sampling (v89b) the
+    // only non-flash frame was the one just before the lock (bTL5 #12 P2 T,T; bTL5 #65 P1 S,S).
+    static const bool collapseFullRows = [] {
+        const char* v = std::getenv("TR_FULL_ROW_COLLAPSE");
+        return v && std::string(v) == "1";
+    }();
+    if (collapseFullRows) {
+        const auto isFull = [](const BoardObservation& sample, int y) {
+            for (int x = 0; x < BoardWidth; ++x) {
+                if (sample.board[static_cast<std::size_t>(y * BoardWidth + x)] == Cell::Empty) return false;
+            }
+            return true;
+        };
+        bool anyFull = false;
+        for (const BoardObservation& sample : samples) {
+            for (int y = 0; y < VisibleRows && !anyFull; ++y) anyFull = isFull(sample, y);
+        }
+        if (anyFull) {
+            std::vector<BoardObservation> collapsed = samples;
+            for (BoardObservation& sample : collapsed) {
+                const BoardObservation original = sample;
+                int target = VisibleRows - 1;
+                for (int y = VisibleRows - 1; y >= 0; --y) {
+                    if (isFull(original, y)) continue;
+                    if (target != y) {
+                        for (int x = 0; x < BoardWidth; ++x) {
+                            const std::size_t to = static_cast<std::size_t>(target * BoardWidth + x);
+                            const std::size_t from = static_cast<std::size_t>(y * BoardWidth + x);
+                            sample.board[to] = original.board[from];
+                            sample.confidence[to] = original.confidence[from];
+                            for (int c = 0; c < CellClassCount; ++c) {
+                                sample.probabilities[to * CellClassCount + c] = original.probabilities[from * CellClassCount + c];
+                            }
+                        }
+                    }
+                    --target;
+                }
+                for (; target >= 0; --target) {
+                    for (int x = 0; x < BoardWidth; ++x) {
+                        const int cell = target * BoardWidth + x;
+                        sample.board[static_cast<std::size_t>(cell)] = Cell::Empty;
+                        sample.confidence[static_cast<std::size_t>(cell)] = 255;
+                        setOneHot(sample.probabilities, cell, Cell::Empty);
+                    }
+                }
+            }
+            return aggregate(collapsed);
+        }
+    }
     if ((rejectClearGap || rejectFullRows) && samples.size() > 1) {
         const bool rejectGap = rejectClearGap, rejectFullRow = rejectFullRows;
         const auto inClearAnimation = [rejectGap, rejectFullRow](const BoardObservation& sample) {
