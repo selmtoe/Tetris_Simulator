@@ -5405,6 +5405,7 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
     const double duration = std::max(phase.end - phase.start, 1e-3);
     std::vector<BoardObservation> kept;
     std::vector<float> x(static_cast<std::size_t>(3 * Cells + 4));
+    std::vector<float> preProbability;
     std::string debug;
     for (const BoardObservation& sample : samples) {
         for (int c = 0; c < Cells; ++c) {
@@ -5420,6 +5421,7 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
         x[3 * Cells + 3] = static_cast<float>(sample.effectRatio);
         const auto p = model->predict(frameStateFeatures(x));
         if (p[0] >= minPre) kept.push_back(sample);
+        preProbability.push_back(p[0]);
         if (std::getenv("TR_AGG_DUMP")) {
             char item[80];
             std::snprintf(item, sizeof item, " %.3f:%.2f/%.2f/%.2f", sample.timeSeconds, p[0], p[1], p[2]);
@@ -5430,6 +5432,15 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
         double a = -1, b = -1;
         if (std::sscanf(dump, "%lf,%lf", &a, &b) == 2 && phase.end >= a && phase.start <= b)
             std::fprintf(stderr, "[frame-state] phase %.3f-%.3f kept %zu/%zu%s\n", phase.start, phase.end, kept.size(), samples.size(), debug.c_str());
+    }
+    // v90c: when no frame is clearly "pre", keep the most pre-like ones instead of all frames
+    // (UEKo #38 P2 I: early frames 0.3-0.7 pre, the rest flash/animation).
+    if (kept.empty()) {
+        const float top = *std::max_element(preProbability.begin(), preProbability.end());
+        if (top >= 0.15f) {
+            for (std::size_t i = 0; i < samples.size(); ++i)
+                if (preProbability[i] >= top - 0.15f) kept.push_back(samples[i]);
+        }
     }
     return kept.empty() ? samples : kept;
 }
