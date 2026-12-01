@@ -5229,18 +5229,24 @@ std::vector<BoardObservation> headFallbackSamples(const QueuePhase& phase, const
         flash = flash || isFlash(sample);
     }
     if (!flash) return head.empty() ? samples : head;
-    // v89m: a head that shows the previous piece's clear flash still reads right (the flash rows
-    // read as that lock's board; UEKo #38 P2 I,I), but a head frame from before the flash shows
-    // the board before the previous lock (bTL5 #12 P2 T,T: 1 pre-lock + 2 flash frames). Drop the
-    // head frames earlier than the first flash frame. (v89k/l used the frames after the flash
-    // instead: those are mid-animation in UEKo.)
-    double firstFlash = 1e18;
-    for (const BoardObservation& sample : head)
-        if (isFlash(sample)) firstFlash = std::min(firstFlash, sample.timeSeconds);
-    std::vector<BoardObservation> kept;
-    for (const BoardObservation& sample : head)
-        if (sample.timeSeconds >= firstFlash) kept.push_back(sample);
-    return kept.empty() ? head : kept;
+    // v89n: a head of flash frames only still reads right (the flash rows read as the previous
+    // lock's board; UEKo #38 P2 I,I, whose frames after the flash are mid-animation). A head with
+    // a frame from before the flash (the board before the previous lock) and no settled frame
+    // after it reads wrong (bTL5 #12 P2 T,T: 1 pre-lock + 2 flash frames): then use the
+    // whole-phase frames after the flash (needs TR_SHORT_PHASE_HEAD_WHOLE=1).
+    std::vector<const BoardObservation*> ordered;
+    for (const BoardObservation& sample : samples) ordered.push_back(&sample);
+    std::stable_sort(ordered.begin(), ordered.end(),
+        [](const BoardObservation* a, const BoardObservation* b) { return a->timeSeconds < b->timeSeconds; });
+    std::size_t k = 0;
+    while (k < ordered.size() && !isFlash(*ordered[k])) ++k;
+    const bool preFlash = k > 0;
+    while (k < ordered.size() && isFlash(*ordered[k])) ++k;
+    if (!preFlash) return head;
+    if (k < ordered.size() && ordered[k]->timeSeconds <= cutoff) return head;
+    std::vector<BoardObservation> after;
+    for (; k < ordered.size(); ++k) after.push_back(*ordered[k]);
+    return after.empty() ? head : after;
 #else
     (void)phase;
     return samples;
