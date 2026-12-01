@@ -5239,6 +5239,9 @@ std::vector<BoardObservation> headFallbackSamples(const QueuePhase& phase, const
     std::size_t k = 0;
     while (k < ordered.size() && !isFlash(*ordered[k])) ++k;
     while (k < ordered.size() && isFlash(*ordered[k])) ++k;
+    // v89l: when the head still has a settled frame after the flash, the head reads fine (UEKo #38
+    // P2 I,I needs those head frames); fall back only when the head ends inside the flash (bTL5).
+    if (k < ordered.size() && ordered[k]->timeSeconds <= cutoff) return head;
     std::vector<BoardObservation> after;
     for (; k < ordered.size(); ++k) after.push_back(*ordered[k]);
     return after.empty() ? samples : after;
