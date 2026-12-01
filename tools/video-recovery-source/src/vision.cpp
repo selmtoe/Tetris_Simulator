@@ -1469,9 +1469,20 @@ BoardObservation VisionAnalyzer::aggregate(const std::vector<BoardObservation>& 
                     if (isFull(sample, y)) { firstFull = std::min(firstFull, sample.timeSeconds); break; }
                 }
             }
+            // v89j (TR_FULL_ROW_NEED_EARLIER=1): when the very first frame already flashes, this
+            // phase's own piece was hard-dropped at spawn and is being cleared (O1rC0 #43 P1 L,L);
+            // removing those rows would show the board after this piece. Keep the old handling then.
+            static const bool needEarlier = [] {
+                const char* v = std::getenv("TR_FULL_ROW_NEED_EARLIER");
+                return v && std::string(v) == "1";
+            }();
+            double firstTime = 1e18;
+            for (const BoardObservation& sample : samples) firstTime = std::min(firstTime, sample.timeSeconds);
+            const bool ownFlash = needEarlier && firstFull <= firstTime;
             for (const BoardObservation& sample : samples) {
                 if (!dropEarlier || sample.timeSeconds >= firstFull) collapsed.push_back(sample);
             }
+            if (ownFlash) collapsed.clear();
             for (BoardObservation& sample : collapsed) {
                 const BoardObservation original = sample;
                 int target = VisibleRows - 1;
@@ -1499,7 +1510,7 @@ BoardObservation VisionAnalyzer::aggregate(const std::vector<BoardObservation>& 
                     }
                 }
             }
-            return aggregate(collapsed);
+            if (!collapsed.empty()) return aggregate(collapsed);
         }
     }
     if ((rejectClearGap || rejectFullRows) && samples.size() > 1) {
