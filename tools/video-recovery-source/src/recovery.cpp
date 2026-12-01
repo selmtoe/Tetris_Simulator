@@ -5188,6 +5188,66 @@ bool openingPieceVisibleInRaw(bool settingVisible, const std::vector<TimelineSte
     return second.startSeconds - first.startSeconds <= 0.07;
 }
 
+// v89k (TR_SHORT_PHASE_HEAD_FALLBACK=1, with TR_SHORT_PHASE_HEAD_FRACTION): a short phase is
+// sampled both in its head and over its whole length. Use only the head frames (v89b: the end
+// holds this piece's own lock and the next clear), unless a head frame shows a clear flash (a full
+// row with 7+ white cells): then the head is the previous piece's clear and the whole-phase frames
+// read like v85d did (bTL5 #12 P2 T,T; bTL5 #65 P1 S,S). Full-row collapse (v89e-j) broke 58 of
+// 455 matches instead.
+std::vector<BoardObservation> headFallbackSamples(const QueuePhase& phase, const std::vector<BoardObservation>& samples) {
+#ifndef __EMSCRIPTEN__
+    static const bool enabled = [] {
+        const char* v = std::getenv("TR_SHORT_PHASE_HEAD_FALLBACK");
+        return v && std::string(v) == "1";
+    }();
+    static const double fraction = [] {
+        const char* v = std::getenv("TR_SHORT_PHASE_HEAD_FRACTION");
+        const double f = v ? std::atof(v) : 0.0;
+        return f > 0.0 && f < 1.0 ? f : 0.0;
+    }();
+    const double duration = phase.end - phase.start;
+    if (!enabled || fraction <= 0.0 || duration > .85 || samples.size() < 2) return samples;
+    const double cutoff = phase.start + duration * fraction + 1e-4;
+    const auto isFlash = [](const BoardObservation& sample) {
+        for (int y = 0; y < VisibleRows; ++y) {
+            int garbage = 0;
+            bool full = true;
+            for (int x = 0; x < BoardWidth && full; ++x) {
+                const Cell c = sample.board[static_cast<std::size_t>(y * BoardWidth + x)];
+                full = c != Cell::Empty;
+                garbage += c == Cell::Garbage;
+            }
+            if (full && garbage >= 7) return true;
+        }
+        return false;
+    };
+    std::vector<BoardObservation> head;
+    bool flash = false;
+    for (const BoardObservation& sample : samples) {
+        if (sample.timeSeconds > cutoff) continue;
+        head.push_back(sample);
+        flash = flash || isFlash(sample);
+    }
+    if (!flash) return head.empty() ? samples : head;
+    // The head shows the previous piece's clear: frames up to its last flash frame show the
+    // board before that clear settled. Keep the whole-phase frames after it.
+    // (only the first run of flash frames: a later flash is this piece's own clear at the end).
+    std::vector<const BoardObservation*> ordered;
+    for (const BoardObservation& sample : samples) ordered.push_back(&sample);
+    std::stable_sort(ordered.begin(), ordered.end(),
+        [](const BoardObservation* a, const BoardObservation* b) { return a->timeSeconds < b->timeSeconds; });
+    std::size_t k = 0;
+    while (k < ordered.size() && !isFlash(*ordered[k])) ++k;
+    while (k < ordered.size() && isFlash(*ordered[k])) ++k;
+    std::vector<BoardObservation> after;
+    for (; k < ordered.size(); ++k) after.push_back(*ordered[k]);
+    return after.empty() ? samples : after;
+#else
+    (void)phase;
+    return samples;
+#endif
+}
+
 std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases,
                                            const std::vector<std::vector<BoardObservation>>& samples,
                                            bool openingPieceVisible = false) {
@@ -5195,7 +5255,7 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
     result.reserve(phases.size());
     std::vector<BoardObservation> averagedAll(phases.size());
     for (std::size_t i = 0; i < phases.size(); ++i) {
-        if (i < samples.size()) averagedAll[i] = VisionAnalyzer::aggregate(samples[i]);
+        if (i < samples.size()) averagedAll[i] = VisionAnalyzer::aggregate(headFallbackSamples(phases[i], samples[i]));
     }
 #ifndef __EMSCRIPTEN__
     // v89g (TR_PHASE_DISTINCT=1): a placed piece always changes the board, so a "place" phase
@@ -6922,6 +6982,15 @@ std::vector<double> boardSampleTimes(double startSeconds, double endSeconds, int
         } catch (...) {
         }
     }
+    // v89k (TR_SHORT_PHASE_HEAD_FALLBACK=1): also request the whole-phase frames, so that a
+    // head that only shows a clear flash can fall back to them (see headFallbackSamples).
+    static const bool headFallback = [] {
+        const char* v = std::getenv("TR_SHORT_PHASE_HEAD_FALLBACK");
+        return v && std::string(v) == "1";
+    }();
+    const bool addWhole = headFallback && usableDuration < duration && duration <= LineClearTailSeconds;
+#else
+    const bool addWhole = false;
 #endif
 
     std::vector<double> result;
@@ -6950,6 +7019,14 @@ std::vector<double> boardSampleTimes(double startSeconds, double endSeconds, int
         // change timestamp for the first inference in the default profile.
         result.push_back(startSeconds + usableDuration *
             (static_cast<double>(sample) + sectionOffset) / samples);
+    }
+    if (addWhole) {
+        for (int sample = 0; sample < samples; ++sample) {
+            result.push_back(startSeconds + duration * (static_cast<double>(sample) + sectionOffset) / samples);
+        }
+        std::sort(result.begin(), result.end());
+        result.erase(std::unique(result.begin(), result.end(),
+            [](double a, double b) { return std::abs(a - b) < 1e-6; }), result.end());
     }
     return result;
 }
