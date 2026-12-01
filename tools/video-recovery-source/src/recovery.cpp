@@ -5242,24 +5242,18 @@ std::vector<BoardObservation> headFallbackSamples(const QueuePhase& phase, const
         flash = flash || isFlash(sample);
     }
     if (!flash) return head.empty() ? samples : head;
-    // v89n: a head of flash frames only still reads right (the flash rows read as the previous
-    // lock's board; UEKo #38 P2 I,I, whose frames after the flash are mid-animation). A head with
-    // a frame from before the flash (the board before the previous lock) and no settled frame
-    // after it reads wrong (bTL5 #12 P2 T,T: 1 pre-lock + 2 flash frames): then use the
-    // whole-phase frames after the flash (needs TR_SHORT_PHASE_HEAD_WHOLE=1).
-    std::vector<const BoardObservation*> ordered;
-    for (const BoardObservation& sample : samples) ordered.push_back(&sample);
-    std::stable_sort(ordered.begin(), ordered.end(),
-        [](const BoardObservation* a, const BoardObservation* b) { return a->timeSeconds < b->timeSeconds; });
-    std::size_t k = 0;
-    while (k < ordered.size() && !isFlash(*ordered[k])) ++k;
-    const bool preFlash = k > 0;
-    while (k < ordered.size() && isFlash(*ordered[k])) ++k;
-    if (!preFlash) return head;
-    if (k < ordered.size() && ordered[k]->timeSeconds <= cutoff) return head;
-    std::vector<BoardObservation> after;
-    for (; k < ordered.size(); ++k) after.push_back(*ordered[k]);
-    return after.empty() ? head : after;
+    // v89o: a flash inside the head is this piece's own clear (it was hard-dropped early:
+    // bTL5 #12 P2 T at +0.16 s, UEKo #38 P2 I at +0.26 s); the frames before it show the board
+    // this piece fell onto, the flash frames show it already placed. Keep only the head frames
+    // before the first flash. When the very first frame flashes (dropped at spawn, O1rC0 #43 L),
+    // keep the head as v89b did.
+    double firstFlash = 1e18;
+    for (const BoardObservation& sample : head)
+        if (isFlash(sample)) firstFlash = std::min(firstFlash, sample.timeSeconds);
+    std::vector<BoardObservation> before;
+    for (const BoardObservation& sample : head)
+        if (sample.timeSeconds < firstFlash) before.push_back(sample);
+    return before.empty() ? head : before;
 #else
     (void)phase;
     return samples;
