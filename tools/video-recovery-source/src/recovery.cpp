@@ -5221,6 +5221,19 @@ std::vector<BoardObservation> headFallbackSamples(const QueuePhase& phase, const
         }
         return false;
     };
+    if (const char* dump = std::getenv("TR_AGG_DUMP")) {
+        double a = -1, b = -1;
+        if (std::sscanf(dump, "%lf,%lf", &a, &b) == 2 && phase.end >= a && phase.start <= b) {
+            std::string text;
+            for (const BoardObservation& sample : samples) {
+                char item[64];
+                std::snprintf(item, sizeof item, " %.3f%s%s", sample.timeSeconds, sample.timeSeconds <= cutoff ? "h" : "",
+                              isFlash(sample) ? "F" : "");
+                text += item;
+            }
+            std::fprintf(stderr, "[headfb] phase %.3f-%.3f cutoff %.3f:%s\n", phase.start, phase.end, cutoff, text.c_str());
+        }
+    }
     std::vector<BoardObservation> head;
     bool flash = false;
     for (const BoardObservation& sample : samples) {
