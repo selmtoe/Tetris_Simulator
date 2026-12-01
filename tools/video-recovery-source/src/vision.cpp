@@ -1397,14 +1397,28 @@ BoardObservation VisionAnalyzer::aggregate(const std::vector<BoardObservation>& 
         const char* v = std::getenv("TR_CLEAR_GAP_REJECT");
         return v && std::string(v) == "1";
     }();
-    if (rejectClearGap && samples.size() > 1) {
-        const auto inClearAnimation = [](const BoardObservation& sample) {
+    static const bool rejectFullRows = [] {
+        const char* v = std::getenv("TR_FULL_ROW_REJECT");
+        return v && std::string(v) == "1";
+    }();
+    if ((rejectClearGap || rejectFullRows) && samples.size() > 1) {
+        const bool rejectGap = rejectClearGap, rejectFullRow = rejectFullRows;
+        const auto inClearAnimation = [rejectGap, rejectFullRow](const BoardObservation& sample) {
             std::array<int, VisibleRows> filled{};
             for (int y = 0; y < VisibleRows; ++y) {
                 for (int x = 0; x < BoardWidth; ++x) {
                     filled[static_cast<std::size_t>(y)] += sample.board[static_cast<std::size_t>(y * BoardWidth + x)] != Cell::Empty;
                 }
             }
+            // v89c (TR_FULL_ROW_REJECT=1): a full row only exists while it is being cleared (the
+            // row flashes white). Short-phase head sampling (v89b) can land on the piece's own
+            // clear flash and read the line as not cleared yet (bTL5 #12 P2 T,T; bTL5 #65 P1 S,S).
+            if (rejectFullRow) {
+                for (int y = 0; y < VisibleRows; ++y) {
+                    if (filled[static_cast<std::size_t>(y)] == BoardWidth) return true;
+                }
+            }
+            if (!rejectGap) return false;
             for (int y = 1; y + 1 < VisibleRows; ++y) {
                 if (filled[static_cast<std::size_t>(y)] > 1) continue;
                 bool stackAbove = false, blocksBelow = false;
