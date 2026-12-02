@@ -10152,6 +10152,8 @@ bool analyzeVideoImpl(const std::filesystem::path& input,
     }
     applyBoardNoise(output.boardObservationsP1, 1);
     applyBoardNoise(output.boardObservationsP2, 2);
+    // v92c: the score evidence of the raw timeline needs the source offset already here.
+    output.sourceStartSeconds = effectiveAnalysisStart;
     if (!prepareRecoveryObservations(reconstructedDuration, settings,
                                      output.queueObservationsP1, output.queueObservationsP2,
                                      output.boardObservationsP1, output.boardObservationsP2,
