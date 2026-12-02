@@ -5451,7 +5451,20 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
             ++stats.misses;
             found = cache.emplace(key, model->predict(frameStateFeatures(x))).first;
         }
-        const auto p = found->second;
+        auto p = found->second;
+        // v90f (TR_FRAME_STATE_FULL_ROW=1): a full row only exists while it is being cleared
+        // (before it turns white too: FQi9 #35 P1 T in a 1-line REN), so such a frame is never "pre".
+        static const bool fullRowNotPre = [] {
+            const char* v = std::getenv("TR_FRAME_STATE_FULL_ROW");
+            return v && std::string(v) == "1";
+        }();
+        if (fullRowNotPre) {
+            for (int y = 0; y < VisibleRows; ++y) {
+                int filled = 0;
+                for (int c = 0; c < BoardWidth; ++c) filled += x[static_cast<std::size_t>(y * BoardWidth + c)] > 0.5f;
+                if (filled == BoardWidth) { p[0] = 0; break; }
+            }
+        }
         if (p[0] >= minPre) kept.push_back(sample);
         preProbability.push_back(p[0]);
         if (std::getenv("TR_AGG_DUMP")) {

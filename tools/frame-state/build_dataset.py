@@ -54,6 +54,9 @@ def classify(occ: np.ndarray, pre: np.ndarray, post: np.ndarray, garbage: np.nda
     # 揃った行（消去の光）がある盤面は、落ち着いた盤面ではない
     if garbage is not None and ((occ.sum(1) == W) & (garbage.sum(1) >= 7)).any():
         return OTHER
+    # m2: 揃った行があれば白くなる前でも消去中（FQi9 #35: 光る直前の揃った行を pre と判定していた）
+    if (occ.sum(1) == W).any():
+        return OTHER
     best, label = None, OTHER
     for ref, cls in ((pre, PRE), (post, POST)):
         missing, extra = match_score(occ, ref)
