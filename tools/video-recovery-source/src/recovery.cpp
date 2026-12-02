@@ -459,7 +459,23 @@ void decodeQueueSequence(std::vector<QueueRecognitionSample>& samples, const Set
     const auto runs = queueRunsFromSamples(samples, firstIndex);
     if (runs.empty()) return;
     std::vector<QueueSequenceNode> seedCandidates;
-    const auto initial = queueWindow(runs.front().observation);
+    // v91e (TR_SEED_LAST_BEFORE_ADVANCE=1): at the start the last NEXT slot is still being drawn
+    // (ohMj #100 P1: OJZTL for 0.17 s during GO, OJZTZ, then OJZTS until the first spawn), so the
+    // seed is the last stable window before NEXT first slides, when it differs from the first
+    // window only in the last slot. Its emission is scored against that run.
+    std::size_t seedRun = 0;
+    if (const char* v = std::getenv("TR_SEED_LAST_BEFORE_ADVANCE"); v && std::string(v) == "1" && !runs.front().manual) {
+        const auto first = queueWindow(runs.front().observation);
+        for (std::size_t r = 1; r < runs.size(); ++r) {
+            const auto window = queueWindow(runs[r].observation);
+            bool headSame = true;
+            for (std::size_t slot = 0; slot + 1 < window.size(); ++slot) headSame = headSame && window[slot] == first[slot];
+            if (!headSame || runs[r].manual) break;
+            if (runs[r].last - runs[r].first + 1 >= static_cast<std::size_t>(resolveQueueConfirmSamples(settings)) &&
+                isPiece(window.back())) seedRun = r;
+        }
+    }
+    const auto initial = queueWindow(runs[seedRun].observation);
     std::array<Cell, QueueWindowSize> candidate = initial;
     const int correctionBudget = runs.front().manual ? 0 : 1;
     const auto generateSeeds = [&](auto&& self, std::size_t slot, int edits) -> void {
@@ -474,7 +490,7 @@ void decodeQueueSequence(std::vector<QueueRecognitionSample>& samples, const Set
                 // this cost, a later redraw glitch can make that speculative
                 // seed outscore the exact first observation and permanently
                 // move the whole beam onto a different queue.
-                node.score = queueEmissionScore(node.window, runs.front()) - edits * SpeculativeSeedPenalty;
+                node.score = queueEmissionScore(node.window, runs[seedRun]) - edits * SpeculativeSeedPenalty;
                 node.event = 0;
                 node.lastTrustedEvent = 0;
                 node.speculativeSeed = edits > 0;
