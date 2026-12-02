@@ -5381,8 +5381,11 @@ std::vector<float> frameStateFeatures(const std::vector<float>& raw) {
 
 std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const std::vector<BoardObservation>& samples,
                                                 const QueuePhase* previousPhase,
-                                                const std::vector<BoardObservation>* previousSamples) {
+                                                const std::vector<BoardObservation>* previousSamples,
+                                                const std::vector<BoardObservation>* carried = nullptr,
+                                                std::vector<BoardObservation>* postOut = nullptr) {
     const FrameStateModel* model = frameStateModel();
+    if (postOut) postOut->clear();
     if (!model || samples.empty() || phase.action != "place") return samples;
     // TR_FRAME_STATE_STATS=1: print call / frame / cache-miss counts and time at exit.
     struct Stats {
@@ -5466,6 +5469,7 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
             }
         }
         if (p[0] >= minPre) kept.push_back(sample);
+        if (postOut && p[1] >= minPre) postOut->push_back(sample);
         preProbability.push_back(p[0]);
         if (std::getenv("TR_AGG_DUMP")) {
             char item[80];
@@ -5477,6 +5481,15 @@ std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const s
         double a = -1, b = -1;
         if (std::sscanf(dump, "%lf,%lf", &a, &b) == 2 && phase.end >= a && phase.start <= b)
             std::fprintf(stderr, "[frame-state] phase %.3f-%.3f kept %zu/%zu%s\n", phase.start, phase.end, kept.size(), samples.size(), debug.c_str());
+    }
+    // v90g (TR_FRAME_STATE_USE_POST=1): the previous phase's "post" frames show the board after
+    // the previous piece locked and cleared, which is exactly the board this piece falls onto.
+    // A piece dropped right after it appears (or right after it comes out of HOLD) leaves no
+    // settled frame in its own phase (4z5O #2 P2 Z: every frame already showed the Z placed),
+    // so those frames are combined with this phase's own "pre" frames.
+    if (carried && !carried->empty()) {
+        kept.insert(kept.end(), carried->begin(), carried->end());
+        return kept;
     }
     // v90c: when no frame is clearly "pre", keep the most pre-like ones instead of all frames
     // (UEKo #38 P2 I: early frames 0.3-0.7 pre, the rest flash/animation).
@@ -5497,12 +5510,20 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
     std::vector<TimelineStep> result;
     result.reserve(phases.size());
     std::vector<BoardObservation> averagedAll(phases.size());
+    std::vector<BoardObservation> carriedPost;   // v90g: the previous phase's "post" frames
     for (std::size_t i = 0; i < phases.size(); ++i) {
         if (i >= samples.size()) continue;
 #ifndef __EMSCRIPTEN__
         if (frameStateModel()) {
+            static const bool usePost = [] {
+                const char* v = std::getenv("TR_FRAME_STATE_USE_POST");
+                return v && std::string(v) == "1";
+            }();
+            std::vector<BoardObservation> post;
             averagedAll[i] = VisionAnalyzer::aggregate(frameStateSamples(phases[i], samples[i],
-                i > 0 ? &phases[i - 1] : nullptr, i > 0 ? &samples[i - 1] : nullptr));
+                i > 0 ? &phases[i - 1] : nullptr, i > 0 ? &samples[i - 1] : nullptr,
+                usePost ? &carriedPost : nullptr, usePost ? &post : nullptr));
+            carriedPost = std::move(post);
             continue;
         }
 #endif
