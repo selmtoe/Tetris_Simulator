@@ -1740,6 +1740,13 @@ struct SourceBeamNode {
     std::size_t step = 0;
     GarbageRise garbage;
     SourcePlacement placement;
+    // v91 (TR_BEAM_HOLD=1): the beam itself decides whether the previous phase locked the piece
+    // that came from NEXT or swapped it with HOLD and locked the held piece. holdKnown: holdBefore
+    // is the beam's own HOLD content before this phase (otherwise the queue decoder's is used).
+    Cell holdBefore = Cell::Empty;
+    bool holdKnown = false;
+    int holdOp = -1;            // -1: queue decoder's choice, 0: no HOLD, 1: HOLD swap
+    Cell holdDuring = Cell::Empty;
 };
 
 struct LegalMoveCacheKey {
@@ -2148,7 +2155,35 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                 // and let the following settled boards prove the deletion.
                 if (flexiblePiece) appendNoPlacement(4.0);
 
-                for (Cell piece : possible) {
+                struct PieceOption { Cell piece; Cell holdDuring; int op; double penalty; };
+                std::vector<PieceOption> options;
+                static const bool beamHold = [] {
+                    const char* v = std::getenv("TR_BEAM_HOLD");
+                    return v && std::string(v) == "1";
+                }();
+                static const double beamHoldPenalty = [] {
+                    const char* v = std::getenv("TR_BEAM_HOLD_PENALTY");
+                    return v ? std::atof(v) : 6.0;
+                }();
+                const Cell spawned = previous.holdUsed ? previous.hold : previous.piece;
+                const Cell parentHold = parent.holdKnown ? parent.holdBefore
+                    : (previous.holdUsed ? previous.piece : previous.hold);
+                if (beamHold && !flexiblePiece && previous.action == "place" && isPiece(spawned)) {
+                    // The HOLD box can change one phase late, so a HOLD content that matches the
+                    // reading of this phase or the next one is consistent.
+                    const auto holdPenalty = [&](Cell during, int op) {
+                        double value = (during == previous.hold || during == item.hold) ? 0.0 : beamHoldPenalty;
+                        if (op != (previous.holdUsed ? 1 : 0)) value += .5;
+                        return value;
+                    };
+                    options.push_back({spawned, parentHold, 0, holdPenalty(parentHold, 0)});
+                    if (isPiece(parentHold) && parentHold != spawned)
+                        options.push_back({parentHold, spawned, 1, holdPenalty(spawned, 1)});
+                } else {
+                    for (Cell piece : possible) options.push_back({piece, Cell::Empty, -1, 0.0});
+                }
+                for (const PieceOption& option : options) {
+                    const Cell piece = option.piece;
                     // Only locks reachable from the simulator's spawn state
                     // through translations and SRS rotations are candidates.
                     for (const CandidateMove& move : cachedLegalMoves(base, piece)) {
@@ -2203,8 +2238,15 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                                                            : 1.0) +
                                                       (perfectClearCandidate
                                                            ? PerfectClearEffectBranchBonus : 0.0) -
-                                                      correctionPenalty,
+                                                      correctionPenalty - option.penalty,
                                                   parentIndex, step, rise, placementInfo(move)});
+                            if (option.op >= 0) {
+                                SourceBeamNode& added = candidates.back();
+                                added.holdBefore = option.holdDuring;
+                                added.holdKnown = true;
+                                added.holdOp = option.op;
+                                added.holdDuring = option.holdDuring;
+                            }
                         }
                     }
                 }
@@ -2273,7 +2315,8 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
             std::size_t duplicate = deduplicated.size();
             for (auto found = range.first; found != range.second; ++found) {
                 const auto& prior = deduplicated[found->second];
-                if (candidate.board == prior.board && candidate.fullBoard == prior.fullBoard) {
+                if (candidate.board == prior.board && candidate.fullBoard == prior.fullBoard &&
+                    candidate.holdKnown == prior.holdKnown && candidate.holdBefore == prior.holdBefore) {
                     duplicate = found->second;
                     break;
                 }
@@ -2346,6 +2389,8 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
     }
 
     int node = beam.front();
+    struct HoldDecision { std::size_t step; Cell piece; Cell hold; bool used; };
+    std::vector<HoldDecision> holdDecisions;
     while (node >= 0) {
         const SourceBeamNode& current = nodes[node];
         TimelineStep history = current.step == anchorIndex ? anchor : raw[current.step];
@@ -2359,8 +2404,19 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
         history.clearedLines = current.placement.clearedLines;
         history.score = current.score;
         history.recoveryUnresolved = false;
+        if (current.holdOp >= 0 && current.step > 0)
+            holdDecisions.push_back({current.step - 1, current.placement.piece, current.holdDuring, current.holdOp == 1});
         result[current.step] = std::move(history);
         node = current.parent;
+    }
+    // v91: the previous phase's active piece and HOLD as the beam decided them.
+    for (const HoldDecision& decision : holdDecisions) {
+        TimelineStep& phase = result[decision.step];
+        if (phase.manuallyFixed || phase.queueManuallyFixed) continue;
+        if (phase.piece == decision.piece && phase.hold == decision.hold) continue;
+        phase.piece = decision.piece;
+        phase.hold = decision.hold;
+        phase.holdUsed = decision.used;
     }
     if (progress) progress(totalSteps, totalSteps, beam.size(), 0);
     if (cache) {
