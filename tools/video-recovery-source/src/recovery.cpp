@@ -504,7 +504,7 @@ void decodeQueueSequence(std::vector<QueueRecognitionSample>& samples, const Set
             previous = &run;
         }
         for (std::size_t slot = 0; slot < QueueWindowSize; ++slot) {
-            if (trials[slot] < 8 || agree[slot] * 10 >= trials[slot] * 6) continue;
+            if (trials[slot] < 8 || agree[slot] * 100 >= trials[slot] * 85) continue;   // clean slots agree 99-100%
             std::cerr << "queue_slot_unreliable slot=" << slot << " agree=" << agree[slot] << "/" << trials[slot] << '\n';
             unreliableQueueSlots()[slot] = true;
         }
