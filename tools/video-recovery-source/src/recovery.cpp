@@ -1838,6 +1838,21 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
                     if (phase.action == "place" && std::abs(phase.end - edgeTime) < 1e-6) phase.holdOrderAmbiguous = true;
             }
         }
+        // v91i (TR_BEAM_HOLD_UNCLEAR=1): a phase whose HOLD box was mostly unreadable (covered by
+        // a stream overlay: 5qAc #25 P1 8.6-10.0 s) gives no evidence about a HOLD swap in it, so
+        // the board beam decides whether this phase locked the NEXT piece or swapped with HOLD.
+        if (const char* v = std::getenv("TR_BEAM_HOLD_UNCLEAR"); v && std::string(v) == "1") {
+            for (auto& phase : phases) {
+                if (phase.action != "place") continue;
+                int total = 0, unclear = 0;
+                for (const auto& sample : samples) {
+                    if (sample.timeSeconds < phase.start || sample.timeSeconds >= phase.end) continue;
+                    ++total;
+                    unclear += sample.observation.holdUnclear ? 1 : 0;
+                }
+                if (total >= 5 && unclear * 2 >= total) phase.holdOrderAmbiguous = true;
+            }
+        }
         return phases;
     };
 
