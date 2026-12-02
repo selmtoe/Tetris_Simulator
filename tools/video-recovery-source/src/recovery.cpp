@@ -282,6 +282,21 @@ struct QueueSequenceNode {
     bool speculativeSeed = false;
 };
 
+// v91g: NEXT slots judged unreliable for the match being decoded (stream overlay).
+std::array<bool, QueueWindowSize>& unreliableQueueSlots() {
+    static thread_local std::array<bool, QueueWindowSize> slots{};
+    return slots;
+}
+
+bool samePiecesReliable(const std::vector<Cell>& window, const std::vector<Cell>& observed) {
+    if (window.size() != observed.size()) return samePieces(window, observed);
+    for (std::size_t i = 0; i < window.size(); ++i) {
+        if (i < QueueWindowSize && unreliableQueueSlots()[i]) continue;
+        if (window[i] != observed[i]) return false;
+    }
+    return true;
+}
+
 double queueEmissionScore(const std::array<Cell, QueueWindowSize>& candidate,
                           const QueueRun& run) {
     const std::size_t observed = std::min<std::size_t>(QueueWindowSize, run.observation.next.size());
@@ -289,7 +304,7 @@ double queueEmissionScore(const std::array<Cell, QueueWindowSize>& candidate,
     const double runWeight = std::min(3.0, 1.0 + std::log2(static_cast<double>(run.last - run.first + 2)));
     double score = 0;
     for (std::size_t i = 0; i < observed; ++i) {
-        if (!isPiece(run.observation.next[i])) continue;
+        if (!isPiece(run.observation.next[i]) || (!run.manual && unreliableQueueSlots()[i])) continue;
         if (candidate[i] == run.observation.next[i]) score += 3.0 * runWeight;
         else score -= 5.0 * runWeight;
     }
@@ -308,6 +323,7 @@ int queueMismatchCount(const std::array<Cell, QueueWindowSize>& candidate,
     const std::size_t observed = std::min<std::size_t>(QueueWindowSize, run.observation.next.size());
     int mismatches = 0;
     for (std::size_t i = 0; i < observed; ++i) {
+        if (!run.manual && unreliableQueueSlots()[i]) continue;
         if (isPiece(run.observation.next[i]) && candidate[i] != run.observation.next[i]) ++mismatches;
     }
     return mismatches;
@@ -456,8 +472,44 @@ void decodeQueueSequence(std::vector<QueueRecognitionSample>& samples, const Set
     });
     if (first == samples.end()) return;
     const std::size_t firstIndex = static_cast<std::size_t>(std::distance(samples.begin(), first));
-    const auto runs = queueRunsFromSamples(samples, firstIndex);
+    auto runs = queueRunsFromSamples(samples, firstIndex);
     if (runs.empty()) return;
+    // v91g (TR_QUEUE_SLOT_RELIABILITY=1): a NEXT slot covered by a stream overlay (chat text,
+    // emoji: gGD3 #49/#50 P1 slot 1) is read as random pieces, and the decoder invents
+    // placements to explain them. When NEXT slides by one (confirmed by the other slots), slot
+    // k must show what slot k+1 showed before. A slot that breaks this in most slides of the
+    // match is ignored (its readings are blanked) for the whole decode.
+    if (const char* v = std::getenv("TR_QUEUE_SLOT_RELIABILITY"); v && std::string(v) == "1") {
+        const std::size_t minimumRun = static_cast<std::size_t>(resolveQueueConfirmSamples(settings));
+        std::array<int, QueueWindowSize> agree{}, trials{};
+        const QueueRun* previous = nullptr;
+        for (const QueueRun& run : runs) {
+            if (run.manual || run.last - run.first + 1 < minimumRun || !hasFullQueue(run.observation)) continue;
+            if (previous) {
+                const auto a = queueWindow(previous->observation), b = queueWindow(run.observation);
+                for (std::size_t slot = 0; slot < QueueWindowSize; ++slot) {
+                    // pairs (b[k], a[k+1]) for k = 0..3; slot s takes part in pair s (as b) and s-1 (as a)
+                    bool othersSlide = true;
+                    int compared = 0;
+                    for (std::size_t k = 0; k + 1 < QueueWindowSize; ++k) {
+                        if (k == slot || k + 1 == slot) continue;
+                        ++compared;
+                        othersSlide = othersSlide && b[k] == a[k + 1];
+                    }
+                    if (!othersSlide || compared < 2) continue;
+                    if (slot + 1 < QueueWindowSize) { ++trials[slot]; agree[slot] += b[slot] == a[slot + 1]; }
+                    else { ++trials[slot]; agree[slot] += b[slot - 1] == a[slot]; }
+                }
+            }
+            previous = &run;
+        }
+        for (std::size_t slot = 0; slot < QueueWindowSize; ++slot) {
+            if (trials[slot] < 8 || agree[slot] * 10 >= trials[slot] * 6) continue;
+            std::cerr << "queue_slot_unreliable slot=" << slot << " agree=" << agree[slot] << "/" << trials[slot] << '\n';
+            unreliableQueueSlots()[slot] = true;
+        }
+    }
+    struct ResetSlots { ~ResetSlots() { unreliableQueueSlots().fill(false); } } resetSlots;
     std::vector<QueueSequenceNode> seedCandidates;
     // v91e (TR_SEED_LAST_BEFORE_ADVANCE=1): at the start the last NEXT slot is still being drawn
     // (ohMj #100 P1: OJZTL for 0.17 s during GO, OJZTZ, then OJZTS until the first spawn), so the
@@ -560,7 +612,7 @@ void decodeQueueSequence(std::vector<QueueRecognitionSample>& samples, const Set
                         runs[event].last - runs[event].first + 1 >=
                             static_cast<std::size_t>(resolveQueueConfirmSamples(settings));
                     if (state.speculativeSeed && stableRun &&
-                        !samePieces(queuePieces(state.window), runs[event].observation.next)) continue;
+                        !samePiecesReliable(queuePieces(state.window), runs[event].observation.next)) continue;
                     if (queueMismatchCount(state.window, runs[event]) > mismatchLimit) continue;
                     state.parent = parentIndex;
                     state.event = static_cast<int>(event);
@@ -574,7 +626,7 @@ void decodeQueueSequence(std::vector<QueueRecognitionSample>& samples, const Set
                     state.score = parent.score + queueEmissionScore(state.window, runs[event])
                                   - (advance == 1 ? .75 : advance == 2 ? 2.25 : 0.0);
                     if (state.speculativeSeed &&
-                        samePieces(queuePieces(state.window), runs[event].observation.next)) {
+                        samePiecesReliable(queuePieces(state.window), runs[event].observation.next)) {
                         state.speculativeSeed = false;
                     }
                     candidates.push_back(std::move(state));
