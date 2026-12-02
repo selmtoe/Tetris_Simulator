@@ -41,7 +41,7 @@ def main(tag: str, exe: str):
     work = HERE / f'batch-{tag}'
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
-    video = CLIPS / f'concat-{tag}.mp4'
+    video = Path(os.environ.get('CONCAT_DIR', str(CLIPS))) / f'concat-{tag}.mp4'   # R: が満杯のときは CONCAT_DIR で別の場所へ
     (work / 'list.txt').write_text(''.join(f"file '{(CLIPS / (n + '.mp4')).as_posix()}'\n" for n in todo), encoding='utf-8')
     subprocess.run([str(FFMPEG), '-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0',
                     '-i', str(work / 'list.txt'), '-c', 'copy', str(video)], check=True)
