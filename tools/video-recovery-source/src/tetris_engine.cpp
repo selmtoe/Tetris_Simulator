@@ -2166,9 +2166,16 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                     return v ? std::atof(v) : 6.0;
                 }();
                 const Cell spawned = previous.holdUsed ? previous.hold : previous.piece;
-                const Cell parentHold = parent.holdKnown ? parent.holdBefore
-                    : (previous.holdUsed ? previous.piece : previous.hold);
-                if (beamHold && !flexiblePiece && previous.action == "place" && isPiece(spawned)) {
+                const Cell queueHoldBefore = previous.holdUsed ? previous.piece : previous.hold;
+                // The beam's own HOLD is used only while it is one of the two pieces the queue
+                // decoder has for this phase (the order of the two is what the board decides);
+                // otherwise (an empty HOLD filled for the first time, a queue repair) follow the
+                // queue decoder.
+                const bool ownHold = parent.holdKnown && isPiece(parent.holdBefore) &&
+                    (parent.holdBefore == previous.piece || parent.holdBefore == previous.hold);
+                const Cell parentHold = ownHold ? parent.holdBefore : queueHoldBefore;
+                if (beamHold && !flexiblePiece && previous.action == "place" && isPiece(spawned) &&
+                    isPiece(parentHold)) {
                     // The HOLD box can change one phase late, so a HOLD content that matches the
                     // reading of this phase or the next one is consistent.
                     const auto holdPenalty = [&](Cell during, int op) {
