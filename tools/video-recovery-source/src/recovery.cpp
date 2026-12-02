@@ -2279,6 +2279,12 @@ bool collectOnePassBoardRepair(
     std::size_t& fulfilled, std::string& error);
 #endif
 
+// v92f: the video being analysed (for TR_SCORE_TIMELINE_DIR).
+std::string& currentVideoPath() {
+    static std::string value;
+    return value;
+}
+
 bool collectQueuePhases(const std::filesystem::path& input, const Settings& settings, Status& status,
                         std::vector<QueuePhase>& p1, std::vector<QueuePhase>& p2,
                         std::vector<QueueRecognitionSample>& p1Samples,
@@ -2292,6 +2298,7 @@ bool collectQueuePhases(const std::filesystem::path& input, const Settings& sett
                          Frame* playerNameFrame = nullptr,
                          int* playerNameSourceWidth = nullptr,
                          int* playerNameSourceHeight = nullptr) {
+    currentVideoPath() = input.string();
     VideoReader reader;
     std::unique_ptr<VideoReader> hybridPixelReader;
 #ifndef __EMSCRIPTEN__
@@ -4653,6 +4660,7 @@ bool collectBoardSamples(const std::filesystem::path& input, const std::filesyst
                           std::vector<std::vector<BoardObservation>>& p2Samples, std::string& error,
                           double startSeconds = 0,
                           ReusableAnalysisModels* reusableModels = nullptr) {
+    if (currentVideoPath().empty()) currentVideoPath() = input.string();
     VideoReader reader;
 #ifdef TR_MF_BOARD_ADVANCED_PROCESSING_DEFAULT
     constexpr bool advancedBoardVideoProcessing = true;
@@ -5854,8 +5862,13 @@ struct ScoreTimeline {
 
 const ScoreTimeline* scoreTimeline() {
     static const std::unique_ptr<ScoreTimeline> timeline = []() -> std::unique_ptr<ScoreTimeline> {
-        const char* path = std::getenv("TR_SCORE_TIMELINE");
-        if (!path || !*path) return nullptr;
+        std::string chosen;
+        if (const char* single = std::getenv("TR_SCORE_TIMELINE"); single && *single) chosen = single;
+        // TR_SCORE_TIMELINE_DIR: <dir>/<video file stem>.json for the video being analysed.
+        else if (const char* dir = std::getenv("TR_SCORE_TIMELINE_DIR"); dir && *dir && !currentVideoPath().empty())
+            chosen = std::string(dir) + "/" + std::filesystem::path(currentVideoPath()).stem().string() + ".json";
+        if (chosen.empty()) return nullptr;
+        const char* path = chosen.c_str();
         std::ifstream file(path);
         if (!file) { std::cerr << "score_timeline_missing=" << path << '\n'; return nullptr; }
         std::stringstream buffer;
