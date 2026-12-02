@@ -5423,6 +5423,29 @@ std::vector<float> frameStateFeatures(const std::vector<float>& raw) {
     return f;
 }
 
+// v91f: the "pre" probability of one frame of a phase [start, end), with the previous phase's
+// board as the previous-board input (the temporal order vote has no per-phase frame groups).
+float frameStatePre(const BoardObservation& sample, double start, double end, const Board& previousFull) {
+    const FrameStateModel* model = frameStateModel();
+    if (!model) return 1.0f;
+    constexpr int Cells = BoardWidth * VisibleRows;
+    std::vector<float> x(static_cast<std::size_t>(3 * Cells + 4));
+    for (int c = 0; c < Cells; ++c) {
+        const Cell cell = sample.board[static_cast<std::size_t>(c)];
+        x[static_cast<std::size_t>(c)] = cell != Cell::Empty ? 1.0f : 0.0f;
+        x[static_cast<std::size_t>(Cells + c)] = cell == Cell::Garbage ? 1.0f : 0.0f;
+        x[static_cast<std::size_t>(2 * Cells + c)] =
+            previousFull[static_cast<std::size_t>(BoardWidth * VisibleRows + c)] != Cell::Empty ? 1.0f : 0.0f;
+    }
+    const double duration = std::max(end - start, 1e-3);
+    const double since = sample.timeSeconds - start;
+    x[3 * Cells + 0] = static_cast<float>(since / duration);
+    x[3 * Cells + 1] = static_cast<float>(std::min(since, 2.0));
+    x[3 * Cells + 2] = static_cast<float>(std::min(duration, 3.0));
+    x[3 * Cells + 3] = static_cast<float>(sample.effectRatio);
+    return model->predict(frameStateFeatures(x))[0];
+}
+
 std::vector<BoardObservation> frameStateSamples(const QueuePhase& phase, const std::vector<BoardObservation>& samples,
                                                 const QueuePhase* previousPhase,
                                                 const std::vector<BoardObservation>* previousSamples,
@@ -9503,7 +9526,21 @@ bool refinePlacementOrderObservations(
 
             std::size_t selectedVotes = 0;
             std::map<Board, TemporalVote> alternateVotes;
+            // v91f (TR_FRAME_STATE_VOTE=1): only frames the frame-state model calls "pre" vote; the
+            // dense frames of a fast phase are mostly the next lock and its clear animation
+            // (XTve #31 P2 L,L: 12 of 16 frames voted for the wrong order).
+            static const bool voteFilter = [] {
+                const char* v = std::getenv("TR_FRAME_STATE_VOTE");
+                return v && std::string(v) == "1";
+            }();
+            std::vector<BoardObservation> voters;
             for (const BoardObservation& sample : extraByTarget[targetIndex]) {
+                if (voteFilter && firstStep > 0 &&
+                    frameStatePre(sample, refinedRaw[firstStep].startSeconds, refinedRaw[firstStep].timeSeconds,
+                                  refinedRaw[firstStep - 1].observed) < .5f) continue;
+                voters.push_back(sample);
+            }
+            for (const BoardObservation& sample : voters) {
                 assignBoardObservation(sampleRaw[firstStep], sample);
                 std::vector<TimelineStep> trial = refinedSolved;
                 const std::size_t trialChanges =
@@ -9524,7 +9561,7 @@ bool refinePlacementOrderObservations(
                 [](const auto& left, const auto& right) {
                     return left.second.count < right.second.count;
                 });
-            const std::size_t sampleCount = extraByTarget[targetIndex].size();
+            const std::size_t sampleCount = voters.size();
             const std::size_t requiredVotes = std::max<std::size_t>(
                 3, static_cast<std::size_t>(std::ceil(sampleCount * temporalVoteRatio)));
             const std::size_t alternateCount = winner == alternateVotes.end()
