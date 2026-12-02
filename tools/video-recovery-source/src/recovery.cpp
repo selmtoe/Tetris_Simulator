@@ -529,7 +529,18 @@ void decodeQueueSequence(std::vector<QueueRecognitionSample>& samples, const Set
                     // visual effect such as SIIIO used to turn the stable
                     // SJTZL queue into an unrelated TZLIO path.
                     const int mismatchLimit = runs[event].manual ? 0 : 1;
-                    if (state.speculativeSeed &&
+                    // v91c (TR_SEED_STABLE_ONLY=1): a corrected seed is dropped only by a stable run
+                    // that disagrees. A 30 ms misread right after GO (ohMj #100 P1: OJZTL at 0.00 s,
+                    // OJZTZ for 30 ms, then OJZTS for 0.2 s) used to kill the correct OJZTS seed, and
+                    // the wrong L then cost four invented placements at 0.75 s.
+                    static const bool seedStableOnly = [] {
+                        const char* v = std::getenv("TR_SEED_STABLE_ONLY");
+                        return v && std::string(v) == "1";
+                    }();
+                    const bool stableRun = !seedStableOnly ||
+                        runs[event].last - runs[event].first + 1 >=
+                            static_cast<std::size_t>(resolveQueueConfirmSamples(settings));
+                    if (state.speculativeSeed && stableRun &&
                         !samePieces(queuePieces(state.window), runs[event].observation.next)) continue;
                     if (queueMismatchCount(state.window, runs[event]) > mismatchLimit) continue;
                     state.parent = parentIndex;
