@@ -5916,6 +5916,12 @@ void applyScoreEvidence(std::vector<TimelineStep>& raw, int player, double sourc
         raw[i].scoreDelta = (i > 0 && previous >= 0 && now >= previous) ? static_cast<double>(now - previous) : -1;
         if (now >= 0) previous = now; else previous = -1;
     }
+    if (std::getenv("TR_SCORE_DIAG")) {
+        int known = 0;
+        for (const auto& step : raw) known += step.scoreDelta >= 0;
+        std::cerr << "score_evidence player=" << player << " offset=" << offset << " steps=" << raw.size()
+                  << " known=" << known << " first_start=" << (raw.empty() ? 0.0 : raw.front().startSeconds) << '\n';
+    }
 }
 #else
 void applyScoreEvidence(std::vector<TimelineStep>&, int, double) {}
