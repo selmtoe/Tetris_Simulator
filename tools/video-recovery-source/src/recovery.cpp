@@ -5903,7 +5903,7 @@ int scoreNear(const ScoreTimeline& timeline, int player, double from, double to)
     return values[values.size() / 2];
 }
 
-void applyScoreEvidence(std::vector<TimelineStep>& raw, int player, double sourceOffset) {
+void applyScoreEvidence(std::vector<TimelineStep>& raw, int player, double sourceOffset, int caller = 0) {
     const ScoreTimeline* timeline = scoreTimeline();
     if (!timeline) return;
     const double offset = std::max(0.0, sourceOffset);
@@ -5919,12 +5919,12 @@ void applyScoreEvidence(std::vector<TimelineStep>& raw, int player, double sourc
     if (std::getenv("TR_SCORE_DIAG")) {
         int known = 0;
         for (const auto& step : raw) known += step.scoreDelta >= 0;
-        std::cerr << "score_evidence player=" << player << " offset=" << offset << " steps=" << raw.size()
+        std::cerr << "score_evidence caller=" << caller << " player=" << player << " offset=" << offset << " steps=" << raw.size()
                   << " known=" << known << " first_start=" << (raw.empty() ? 0.0 : raw.front().startSeconds) << '\n';
     }
 }
 #else
-void applyScoreEvidence(std::vector<TimelineStep>&, int, double) {}
+void applyScoreEvidence(std::vector<TimelineStep>&, int, double, int = 0) {}
 #endif
 
 std::vector<TimelineStep> buildRawTimelineFromFlatBoards(const std::vector<QueuePhase>& phases,
@@ -8105,7 +8105,7 @@ bool repairSuspiciousQueueIdentityForPlayer(const Settings& baseSettings,
                 logicalAlternatives[index], player == 1
                     ? output.boardObservationsP1 : output.boardObservationsP2,
                 baseSettings.openingPieceVisible);
-            applyScoreEvidence(candidateRaw, player, output.sourceStartSeconds);
+            applyScoreEvidence(candidateRaw, player, output.sourceStartSeconds, __LINE__);
             if (candidateRaw.size() < 3) continue;
             std::vector<TimelineStep> candidateSolved =
                 TetrisEngine::beamSearch(candidateRaw, logicalSettings);
@@ -9466,8 +9466,8 @@ bool refinePlacementOrderObservations(
     refinedBoardsP2.insert(refinedBoardsP2.end(), extraP2.begin(), extraP2.end());
     auto refinedRawP1 = buildRawTimelineFromFlatBoards(p1Phases, refinedBoardsP1, settings.openingPieceVisible);
     auto refinedRawP2 = buildRawTimelineFromFlatBoards(p2Phases, refinedBoardsP2, settings.openingPieceVisible);
-    applyScoreEvidence(refinedRawP1, 1, output.sourceStartSeconds);
-    applyScoreEvidence(refinedRawP2, 2, output.sourceStartSeconds);
+    applyScoreEvidence(refinedRawP1, 1, output.sourceStartSeconds, __LINE__);
+    applyScoreEvidence(refinedRawP2, 2, output.sourceStartSeconds, __LINE__);
 
     // v69: the rebuilt raw timeline re-derives every identity from NEXT, which
     // silently discarded a validated board-driven identity repair from the
@@ -11181,8 +11181,8 @@ bool prepareRecoveryObservations(double videoDurationSeconds, const Settings& se
 
     output.rawP1 = buildRawTimelineFromFlatBoards(p1Phases, output.boardObservationsP1, settings.openingPieceVisible);
     output.rawP2 = buildRawTimelineFromFlatBoards(p2Phases, output.boardObservationsP2, settings.openingPieceVisible);
-    applyScoreEvidence(output.rawP1, 1, output.sourceStartSeconds);
-    applyScoreEvidence(output.rawP2, 2, output.sourceStartSeconds);
+    applyScoreEvidence(output.rawP1, 1, output.sourceStartSeconds, __LINE__);
+    applyScoreEvidence(output.rawP2, 2, output.sourceStartSeconds, __LINE__);
     if (settings.forceEmptyOpening) {
         const auto occupied = [](const std::vector<BoardObservation>& boards) {
             return boards.empty() ? 0 : static_cast<int>(std::count_if(
@@ -11351,8 +11351,8 @@ bool reanalyzeQueueObservations(const Settings& settings, RecoveryOutput& output
 
     auto rawP1 = buildRawTimelineFromFlatBoards(p1Phases, output.boardObservationsP1, settings.openingPieceVisible);
     auto rawP2 = buildRawTimelineFromFlatBoards(p2Phases, output.boardObservationsP2, settings.openingPieceVisible);
-    applyScoreEvidence(rawP1, 1, output.sourceStartSeconds);
-    applyScoreEvidence(rawP2, 2, output.sourceStartSeconds);
+    applyScoreEvidence(rawP1, 1, output.sourceStartSeconds, __LINE__);
+    applyScoreEvidence(rawP2, 2, output.sourceStartSeconds, __LINE__);
     const auto carryManualAnchors = [](const std::vector<TimelineStep>& previous,
                                        std::vector<TimelineStep>& rebuilt) {
         std::vector<bool> claimed(rebuilt.size(), false);
