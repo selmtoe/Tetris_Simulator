@@ -5903,10 +5903,17 @@ int scoreNear(const ScoreTimeline& timeline, int player, double from, double to)
     return values[values.size() / 2];
 }
 
+// The analysis start of the match this thread is working on (the continuation path builds the
+// raw timeline before output.sourceStartSeconds is filled in).
+double& currentAnalysisStart() {
+    static thread_local double value = 0;
+    return value;
+}
+
 void applyScoreEvidence(std::vector<TimelineStep>& raw, int player, double sourceOffset, int caller = 0) {
     const ScoreTimeline* timeline = scoreTimeline();
     if (!timeline) return;
-    const double offset = std::max(0.0, sourceOffset);
+    const double offset = sourceOffset > 0 ? sourceOffset : std::max(0.0, currentAnalysisStart());
     int previous = -1;
     for (std::size_t i = 0; i < raw.size(); ++i) {
         // The score jumps at the clear, about 0.45 s before the next piece appears, so the
@@ -10062,6 +10069,9 @@ bool analyzeVideoImpl(const std::filesystem::path& input,
     output.videoDurationSeconds = duration;
     const double effectiveAnalysisEnd = analysisEnd > 0 ? std::min(analysisEnd, duration) : duration;
     const double effectiveAnalysisStart = std::min(analysisStart, effectiveAnalysisEnd);
+#ifndef __EMSCRIPTEN__
+    currentAnalysisStart() = effectiveAnalysisStart;
+#endif
     output.analyzedUntilSeconds = effectiveAnalysisEnd;
     output.queueObservationsP1 = p1QueueSamples;
     output.queueObservationsP2 = p2QueueSamples;
