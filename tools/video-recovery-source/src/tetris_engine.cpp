@@ -2157,10 +2157,13 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
 
                 struct PieceOption { Cell piece; Cell holdDuring; int op; double penalty; };
                 std::vector<PieceOption> options;
-                static const bool beamHold = [] {
+                // TR_BEAM_HOLD=1: at every phase; =2 (v91d): only where the queue decoder marked
+                // the lock/HOLD order as ambiguous.
+                static const int beamHoldMode = [] {
                     const char* v = std::getenv("TR_BEAM_HOLD");
-                    return v && std::string(v) == "1";
+                    return v ? std::atoi(v) : 0;
                 }();
+                const bool beamHold = beamHoldMode > 0;
                 static const double beamHoldPenalty = [] {
                     const char* v = std::getenv("TR_BEAM_HOLD_PENALTY");
                     return v ? std::atof(v) : 6.0;
@@ -2174,7 +2177,10 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                 const bool ownHold = parent.holdKnown && isPiece(parent.holdBefore) &&
                     (parent.holdBefore == previous.piece || parent.holdBefore == previous.hold);
                 const Cell parentHold = ownHold ? parent.holdBefore : queueHoldBefore;
-                if (beamHold && !flexiblePiece && previous.action == "place" && isPiece(spawned) &&
+                // After a swap the beam's HOLD differs from the queue decoder's until they agree
+                // again, so the following phases must keep using the beam's own HOLD.
+                if (beamHold && (beamHoldMode == 1 || previous.holdOrderAmbiguous || ownHold) &&
+                    !flexiblePiece && previous.action == "place" && isPiece(spawned) &&
                     isPiece(parentHold)) {
                     // The HOLD box can change one phase late, so a HOLD content that matches the
                     // reading of this phase or the next one is consistent.
@@ -2250,7 +2256,9 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                             if (option.op >= 0) {
                                 SourceBeamNode& added = candidates.back();
                                 added.holdBefore = option.holdDuring;
-                                added.holdKnown = true;
+                                // Back in step with the queue decoder: follow it again (mode 2).
+                                added.holdKnown = beamHoldMode == 1 ||
+                                    option.holdDuring != (item.holdUsed ? item.piece : item.hold);
                                 added.holdOp = option.op;
                                 added.holdDuring = option.holdDuring;
                             }

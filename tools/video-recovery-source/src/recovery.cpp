@@ -166,6 +166,9 @@ struct QueuePhase {
     // The active piece came from HOLD.  This is separate from `action` because
     // the queue/hold animation can be visible several scans before the lock.
     bool holdUsed = false;
+    // v91d: the lock that ends this phase and a HOLD swap next to it could be in either order
+    // from the HOLD/NEXT readings alone (the deferred HOLD-lead rule fired here).
+    bool holdOrderAmbiguous = false;
 };
 
 constexpr std::size_t QueueWindowSize = 5;
@@ -875,6 +878,8 @@ struct LogicalQueueRun {
     // Samples whose HOLD was actually classified (not carried forward).
     std::size_t holdEvidenceSamples = 0;
     bool weightByEvidenceSamples = false;
+    // v91d: this short HOLD-only run was deferred by the HOLD-lead rule (lock->HOLD assumed).
+    bool holdLeadDeferred = false;
 };
 
 struct LogicalQueueNode {
@@ -1005,6 +1010,7 @@ std::vector<LogicalQueueRun> logicalQueueRuns(const std::vector<QueueRecognition
         if (controlledSeconds >= HoldLeadingMinimumControlledSeconds &&
             leadSeconds >= 0 && leadSeconds <= HoldLeadingQueueMaximumSeconds) {
             run.holdEvidenceReliable = false;
+            run.holdLeadDeferred = true;
         }
     }
     // At the first frame of a fresh recording, HOLD and NEXT[0] can both be
@@ -1752,6 +1758,17 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
             phases.push_back({
                 currentStart, duration, replay.hold, queuePieces(replay.queue),
                 replay.active, "end", false, replay.activeFromHold});
+        }
+        // v91d: a lock at the edge of a deferred HOLD-lead run (or of the advancing run right
+        // after it) may really have come after a spawn-HOLD and an immediate hard drop of the
+        // piece out of HOLD (4z5O #2 P2 8.44 s). Mark it so the board beam can decide the order.
+        for (std::size_t event = 1; event + 1 < runs.size(); ++event) {
+            if (!runs[event].holdLeadDeferred) continue;
+            for (const std::size_t edge : {event, event + 1}) {
+                const double edgeTime = samples[boundaryAtFirst ? runs[edge].first : runs[edge].confirmed].timeSeconds;
+                for (auto& phase : phases)
+                    if (phase.action == "place" && std::abs(phase.end - edgeTime) < 1e-6) phase.holdOrderAmbiguous = true;
+            }
         }
         return phases;
     };
@@ -5605,6 +5622,7 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
         step.hold = phases[i].hold;
         step.next = phases[i].next;
         step.holdUsed = phases[i].holdUsed;
+        step.holdOrderAmbiguous = phases[i].holdOrderAmbiguous;
         step.queueManuallyFixed = phases[i].queueManuallyFixed;
         assignBoardObservation(step, averaged);
         result.push_back(std::move(step));

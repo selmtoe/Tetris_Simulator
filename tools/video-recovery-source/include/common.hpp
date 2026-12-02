@@ -399,6 +399,9 @@ struct TimelineStep {
     // flag belongs to the page state, while the operation for the page is the
     // lock that produces the following state.
     bool holdUsed = false;
+    // v91d: the queue decoder could not tell the order of this phase's lock and a neighbouring
+    // HOLD swap; with TR_BEAM_HOLD=2 the board beam decides it here (and only here).
+    bool holdOrderAmbiguous = false;
     // The queue/hold fields were explicitly corrected in the review UI.
     // This is separate from manuallyFixed, which means a legal board move.
     bool queueManuallyFixed = false;
