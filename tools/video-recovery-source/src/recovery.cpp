@@ -5843,6 +5843,84 @@ QueueObservation intermediateQueueAfterOneSlide(const QueueObservation& before,
     return result;
 }
 
+#ifndef __EMSCRIPTEN__
+// v92 (TR_SCORE_TIMELINE=<json from tools/score-ocr/score_timeline.py>): the on-screen score of
+// both players per video frame (absolute video seconds; -1 = unreadable). The score jumps when
+// lines clear, so the points between two phase starts tell whether the lock in between cleared.
+struct ScoreTimeline {
+    std::vector<double> t;
+    std::vector<int> p1, p2;
+};
+
+const ScoreTimeline* scoreTimeline() {
+    static const std::unique_ptr<ScoreTimeline> timeline = []() -> std::unique_ptr<ScoreTimeline> {
+        const char* path = std::getenv("TR_SCORE_TIMELINE");
+        if (!path || !*path) return nullptr;
+        std::ifstream file(path);
+        if (!file) { std::cerr << "score_timeline_missing=" << path << '\n'; return nullptr; }
+        std::stringstream buffer;
+        buffer << file.rdbuf();
+        const std::string text = buffer.str();
+        const auto numbers = [&text](const std::string& key) {
+            std::vector<double> values;
+            const auto at = text.find("\"" + key + "\": [");
+            if (at == std::string::npos) return values;
+            std::size_t i = text.find('[', at) + 1;
+            while (i < text.size() && text[i] != ']') {
+                char* end = nullptr;
+                const double v = std::strtod(text.c_str() + i, &end);
+                if (end == text.c_str() + i) { ++i; continue; }
+                values.push_back(v);
+                i = static_cast<std::size_t>(end - text.c_str());
+            }
+            return values;
+        };
+        auto result = std::make_unique<ScoreTimeline>();
+        result->t = numbers("t");
+        for (const double v : numbers("p1")) result->p1.push_back(static_cast<int>(v));
+        for (const double v : numbers("p2")) result->p2.push_back(static_cast<int>(v));
+        if (result->t.empty() || result->p1.size() != result->t.size() || result->p2.size() != result->t.size()) {
+            std::cerr << "score_timeline_invalid=" << path << '\n';
+            return nullptr;
+        }
+        std::cerr << "score_timeline_loaded=" << path << " frames=" << result->t.size() << '\n';
+        return result;
+    }();
+    return timeline.get();
+}
+
+// Median readable score in [from, to] (absolute video seconds), or -1.
+int scoreNear(const ScoreTimeline& timeline, int player, double from, double to) {
+    const auto first = std::lower_bound(timeline.t.begin(), timeline.t.end(), from);
+    std::vector<int> values;
+    const auto& series = player == 1 ? timeline.p1 : timeline.p2;
+    for (auto it = first; it != timeline.t.end() && *it <= to; ++it) {
+        const int v = series[static_cast<std::size_t>(it - timeline.t.begin())];
+        if (v >= 0) values.push_back(v);
+    }
+    if (values.empty()) return -1;
+    std::nth_element(values.begin(), values.begin() + values.size() / 2, values.end());
+    return values[values.size() / 2];
+}
+
+void applyScoreEvidence(std::vector<TimelineStep>& raw, int player, double sourceOffset) {
+    const ScoreTimeline* timeline = scoreTimeline();
+    if (!timeline) return;
+    const double offset = std::max(0.0, sourceOffset);
+    int previous = -1;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        // The score jumps at the clear, about 0.45 s before the next piece appears, so the
+        // first frames of a phase show the score after the previous lock.
+        const double start = offset + raw[i].startSeconds;
+        const int now = scoreNear(*timeline, player, start, start + .08);
+        raw[i].scoreDelta = (i > 0 && previous >= 0 && now >= previous) ? static_cast<double>(now - previous) : -1;
+        if (now >= 0) previous = now; else previous = -1;
+    }
+}
+#else
+void applyScoreEvidence(std::vector<TimelineStep>&, int, double) {}
+#endif
+
 std::vector<TimelineStep> buildRawTimelineFromFlatBoards(const std::vector<QueuePhase>& phases,
                                                          const std::vector<BoardObservation>& flatSamples,
                                                          bool openingPieceVisible = false) {
@@ -8021,6 +8099,7 @@ bool repairSuspiciousQueueIdentityForPlayer(const Settings& baseSettings,
                 logicalAlternatives[index], player == 1
                     ? output.boardObservationsP1 : output.boardObservationsP2,
                 baseSettings.openingPieceVisible);
+            applyScoreEvidence(candidateRaw, player, output.sourceStartSeconds);
             if (candidateRaw.size() < 3) continue;
             std::vector<TimelineStep> candidateSolved =
                 TetrisEngine::beamSearch(candidateRaw, logicalSettings);
@@ -9381,6 +9460,8 @@ bool refinePlacementOrderObservations(
     refinedBoardsP2.insert(refinedBoardsP2.end(), extraP2.begin(), extraP2.end());
     auto refinedRawP1 = buildRawTimelineFromFlatBoards(p1Phases, refinedBoardsP1, settings.openingPieceVisible);
     auto refinedRawP2 = buildRawTimelineFromFlatBoards(p2Phases, refinedBoardsP2, settings.openingPieceVisible);
+    applyScoreEvidence(refinedRawP1, 1, output.sourceStartSeconds);
+    applyScoreEvidence(refinedRawP2, 2, output.sourceStartSeconds);
 
     // v69: the rebuilt raw timeline re-derives every identity from NEXT, which
     // silently discarded a validated board-driven identity repair from the
@@ -11092,6 +11173,8 @@ bool prepareRecoveryObservations(double videoDurationSeconds, const Settings& se
 
     output.rawP1 = buildRawTimelineFromFlatBoards(p1Phases, output.boardObservationsP1, settings.openingPieceVisible);
     output.rawP2 = buildRawTimelineFromFlatBoards(p2Phases, output.boardObservationsP2, settings.openingPieceVisible);
+    applyScoreEvidence(output.rawP1, 1, output.sourceStartSeconds);
+    applyScoreEvidence(output.rawP2, 2, output.sourceStartSeconds);
     if (settings.forceEmptyOpening) {
         const auto occupied = [](const std::vector<BoardObservation>& boards) {
             return boards.empty() ? 0 : static_cast<int>(std::count_if(
@@ -11260,6 +11343,8 @@ bool reanalyzeQueueObservations(const Settings& settings, RecoveryOutput& output
 
     auto rawP1 = buildRawTimelineFromFlatBoards(p1Phases, output.boardObservationsP1, settings.openingPieceVisible);
     auto rawP2 = buildRawTimelineFromFlatBoards(p2Phases, output.boardObservationsP2, settings.openingPieceVisible);
+    applyScoreEvidence(rawP1, 1, output.sourceStartSeconds);
+    applyScoreEvidence(rawP2, 2, output.sourceStartSeconds);
     const auto carryManualAnchors = [](const std::vector<TimelineStep>& previous,
                                        std::vector<TimelineStep>& rebuilt) {
         std::vector<bool> claimed(rebuilt.size(), false);

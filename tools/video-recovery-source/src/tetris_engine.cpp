@@ -2155,6 +2155,17 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                 // and let the following settled boards prove the deletion.
                 if (flexiblePiece) appendNoPlacement(4.0);
 
+                // v92 (TR_SCORE_WEIGHT, with TR_SCORE_TIMELINE): the on-screen score says whether
+                // this lock cleared lines (a clear gives 100+ points, a drop at most ~40).
+                static const double scoreWeight = [] {
+                    const char* v = std::getenv("TR_SCORE_WEIGHT");
+                    return v ? std::atof(v) : 0.0;
+                }();
+                const auto scorePenalty = [&](bool cleared) {
+                    if (scoreWeight <= 0 || item.scoreDelta < 0) return 0.0;
+                    const bool scoreSaysCleared = item.scoreDelta >= 90;
+                    return scoreSaysCleared == cleared ? 0.0 : scoreWeight;
+                };
                 struct PieceOption { Cell piece; Cell holdDuring; int op; double penalty; };
                 std::vector<PieceOption> options;
                 // TR_BEAM_HOLD=1: at every phase; =2 (v91d): only where the queue decoder marked
@@ -2258,7 +2269,8 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                                                            : 1.0) +
                                                       (perfectClearCandidate
                                                            ? PerfectClearEffectBranchBonus : 0.0) -
-                                                      correctionPenalty - option.penalty,
+                                                      correctionPenalty - option.penalty -
+                                                      scorePenalty(move.clearedLines > 0),
                                                   parentIndex, step, rise, placementInfo(move)});
                             if (option.op >= 0) {
                                 SourceBeamNode& added = candidates.back();

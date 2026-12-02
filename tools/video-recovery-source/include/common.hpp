@@ -402,6 +402,9 @@ struct TimelineStep {
     // v91d: the queue decoder could not tell the order of this phase's lock and a neighbouring
     // HOLD swap; with TR_BEAM_HOLD=2 the board beam decides it here (and only here).
     bool holdOrderAmbiguous = false;
+    // v92: points shown by the on-screen score between the previous phase's start and this
+    // phase's start (the lock that produced this state), or -1 when unknown (TR_SCORE_TIMELINE).
+    double scoreDelta = -1;
     // The queue/hold fields were explicitly corrected in the review UI.
     // This is separate from manuallyFixed, which means a legal board move.
     bool queueManuallyFixed = false;
