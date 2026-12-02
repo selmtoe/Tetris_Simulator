@@ -2168,14 +2168,21 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                     const char* v = std::getenv("TR_BEAM_HOLD_PENALTY");
                     return v ? std::atof(v) : 6.0;
                 }();
-                const Cell spawned = previous.holdUsed ? previous.hold : previous.piece;
+                // v91j: the piece that came from NEXT is the NEXT head before this phase, which does
+                // not depend on the decoder's HOLD choices (unreliable when the HOLD box is covered).
+                const Cell spawnedFromHold = previous.holdUsed ? previous.hold : previous.piece;
+                const Cell spawned = previous.holdOrderAmbiguous && step >= 2 &&
+                        !raw[step - 2].next.empty() && isPiece(raw[step - 2].next.front())
+                    ? raw[step - 2].next.front() : spawnedFromHold;
                 const Cell queueHoldBefore = previous.holdUsed ? previous.piece : previous.hold;
                 // The beam's own HOLD is used only while it is one of the two pieces the queue
                 // decoder has for this phase (the order of the two is what the board decides);
                 // otherwise (an empty HOLD filled for the first time, a queue repair) follow the
                 // queue decoder.
+                // Where the decoder had no clear HOLD evidence (v91i), keep the beam's own HOLD.
                 const bool ownHold = parent.holdKnown && isPiece(parent.holdBefore) &&
-                    (parent.holdBefore == previous.piece || parent.holdBefore == previous.hold);
+                    (parent.holdBefore == previous.piece || parent.holdBefore == previous.hold ||
+                     previous.holdOrderAmbiguous);
                 const Cell parentHold = ownHold ? parent.holdBefore : queueHoldBefore;
                 // After a swap the beam's HOLD differs from the queue decoder's until they agree
                 // again, so the following phases must keep using the beam's own HOLD.
