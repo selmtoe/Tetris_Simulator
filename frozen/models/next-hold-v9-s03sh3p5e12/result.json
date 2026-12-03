@@ -1,0 +1,101 @@
+{
+ "base": "scratch/next360/final-v3/next_hold.candidate.onnx",
+ "epochs": 12,
+ "lr": 0.0003,
+ "hold_boost": 3.0,
+ "sticker": 0.3,
+ "shift": 0.3,
+ "shift_px": 5.0,
+ "init_diff": 1.52587890625e-05,
+ "epoch0": {
+  "val_acc": 0.9976181024215959,
+  "val_hold_acc": 0.0
+ },
+ "history": [
+  {
+   "epoch": 1,
+   "loss": 0.5234257745787614,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.4
+  },
+  {
+   "epoch": 2,
+   "loss": 0.31604018594537464,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.3
+  },
+  {
+   "epoch": 3,
+   "loss": 0.27213060979108167,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.3
+  },
+  {
+   "epoch": 4,
+   "loss": 0.2543549225070423,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.3
+  },
+  {
+   "epoch": 5,
+   "loss": 0.27051830246932523,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.3
+  },
+  {
+   "epoch": 6,
+   "loss": 0.23250236950422587,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.4
+  },
+  {
+   "epoch": 7,
+   "loss": 0.24137279581754728,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.5
+  },
+  {
+   "epoch": 8,
+   "loss": 0.2567940438376333,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.4
+  },
+  {
+   "epoch": 9,
+   "loss": 0.2310005569816532,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.3
+  },
+  {
+   "epoch": 10,
+   "loss": 0.24802204552001522,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.3
+  },
+  {
+   "epoch": 11,
+   "loss": 0.22871475425877966,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.5
+  },
+  {
+   "epoch": 12,
+   "loss": 0.24686709304053084,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.4
+  }
+ ],
+ "candidate": "tools\\video-recovery-runtime\\data\\next-cnn-training\\run-v9-s03sh3p5e12-20261203\\next_hold.candidate.onnx"
+}
