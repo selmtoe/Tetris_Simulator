@@ -97,7 +97,8 @@ std::vector<QueueCnnPrediction> decodeQueueOutputs(const Ort::Value& pieceOutput
 
 } // namespace
 
-OnnxQueueModel::OnnxQueueModel(const std::filesystem::path& modelPath, std::string& error)
+OnnxQueueModel::OnnxQueueModel(const std::filesystem::path& modelPath, std::string& error,
+                               bool lowMemory)
     : env_(ORT_LOGGING_LEVEL_ERROR, "tetris-next-hold-cnn"),
       memoryInfo_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)) {
     try {
@@ -106,12 +107,19 @@ OnnxQueueModel::OnnxQueueModel(const std::filesystem::path& modelPath, std::stri
         const bool useCuda = cudaQueueInferenceRequested();
         if (useCuda) {
             Ort::CUDAProviderOptions cudaOptions;
-            cudaOptions.Update(tr::cudaProviderOptionsWithEnv({
+            auto providerOptions = tr::cudaProviderOptionsWithEnv({
                 {"device_id", "0"},
                 {"use_tf32", "0"},
                 {"enable_cuda_graph", "0"},
                 {"do_copy_in_default_stream", "1"},
-            }));
+            });
+            if (lowMemory) {
+                providerOptions["arena_extend_strategy"] = "kSameAsRequested";
+                providerOptions["cudnn_conv_use_max_workspace"] = "0";
+                providerOptions["cudnn_conv_algo_search"] = "HEURISTIC";
+                providerOptions["gpu_mem_limit"] = std::to_string(256LL * 1048576LL);
+            }
+            cudaOptions.Update(providerOptions);
             options.AppendExecutionProvider_CUDA_V2(*cudaOptions);
         }
         session_ = std::make_unique<Ort::Session>(env_, modelPath.c_str(), options);
@@ -172,7 +180,7 @@ std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel() {
         return model;
     }
     std::string error;
-    auto candidate = std::make_shared<OnnxQueueModel>(holdPath, error);
+    auto candidate = std::make_shared<OnnxQueueModel>(holdPath, error, true);
     if (candidate->ready() && error.empty()) {
         model = std::move(candidate);
         std::cerr << "queue_hold_model=" << holdPath << '\n';

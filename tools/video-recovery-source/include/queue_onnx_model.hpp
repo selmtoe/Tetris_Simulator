@@ -44,7 +44,10 @@ public:
 
 class OnnxQueueModel {
 public:
-    OnnxQueueModel(const std::filesystem::path& modelPath, std::string& error);
+    // lowMemory: a second (HOLD-only) session must not grow its own CUDA
+    // arena/cuDNN workspace: VRAM oversubscription made NVDEC decode 10x slower.
+    OnnxQueueModel(const std::filesystem::path& modelPath, std::string& error,
+                   bool lowMemory = false);
     ~OnnxQueueModel();
     OnnxQueueModel(const OnnxQueueModel&) = delete;
     OnnxQueueModel& operator=(const OnnxQueueModel&) = delete;
