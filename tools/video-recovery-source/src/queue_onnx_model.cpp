@@ -163,19 +163,16 @@ std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel() {
     const char* holdPath = std::getenv("TR_QUEUE_HOLD_MODEL");
     if (!holdPath || !*holdPath) return model;
     if (!std::filesystem::exists(holdPath)) {
-        std::cerr << "queue_hold_model_error=missing " << holdPath << '
-';
+        std::cerr << "queue_hold_model_error=missing " << holdPath << '\n';
         return model;
     }
     std::string error;
     auto candidate = std::make_shared<OnnxQueueModel>(holdPath, error);
     if (candidate->ready() && error.empty()) {
         model = std::move(candidate);
-        std::cerr << "queue_hold_model=" << holdPath << '
-';
+        std::cerr << "queue_hold_model=" << holdPath << '\n';
     } else {
-        std::cerr << "queue_hold_model_error=" << error << '
-';
+        std::cerr << "queue_hold_model_error=" << error << '\n';
     }
     return model;
 }
