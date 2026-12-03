@@ -103,6 +103,39 @@ def verify(model: Net, path: str, x: np.ndarray):
 
 
 
+def shift_augment(x: torch.Tensor, prob: float, max_px: float, gen: torch.Generator) -> torch.Tensor:
+    """Translate the queue box inside its content band (rows 10..37) by up to max_px pixels.
+
+    zFXx #13 (P2, 20.43 s): the whole screen shakes for a few frames when garbage lands; the
+    HOLD box moves ~5 source px (~8 px of the 48 crop) right/down, the fixed crop cuts the L
+    and both HOLD models read O. The black letterbox rows stay where the engine puts them;
+    exposed edges repeat the border (the pink frame). Label unchanged.
+    """
+    n = x.shape[0]
+    if prob <= 0 or max_px <= 0:
+        return x
+    dev = x.device
+    rnd = lambda *shape: torch.rand(*shape, device=dev, generator=gen)
+    apply = rnd(n) < prob
+    if not apply.any():
+        return x
+    top, bottom = 10, 38
+    band = x[:, :, top:bottom, :]
+    hb, wb = band.shape[2], band.shape[3]
+    dx = (rnd(n) * 2 - 1) * max_px * apply
+    dy = (rnd(n) * 2 - 1) * max_px * apply
+    theta = torch.zeros(n, 2, 3, device=dev)
+    theta[:, 0, 0] = 1
+    theta[:, 1, 1] = 1
+    theta[:, 0, 2] = -dx * 2 / wb
+    theta[:, 1, 2] = -dy * 2 / hb
+    grid = nn.functional.affine_grid(theta, list(band.shape), align_corners=False)
+    moved = nn.functional.grid_sample(band, grid, mode='bilinear', padding_mode='border', align_corners=False)
+    out = x.clone()
+    out[:, :, top:bottom, :] = moved
+    return out
+
+
 def sticker_augment(x: torch.Tensor, prob: float, gen: torch.Generator) -> torch.Tensor:
     """Paste a stream overlay over part of the cell (input in [-1,1], label unchanged).
 
@@ -159,6 +192,8 @@ def main() -> int:
     ap.add_argument('--aug', type=int, default=2)
     ap.add_argument('--hold-boost', type=float, default=3.0, help='sampling weight of HOLD-slot rows')
     ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--shift', type=float, default=0.0, help='probability of translating the box inside its band (screen shake)')
+    ap.add_argument('--shift-px', type=float, default=8.0, help='maximum shift in 48-px crop pixels')
     ap.add_argument('--sticker', type=float, default=0.0, help='probability of pasting a stream overlay (emoji/text) on a crop')
     ap.add_argument('--keep-last', action='store_true', help='export the last epoch instead of the best val epoch')
     ap.add_argument('--empty-weight', type=float, default=1.0, help='sampling weight multiplier for --empty-kind rows')
@@ -232,6 +267,8 @@ def main() -> int:
             x = torch.from_numpy(np.asarray(data[tr[0][sel]]).astype(np.float32) / 127.5 - 1.0).to(device)
             y = torch.from_numpy(tr[1][sel]).to(device)
             u = torch.from_numpy(tr[2][sel]).to(device)
+            if args.shift > 0:
+                x = shift_augment(x, args.shift, args.shift_px, gen)
             if args.sticker > 0:
                 x = sticker_augment(x, args.sticker, gen)
             if args.aug:
@@ -266,7 +303,7 @@ def main() -> int:
                       dynamic_axes={'image': {0: 'batch'}, 'piece_logits': {0: 'batch'},
                                     'unclear_logit': {0: 'batch'}}, dynamo=False)
     (out / 'result.json').write_text(json.dumps({
-        'base': args.base, 'epochs': args.epochs, 'lr': args.lr, 'hold_boost': args.hold_boost, 'sticker': args.sticker,
+        'base': args.base, 'epochs': args.epochs, 'lr': args.lr, 'hold_boost': args.hold_boost, 'sticker': args.sticker, 'shift': args.shift, 'shift_px': args.shift_px,
         'init_diff': diff, 'epoch0': {'val_acc': acc0, 'val_hold_acc': hold0}, 'history': hist,
         'candidate': str(onnx_path)}, indent=1), encoding='utf-8')
     print(f'wrote {onnx_path}', flush=True)
