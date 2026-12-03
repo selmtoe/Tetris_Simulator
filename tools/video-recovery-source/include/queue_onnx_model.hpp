@@ -3,6 +3,7 @@
 #include "common.hpp"
 
 #include <memory>
+#include <mutex>
 
 #ifndef __EMSCRIPTEN__
 #include <onnxruntime_cxx_api.h>
@@ -83,6 +84,9 @@ private:
 // queue-collection call made analysis 4-5x slower. Returns nullptr when the
 // variable is unset/empty or the model cannot be loaded.
 std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel();
+// Concurrent Run() on the one shared CUDA session crashed with 2 batch
+// workers, so every HOLD-model inference holds this lock.
+std::mutex& sharedQueueHoldModelMutex();
 #endif
 
 } // namespace tr

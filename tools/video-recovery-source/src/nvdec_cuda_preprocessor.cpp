@@ -1199,6 +1199,7 @@ bool NvdecCudaPreprocessor::flushQueue(
                     }
                     if (completed.error.empty() && pipelineImpl->holdModel) {
                         std::string holdError;
+                        std::lock_guard<std::mutex> holdLock(sharedQueueHoldModelMutex());
                         const auto hold = pipelineImpl->holdModel->inferCudaDevice(
                             pipelineImpl->queuePipelineTensor, batch, holdError);
                         if (holdError.empty() && hold.size() == batch) {
@@ -1278,6 +1279,7 @@ bool NvdecCudaPreprocessor::flushQueue(
         }
         if (error.empty() && impl_->holdModel && inferenceBatch) {
             std::string holdError;
+            std::lock_guard<std::mutex> holdLock(sharedQueueHoldModelMutex());
             const auto hold = impl_->holdModel->inferCudaDevice(
                 inferenceTensor, inferenceBatch, holdError);
             if (holdError.empty() && hold.size() == inferenceBatch) {

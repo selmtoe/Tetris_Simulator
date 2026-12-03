@@ -2912,6 +2912,7 @@ bool collectQueuePhases(const std::filesystem::path& input, const Settings& sett
         auto predictions = queueModel->infer(queueCnnBatch, queueDarkRatios.size(), queueError);
         if (holdModel && predictions.size() == queueDarkRatios.size()) {
             std::string holdError;
+            std::lock_guard<std::mutex> holdLock(sharedQueueHoldModelMutex());
             const auto holdPredictions =
                 holdModel->infer(queueCnnBatch, queueDarkRatios.size(), holdError);
             if (holdPredictions.size() == predictions.size()) {
@@ -3576,6 +3577,7 @@ bool collectQueuePhases(const std::filesystem::path& input, const Settings& sett
             : std::vector<QueueCnnPrediction>{};
         if (holdModel && predictions.size() == queueDarkRatios.size()) {
             std::string holdError;
+            std::lock_guard<std::mutex> holdLock(sharedQueueHoldModelMutex());
             const auto holdPredictions =
                 holdModel->infer(queueCnnBatch, queueDarkRatios.size(), holdError);
             if (holdPredictions.size() == predictions.size()) {

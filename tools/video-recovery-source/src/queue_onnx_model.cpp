@@ -153,6 +153,11 @@ OnnxQueueModel::OnnxQueueModel(const std::filesystem::path& modelPath, std::stri
     }
 }
 
+std::mutex& sharedQueueHoldModelMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel() {
     static std::mutex mutex;
     static bool attempted = false;
