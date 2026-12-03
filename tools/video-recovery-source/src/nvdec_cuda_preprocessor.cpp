@@ -550,18 +550,7 @@ bool NvdecCudaPreprocessor::initialize(
     candidate->darkPixelLimit = std::clamp(settings.queueCnnDarkPixelLimit, 0, 255);
     candidate->boardModel = boardModel;
     candidate->queueModel = queueModel;
-    if (const char* holdPath = std::getenv("TR_QUEUE_HOLD_MODEL")) {
-        if (*holdPath) {
-            std::string holdError;
-            auto hold = std::make_shared<OnnxQueueModel>(holdPath, holdError);
-            if (hold->ready() && holdError.empty()) {
-                candidate->holdModel = std::move(hold);
-                std::cerr << "queue_hold_model_cuda=" << holdPath << '\n';
-            } else {
-                std::cerr << "queue_hold_model_cuda_error=" << holdError << '\n';
-            }
-        }
-    }
+    candidate->holdModel = sharedQueueHoldModel();
     if (const char* configured = std::getenv("TR_QUEUE_SAFE_PIPELINE")) {
         candidate->pipelineEnabled = std::string(configured) != "0";
     }

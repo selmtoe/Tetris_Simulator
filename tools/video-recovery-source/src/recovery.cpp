@@ -2354,7 +2354,7 @@ bool collectQueuePhases(const std::filesystem::path& input, const Settings& sett
     OnnxQueueModel* queueModel = nullptr;
     std::unique_ptr<OnnxQueueModel> ownedLabelModel;
     OnnxQueueModel* labelModel = nullptr;
-    std::unique_ptr<OnnxQueueModel> ownedHoldModel;
+    std::shared_ptr<OnnxQueueModel> sharedHoldModel;
     OnnxQueueModel* holdModel = nullptr;
     if (settings.queueCnnEnabled && queueModelPath && std::filesystem::exists(*queueModelPath)) {
         if (reusableModels) {
@@ -2378,22 +2378,9 @@ bool collectQueuePhases(const std::filesystem::path& input, const Settings& sett
             }
         }
         // TR_QUEUE_HOLD_MODEL: HOLD スロット（各プレイヤー6枚ごとの先頭）だけを
-        // 別モデルで置き換える実験用フック。
-        if (const char* holdPath = std::getenv("TR_QUEUE_HOLD_MODEL")) {
-            if (*holdPath && std::filesystem::exists(holdPath)) {
-                std::string holdError;
-                ownedHoldModel = std::make_unique<OnnxQueueModel>(holdPath, holdError);
-                if (ownedHoldModel && ownedHoldModel->ready()) {
-                    holdModel = ownedHoldModel.get();
-                    std::cerr << "queue_hold_model=" << holdPath << '\n';
-                } else {
-                    std::cerr << "queue_hold_model_error=" << holdError << '\n';
-                    ownedHoldModel.reset();
-                }
-            } else if (*holdPath) {
-                std::cerr << "queue_hold_model_error=missing " << holdPath << '\n';
-            }
-        }
+        // 別モデルで置き換える。モデルはプロセスで1回だけ読み込んで共有する。
+        sharedHoldModel = sharedQueueHoldModel();
+        holdModel = sharedHoldModel.get();
     }
     if (boardPrefetch && boardModelPath && settings.player1Enabled) {
         if (reusableModels) {

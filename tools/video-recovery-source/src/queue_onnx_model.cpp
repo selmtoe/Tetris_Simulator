@@ -16,6 +16,7 @@
 #include <iostream>
 #include <sstream>
 #include <unordered_map>
+#include <mutex>
 
 namespace tr {
 
@@ -150,6 +151,33 @@ OnnxQueueModel::OnnxQueueModel(const std::filesystem::path& modelPath, std::stri
         error = "Queue ONNX Runtime could not load the model: " + std::string(exception.what());
         session_.reset();
     }
+}
+
+std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel() {
+    static std::mutex mutex;
+    static bool attempted = false;
+    static std::shared_ptr<OnnxQueueModel> model;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (attempted) return model;
+    attempted = true;
+    const char* holdPath = std::getenv("TR_QUEUE_HOLD_MODEL");
+    if (!holdPath || !*holdPath) return model;
+    if (!std::filesystem::exists(holdPath)) {
+        std::cerr << "queue_hold_model_error=missing " << holdPath << '
+';
+        return model;
+    }
+    std::string error;
+    auto candidate = std::make_shared<OnnxQueueModel>(holdPath, error);
+    if (candidate->ready() && error.empty()) {
+        model = std::move(candidate);
+        std::cerr << "queue_hold_model=" << holdPath << '
+';
+    } else {
+        std::cerr << "queue_hold_model_error=" << error << '
+';
+    }
+    return model;
 }
 
 OnnxQueueModel::~OnnxQueueModel() = default;

@@ -77,4 +77,12 @@ private:
 
 #endif
 
+#if !defined(__EMSCRIPTEN__)
+// TR_QUEUE_HOLD_MODEL: the HOLD-slot model is loaded once per process and
+// shared (ORT Session::Run is thread-safe). Creating a CUDA session on every
+// queue-collection call made analysis 4-5x slower. Returns nullptr when the
+// variable is unset/empty or the model cannot be loaded.
+std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel();
+#endif
+
 } // namespace tr
