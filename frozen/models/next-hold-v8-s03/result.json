@@ -1,0 +1,71 @@
+{
+ "base": "scratch/next360/final-v3/next_hold.candidate.onnx",
+ "epochs": 8,
+ "lr": 0.0003,
+ "hold_boost": 3.0,
+ "sticker": 0.3,
+ "init_diff": 1.52587890625e-05,
+ "epoch0": {
+  "val_acc": 0.9976181024215959,
+  "val_hold_acc": 0.0
+ },
+ "history": [
+  {
+   "epoch": 1,
+   "loss": 0.47952662934934287,
+   "val_acc": 0.9976181024215959,
+   "val_hold_acc": 0.0,
+   "seconds": 16.2
+  },
+  {
+   "epoch": 2,
+   "loss": 0.27588705158323273,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.7
+  },
+  {
+   "epoch": 3,
+   "loss": 0.3090141927613352,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 15.7
+  },
+  {
+   "epoch": 4,
+   "loss": 0.25213609815092014,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 16.1
+  },
+  {
+   "epoch": 5,
+   "loss": 0.23218081958759995,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 16.0
+  },
+  {
+   "epoch": 6,
+   "loss": 0.24121660162183575,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 16.2
+  },
+  {
+   "epoch": 7,
+   "loss": 0.23533273012118233,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 16.3
+  },
+  {
+   "epoch": 8,
+   "loss": 0.2428139812292013,
+   "val_acc": 0.9972211194918619,
+   "val_hold_acc": 0.0,
+   "seconds": 16.2
+  }
+ ],
+ "candidate": "tools\\video-recovery-runtime\\data\\next-cnn-training\\run-v8-s03-20261203\\next_hold.candidate.onnx"
+}
