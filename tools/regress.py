@@ -6,6 +6,8 @@
     python tools/regress.py run --label v55-foo --suites main56,lab4          # + 4 Lab videos x 12
     python tools/regress.py promote v55-foo                                    # make it the golden baseline
     python tools/regress.py suites                                             # list suites / baseline
+    python tools/regress.py run --label L --suites focus --skip-build --exe X --no-deploy --baseline v92i-hm9
+        # ~15 min: only the matches that past versions changed (tools/focus_suite.py)
 
 Guarantees (HANDOFF.md section 3):
   * refuses to build when tools/video-recovery-source has uncommitted changes
@@ -202,7 +204,7 @@ def step_deploy(new_exe, label, note):
     return previous
 
 
-def run_suite(engine, suite, cfg, out_dir, env):
+def run_suite(engine, suite, cfg, out_dir, env, seed_segments=None, focus_map=None):
     s = cfg["suites"][suite]
     files = runtime_files(cfg, suite)
     video = resolve(s["video"])
@@ -211,10 +213,16 @@ def run_suite(engine, suite, cfg, out_dir, env):
     if out_dir.exists():
         raise SystemExit(f"{suite}: output dir already exists (would mix match_XXX): {out_dir}")
     out_dir.mkdir(parents=True)
+    if seed_segments is not None:
+        # focus: a cache-valid detection file with only the chosen matches ->
+        # the engine skips the scene scan and analyses just those (scene_cache=hit).
+        shutil.copy2(seed_segments, out_dir / "segments.matches.json")
+        with (out_dir / "focus-map.json").open("w", encoding="utf-8", newline="\n") as fh:
+            json.dump(focus_map, fh, ensure_ascii=False, indent=1)
     if s["mode"] == "detect":
         cmd = [str(engine), str(video), "--detect", str(out_dir), str(files["scene"]),
                str(files["board"]), str(files["ini"])]
-        if s.get("limit"):
+        if s.get("limit") and seed_segments is None:
             cmd.append(str(s["limit"]))
     else:
         cmd = [str(engine), str(video), str(resolve(s["manifest"])), str(out_dir),
@@ -226,6 +234,9 @@ def run_suite(engine, suite, cfg, out_dir, env):
         rc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT).returncode
     el = time.time() - t0
     say(f"{suite}: engine rc={rc} in {el:.0f}s")
+    if seed_segments is not None and "scene_cache=hit" not in log.read_text(encoding="utf-8", errors="replace"):
+        say(f"{suite}: FAIL focus detections were not used (no scene_cache=hit): whole video re-scanned")
+        rc = rc or 99
     return rc, el
 
 
@@ -289,10 +300,51 @@ def apply_next_model(cfg, label, model):
     say(f"next model override: {model} sha={sha256(dst / 'next_hold.onnx')[:12]} -> {dst.relative_to(ROOT)}")
 
 
+FOCUS_DIR = ROOT / "frozen" / "focus"
+
+
+def focus_plan(cfg, name="focus"):
+    """[(suite, segments_path, focus_map)] for `--suites focus` (built by tools/focus_suite.py).
+    Refuses when a detection file is no longer cache-valid: the engine would then
+    re-scan the whole video and analyse every match."""
+    import focus_suite as fs
+    fjson = FOCUS_DIR / f"{name}.json"
+    if not fjson.is_file():
+        raise SystemExit(f"refused: frozen/focus/{name}.json missing (py -3.11 tools/focus_suite.py build --name {name})")
+    doc = rv.load_json(fjson)
+    plan, stale = [], []
+    for suite, v in doc["suites"].items():
+        seg = resolve(v["segments"])
+        d = rv.load_json(seg)
+        video, scene = resolve(cfg["suites"][suite]["video"]), runtime_files(cfg, suite)["scene"]
+        sf, md = d["source_file"], d["model"]
+        if not (sf["source_bytes"] == video.stat().st_size and sf["source_mtime_ticks"] == fs.file_ticks(video)
+                and md["model_bytes"] == scene.stat().st_size and md["model_mtime_ticks"] == fs.file_ticks(scene)):
+            stale.append(suite)
+        fmap = {"focus": name, "suite": suite, "segsig": v["segsig"], "from": v["from"],
+                "map": {str(i + 1): orig for i, orig in enumerate(v["indices"])}}
+        plan.append((suite, seg, fmap))
+    if stale:
+        raise SystemExit("refused: focus detections no longer match the video/scene model (rebuild with "
+                         "tools/focus_suite.py build, or use the full suites): " + ",".join(stale))
+    return doc, plan
+
+
 def cmd_run(args):
     cfg = load_suites()
     baseline = args.baseline or cfg.get("baseline")
-    suites = expand_suites(args.suites.split(","), cfg)
+    names = args.suites.split(",")
+    focus = next((n for n in names if n == "focus" or n.startswith("focus-")), None)
+    if focus:
+        if names != [focus]:
+            raise SystemExit("refused: --suites focus cannot be mixed with other suites")
+        if args.scene_model:
+            raise SystemExit("refused: focus reuses saved detections; a new scene model needs the full suites")
+        focus_doc, plan = focus_plan(cfg, focus)
+        suites = [p[0] for p in plan]
+        baseline = args.baseline or focus_doc.get("reference")
+    else:
+        suites = expand_suites(names, cfg)
     label = args.label
     if (WORK / label).exists() or (RUNS / label).exists() or (GOLDEN / label).exists():
         raise SystemExit(f"refused: label {label!r} already used (scratch/regress, frozen/runs or frozen/golden)")
@@ -362,6 +414,15 @@ def cmd_run(args):
             say(f"runtime vs baseline: {'changed ' + ','.join(changed) if changed else 'all identical'}")
 
     worst = 0
+    if focus:
+        record["kind"] = "focus"
+        record["focus"] = focus
+        try:
+            worst = run_focus(run_engine, cfg, plan, label, baseline, env, record, focus)
+        finally:
+            if run_engine.name.startswith("_regress_"):
+                run_engine.unlink(missing_ok=True)
+        suites = []  # the full-suite loop below is skipped
     try:
         for suite in suites:
             out_dir = WORK / label / suite
@@ -397,6 +458,7 @@ def cmd_run(args):
         record["restored"] = previous.name
         say(f"validator/engine failure: restored previous exe {previous.name}")
     record["result"] = {0: "identical", 1: "trace-changed", 3: "failed"}[worst]
+    (RUNS / label).mkdir(parents=True, exist_ok=True)
     with LOG.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     with (RUNS / label / "regress-record.json").open("w", encoding="utf-8", newline="\n") as fh:
@@ -405,6 +467,51 @@ def cmd_run(args):
     if worst == 1 and record["deployed"]:
         prev = previous.relative_to(ROOT) if previous else "?"
         print(f"  traces changed. To roll back:  copy {prev} -> {DEPLOYED.relative_to(ROOT)}")
+    return worst
+
+
+def run_focus(engine, cfg, plan, label, baseline, env, record, name="focus"):
+    """Run every focus suite (saved detections, chosen matches only), validate,
+    then compare per match with `baseline` (a full labhalf run or another focus run)."""
+    import focus_suite as fs
+    worst = 0
+    t0 = time.time()
+    for suite, seg, fmap in plan:
+        out_dir = WORK / label / suite
+        rc, el = run_suite(engine, suite, cfg, out_dir, env, seed_segments=seg, focus_map=fmap)
+        val = rv.validate_batch(str(out_dir), explain=True)
+        with (out_dir / "replay-validation.json").open("w", encoding="utf-8", newline="\n") as fh:
+            json.dump(val, fh, ensure_ascii=False, indent=1)
+        tot = val["totals"]
+        summary = {"suite": suite, "mode": "focus", "matches": tot.get("matches", 0),
+                   "expectedMatches": len(fmap["map"]), "validatorErrors": tot.get("errors", 0),
+                   "missingTraces": tot.get("missing_trace", 0), "engineExit": rc, "elapsedSeconds": round(el, 1)}
+        record["suites"].append(summary)
+        dst = RUNS / label / suite
+        dst.mkdir(parents=True, exist_ok=True)
+        for name in (*KEEP_FILES, "replay-validation.json", "focus-map.json"):
+            if (out_dir / name).is_file():
+                shutil.copy2(out_dir / name, dst / name)
+        if rc or summary["validatorErrors"] or summary["missingTraces"] or summary["matches"] != summary["expectedMatches"]:
+            worst = 3
+            say(f"{suite}: FAIL rc={rc} validatorErrors={summary['validatorErrors']} "
+                f"missing={summary['missingTraces']} matches={summary['matches']}/{summary['expectedMatches']}")
+    record["focusWallSeconds"] = round(time.time() - t0, 1)
+    say(f"focus: {sum(len(p[2]['map']) for p in plan)} matches in {record['focusWallSeconds']:.0f}s")
+    if baseline:
+        try:
+            base = fs.load_label(baseline)
+        except SystemExit as e:
+            say(f"focus: baseline {baseline!r} not comparable ({e}); no compare")
+            return worst
+        res = fs.diff(base, fs.load_label(label), fs.focus_keys(name))
+        fs.print_diff(f"{label} vs {baseline}", res)
+        keys = ("new", "fixed", "changed", "warn_new", "warn_gone", "notok", "bad")
+        record["focusCompare"] = {"baseline": baseline, "matches": res["matches"], "sameSides": res["same"],
+                                  "sides": res["sides"], "time": round(res["t"]), "baseTime": round(res["tb"]),
+                                  **{k: [f"{s}#{i}" for s, i in res[k]] for k in keys}}
+        if res["changed"] or res["new"] or res["fixed"] or res["warn_new"] or res["warn_gone"]:
+            worst = max(worst, 1)
     return worst
 
 
