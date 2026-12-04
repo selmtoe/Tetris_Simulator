@@ -1,1 +1,148 @@
-/* スマホ対応（detail）。この画面の担当だけが書く。 */
+/* PPT Lab: 動画の詳細画面（#video/<id>）のスマホ表示。
+   幅 639px 以下だけに効かせる（PC の表示は変えない）。
+   - 試合一覧 → 作業台（ビューワー）を縦1列に並べる
+   - 作業台は画面の端から端まで使い、盤面ビューワーを画面幅いっぱいにする
+   - ボタン・スライダー・入力欄を指で押せる大きさ（高さ 44px 前後）にする */
+@media (max-width: 639px) {
+  .lab-analyzed-video .lab-comparison {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .lab-analyzed-video .lab-comparison > .video-sticky-area,
+  .lab-analyzed-video .lab-comparison > .lab-workbench { min-width: 0; }
+
+  /* ---- 動画の下の再生速度・見出しの操作 ---- */
+  .lab-analyzed-video .video-controls {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .lab-analyzed-video .video-controls .rate-btn {
+    min-height: 40px;
+    margin: 0;
+    font-size: 14px;
+  }
+  .lab-analyzed-video .lab-video-heading-actions .btn-outline,
+  .lab-analyzed-video .lab-video-heading-actions .ppt-icon-button {
+    min-height: 40px;
+    min-width: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .lab-analyzed-video .lab-video-heading-actions .lab-save-actions .btn-outline {
+    min-height: 44px;
+    justify-content: flex-start;
+  }
+
+  /* ---- 試合一覧（絞り込み + 横スクロールのレール） ---- */
+  .lab-analyzed-video .lab-match-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .lab-analyzed-video .lab-match-filters .lab-tag-filter,
+  .lab-analyzed-video .lab-match-player-filters select {
+    min-height: 44px;
+    /* 16px 未満だと iOS が入力時に画面を拡大する */
+    font-size: 16px;
+  }
+  .lab-analyzed-video .lab-match-filters .btn-outline {
+    min-height: 40px;
+    padding: 8px 14px;
+    font-size: 13px;
+  }
+  .lab-analyzed-video .lab-match-timeline .lab-match-list {
+    padding-bottom: 6px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .lab-analyzed-video .lab-match-timeline .lab-match-row {
+    flex-basis: min(64vw, 220px);
+    min-height: 56px;
+  }
+
+  /* ---- 作業台: 画面の左右いっぱいに広げる ---- */
+  .lab-analyzed-video .lab-comparison > .lab-workbench {
+    margin-inline: calc(50% - 50vw);
+    padding: 10px 12px 14px;
+    border-left: 0;
+    border-right: 0;
+    border-radius: 0;
+  }
+  /* 盤面ビューワー: 作業台の余白を打ち消して画面幅ちょうどにする */
+  .lab-analyzed-video .lab-workbench .lab-boards.lab-viewer-host {
+    width: auto;
+    margin: 8px -12px 6px;
+  }
+  .lab-analyzed-video .lab-workbench .lab-replay-viewer {
+    width: 100%;
+    max-width: none;
+    border-radius: 0;
+  }
+
+  /* シミュレータ / ビューワー / リンクをコピー / 保存 */
+  .lab-analyzed-video .lab-match-tools {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+    margin: 0 0 4px;
+  }
+  .lab-analyzed-video .lab-match-tools > .btn-outline,
+  .lab-analyzed-video .lab-match-tools > .lab-save-menu > button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 44px;
+    margin: 0;
+    padding: 4px 2px;
+    font-size: 12px;
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
+  }
+  .lab-analyzed-video .lab-match-tools > .lab-save-menu { display: block; min-width: 0; }
+  /* 保存メニューは右端にあるので、右揃えで開いて画面外に出さない */
+  .lab-analyzed-video .lab-match-tools .lab-save-actions {
+    left: auto;
+    right: 0;
+  }
+  .lab-analyzed-video .lab-save-actions .btn-outline { min-height: 44px; }
+
+  /* 局面スライダー: つまみを大きくして指で動かせるようにする */
+  .lab-analyzed-video .lab-workbench > input[type=range] {
+    display: block;
+    height: 36px;
+    margin: 2px 0;
+  }
+  .lab-analyzed-video .lab-workbench > input[type=range]::-webkit-slider-thumb { width: 26px; height: 26px; }
+  .lab-analyzed-video .lab-workbench > input[type=range]::-moz-range-thumb { width: 26px; height: 26px; }
+
+  .lab-analyzed-video .lab-follow {
+    min-height: 40px;
+    font-size: 13px;
+  }
+  .lab-analyzed-video .lab-follow input { width: 20px; height: 20px; margin: 0; }
+
+  .lab-analyzed-video .lab-replay-caption {
+    flex-wrap: wrap;
+    margin: 2px 0 8px;
+  }
+
+  /* 前の局面 / 次の局面、前の試合 / 次の試合: 横半分ずつの大きなボタン */
+  .lab-analyzed-video .lab-workbench > .lab-inline-actions,
+  .lab-analyzed-video .lab-replay-navigation {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin: 0 0 8px;
+  }
+  .lab-analyzed-video .lab-workbench > .lab-inline-actions .btn-outline,
+  .lab-analyzed-video .lab-replay-navigation .btn-outline {
+    width: 100%;
+    min-height: 48px;
+    margin: 0;
+    padding: 6px 8px;
+    font-size: 15px;
+  }
+}
