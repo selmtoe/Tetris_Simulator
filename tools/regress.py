@@ -489,9 +489,9 @@ def run_focus(engine, cfg, plan, label, baseline, env, record, name="focus"):
         record["suites"].append(summary)
         dst = RUNS / label / suite
         dst.mkdir(parents=True, exist_ok=True)
-        for name in (*KEEP_FILES, "replay-validation.json", "focus-map.json"):
-            if (out_dir / name).is_file():
-                shutil.copy2(out_dir / name, dst / name)
+        for fname in (*KEEP_FILES, "replay-validation.json", "focus-map.json"):
+            if (out_dir / fname).is_file():
+                shutil.copy2(out_dir / fname, dst / fname)
         if rc or summary["validatorErrors"] or summary["missingTraces"] or summary["matches"] != summary["expectedMatches"]:
             worst = 3
             say(f"{suite}: FAIL rc={rc} validatorErrors={summary['validatorErrors']} "
