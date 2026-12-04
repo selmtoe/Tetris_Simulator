@@ -12,6 +12,13 @@ let color = 1;
 let page = 0;
 let dirty = false;
 const PAGE = 200;
+let orderKey = localStorage.getItem('order') || 'v5';
+const KIND = { 1: '要確認', 2: '学習時に自動で直る' };
+
+// 並び順: v5 が正解を疑う順（v5.npz が無い動画は従来の順）
+function curOrder() {
+  return video.orders[orderKey] || video.orders.reach;
+}
 
 async function api(path, body) {
   const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
@@ -31,7 +38,9 @@ function toast(t) {
 function showProgress() {
   if (!video) { $('progress').textContent = ''; return; }
   const p = video.progress;
-  $('progress').textContent = `${video.n} 手 ・ 確認済み ${p.ok} ・ 直した ${p.fixed} ・ 除外 ${p.exclude} ・ 届かない ${video.unreachable}/${video.judged}`;
+  let t = `${video.n} 手 ・ 確認済み ${p.ok} ・ 直した ${p.fixed} ・ 除外 ${p.exclude} ・ 届かない ${video.unreachable}/${video.judged}`;
+  t += video.v5 ? ` ・ v5 で怪しい ${video.v5.suspicious}（要確認 ${video.v5.need}・自動で直る ${video.v5.auto}）` : ' ・ v5 の推定なし（従来の順）';
+  $('progress').textContent = t;
 }
 
 // ---------- 盤面 ----------
@@ -59,12 +68,22 @@ function paintGrid(el, text, opts = {}) {
       c.title = mm ? `CNN: ${NAMES[w]}（${opts.voteN[i]}/6 コマ）` : '';
     }
     if (opts.other) c.classList.toggle('chg', opts.other[i] !== text[i]);
+    if (opts.v5 !== undefined) {
+      const w = opts.v5 ? CELLS.indexOf(opts.v5[i]) : v;
+      const mm = w !== v;
+      c.classList.toggle('v5mm', mm);
+      if (mm) {
+        c.style.setProperty('--w', `var(--c${w})`);
+        c.title = (c.title ? c.title + ' / ' : '') + `v5: ${NAMES[w]}`;
+      }
+    }
   }
 }
 
 function renderBoards() {
-  paintGrid($('grid'), board, { vote: cur.vote, voteN: cur.voteN });
+  paintGrid($('grid'), board, { vote: cur.vote, voteN: cur.voteN, v5: cur.v5 ? cur.v5.board : null });
   const t = board.join('');
+  if (cur.v5) paintGrid($('gV5'), cur.v5.board, { other: t });
   paintGrid($('gPrev'), cur.prevTruth || '_'.repeat(200), { other: cur.prevTruth ? t : null });
   paintGrid($('gVote'), cur.vote);
   paintGrid($('gNext'), cur.nextTruth || '_'.repeat(200), { other: cur.nextTruth ? t : null });
@@ -73,9 +92,11 @@ function renderBoards() {
 // ---------- 一覧 ----------
 function filtered() {
   const f = document.querySelector('input[name=flt]:checked').value;
-  return video.order.filter((i) => {
+  return curOrder().filter((i) => {
     const m = video.moves[i];
     if (f === 'todo') return !m[5];
+    if (f === 'v5need') return m[8] === 1;
+    if (f === 'v5auto') return m[8] === 2;
     if (f === 'bad') return m[3] === 0;
     if (f === 'done') return !!m[5];
     return true;
@@ -91,17 +112,21 @@ function renderList() {
     const m = video.moves[i];
     const reach = m[3] === -1 ? '—（最初の手）' : m[3] ? '届く' : '<span class="bad">届かない</span>';
     const st = m[5] ? `<span class="st-${m[5]}">${STATUS[m[5]]}</span>` : '';
-    return `<tr data-i="${i}"><td>${page * PAGE + k + 1}</td><td>${i}</td><td>${m[2]}</td><td>P${m[1]}</td><td>${reach}</td><td>${m[4]}</td><td>${st}</td></tr>`;
+    const v5 = video.hasV5
+      ? `<td class="v5col">${m[6]}</td><td class="v5col">${m[7]}</td><td class="v5col">${m[8] ? `<span class="k${m[8]}">${KIND[m[8]]}</span>` : ''}${m[9] > 1 ? ` ・ ${m[9]} 手続く` : ''}</td>`
+      : '<td class="v5col"></td><td class="v5col"></td><td class="v5col"></td>';
+    return `<tr data-i="${i}"><td>${page * PAGE + k + 1}</td><td>${i}</td><td>${m[2]}</td><td>P${m[1]}</td><td>${reach}</td><td>${m[4]}</td>${v5}<td>${st}</td></tr>`;
   });
   tb.innerHTML = rows.join('');
-  $('listInfo').textContent = `${ids.length} 手（怪しい順）`;
+  const label = video.orders[orderKey] ? $('orderSel').selectedOptions[0].textContent : '届かない手 → CNN 食い違い順（v5 の推定なし）';
+  $('listInfo').textContent = `${ids.length} 手（${label}）`;
   $('pgInfo').textContent = `${page + 1} / ${maxPage + 1}`;
 }
 
 // ---------- 1手 ----------
 function navOrder() {
-  if (!$('skipDone').checked) return video.order;
-  return video.order.filter((i) => !video.moves[i][5] || i === cur.n);
+  if (!$('skipDone').checked) return curOrder();
+  return curOrder().filter((i) => !video.moves[i][5] || i === cur.n);
 }
 
 function step(d) {
@@ -120,8 +145,8 @@ function fmtTime(f) {
 
 function renderMove() {
   const m = cur;
-  const ord = video.order;
-  $('pos').textContent = `怪しい順 ${ord.indexOf(m.n) + 1} / ${ord.length}`;
+  const ord = curOrder();
+  $('pos').textContent = `${video.orders[orderKey] ? 'v5 が疑う順' : '怪しい順'} ${ord.indexOf(m.n) + 1} / ${ord.length}`;
   let reach;
   if (m.reach === null) reach = '前の手なし（試合・側の最初）';
   else if (m.reach === false) reach = '<span class="bad">前の手の正解から届かない</span>';
@@ -134,8 +159,19 @@ function renderMove() {
     $('cap' + j).textContent = `${j === 0 ? '区間の真ん中' : '区間の最後'} ・ ${fmtTime(f)}（${f}）`;
   });
   board = m.truth.split('');
+  $('v5Box').hidden = $('v5Btn').hidden = !m.v5;
+  $('v5info').innerHTML = m.v5 ? v5Text(m.v5) : 'v5 の推定なし';
   renderBoards();
   renderStatus();
+}
+
+function v5Text(v) {
+  let t = `v5 と違うマス <b>${v.mis}</b>（自信 0.9 超 ${v.hc}） ・ 点 ${v.score}`;
+  if (v.rise) t += ` ・ v5 は正解より下のゴミ段が <b>${v.rise}</b> 段多い（せり上がりの抜け・遅れ？）`;
+  if (v.kind === 1) t += `<br><span class="k1">要確認</span>: 学習で使う正解（後の手のせり上がりを前倒し）でも v5 と違う（${v.misClean} マス、点 ${v.scoreClean}）`;
+  else if (v.kind === 2) t += '<br><span class="k2">学習時に自動で直る</span>: 後の手のせり上がりを前倒しした正解は v5 と合う';
+  if (v.runLen > 1) t += `<br>同じ試合・側で ${v.runLen} 手続く疑い（${v.runPos} 手目、最初は手 ${v.run}）`;
+  return t;
 }
 
 function renderStatus() {
@@ -158,6 +194,7 @@ async function save(status) {
   const m = video.moves[was];
   m[5] = cur.fix ? cur.fix.status : null;
   m[4] = cur.diff;
+  if (cur.v5) m[7] = cur.v5.mis;
   m[3] = cur.reach === null ? -1 : cur.reach ? 1 : 0;
   if (cur.next >= 0) video.moves[cur.next][3] = cur.nextReachOk ? 1 : 0;
   video.progress = cur.progress;
@@ -182,6 +219,14 @@ async function toggleExclude() {
   const edited = board.join('') !== cur.orig;
   const st = cur.fix && cur.fix.status === 'exclude' ? (edited ? 'fixed' : null) : 'exclude';
   try { await save(st); toast(st === 'exclude' ? '除外にしました' : '除外を取り消しました'); } catch (e) { toast('保存に失敗: ' + e.message); }
+}
+
+async function useV5() {
+  if (!cur.v5) return;
+  if (board.join('') === cur.v5.board) { toast('もう v5 の盤面と同じです'); return; }
+  board = cur.v5.board.split('');
+  const st = cur.fix && cur.fix.status === 'exclude' ? 'exclude' : 'fixed';
+  try { await save(board.join('') === cur.orig ? (st === 'exclude' ? st : null) : st); toast('v5 の盤面を正解にしました'); } catch (e) { toast('保存に失敗: ' + e.message); }
 }
 
 async function undo() {
@@ -268,11 +313,26 @@ async function route() {
 }
 
 async function init() {
-  makeGrid($('grid')); makeGrid($('gPrev')); makeGrid($('gVote')); makeGrid($('gNext'));
+  makeGrid($('grid')); makeGrid($('gPrev')); makeGrid($('gVote')); makeGrid($('gNext')); makeGrid($('gV5'));
   setupPalette();
   setupPaint();
   const { videos } = await api('/api/videos');
-  $('video').innerHTML = videos.length ? videos.map((v) => `<option>${v}</option>`).join('') : '<option value="">（完成した動画なし）</option>';
+  $('video').innerHTML = videos.length ? videos.map((v) => `<option value="${v}">${v}</option>`).join('') : '<option value="">（完成した動画なし）</option>';
+  // 動画一覧に v5 で怪しい手の数（後から届く）
+  api('/api/v5counts').then((counts) => {
+    for (const o of $('video').options) {
+      const c = counts[o.value];
+      if (o.value) o.textContent = c ? `${o.value}（v5 要確認 ${c.need}・自動で直る ${c.auto}）` : `${o.value}（v5 なし）`;
+    }
+  }).catch(() => {});
+  $('orderSel').value = orderKey;
+  $('orderSel').onchange = () => {
+    orderKey = $('orderSel').value;
+    localStorage.setItem('order', orderKey);
+    page = 0;
+    if (!video) return;
+    if ($('move').hidden) renderList(); else renderMove();
+  };
   $('video').onchange = () => { location.hash = $('video').value; };
   $('helpBtn').onclick = () => { $('help').hidden = !$('help').hidden; };
   document.querySelectorAll('input[name=flt]').forEach((r) => (r.onchange = () => { page = 0; renderList(); }));
@@ -288,6 +348,7 @@ async function init() {
   $('okBtn').onclick = markOk;
   $('exBtn').onclick = toggleExclude;
   $('undoBtn').onclick = undo;
+  $('v5Btn').onclick = useV5;
   $('skipDone').checked = localStorage.getItem('skipDone') === '1';
   $('skipDone').onchange = () => localStorage.setItem('skipDone', $('skipDone').checked ? '1' : '0');
   document.addEventListener('keydown', (e) => {
@@ -298,6 +359,7 @@ async function init() {
     else if (k === 'Enter' || k === 'o') markOk();
     else if (k === 'x') toggleExclude();
     else if (k === 'u') undo();
+    else if (k === 'a') useV5();
     else if (k === 'v') $('grid').classList.toggle('nomark');
     else if (k === 'Escape') location.hash = video.video;
     else if (/^[0-8]$/.test(k)) selectColor(+k);

@@ -2,7 +2,7 @@
 
 usage: py -3.11 review_server.py [--port 8830] [--data <dataset-phase のフォルダ>]
 
-元の npz / frames.zip は読むだけ。直した内容は <data>/<動画ID>.fixes.json に1手ごとにすぐ書く。
+元の npz / frames.zip / v5.npz は読むだけ。直した内容は <data>/<動画ID>.fixes.json に1手ごとにすぐ書く。
 Python 標準ライブラリ + numpy だけで動く。説明は README.md。
 """
 import argparse
@@ -20,6 +20,7 @@ import numpy as np
 
 import fixes as fx
 import reach
+import suspect
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, 'static')
@@ -30,6 +31,25 @@ VID_RE = re.compile(r'^[A-Za-z0-9_-]{6,20}$')
 DATA = DEFAULT_DATA
 _videos = {}
 _videos_lock = threading.Lock()
+_counts = {}        # 動画ID → (v5.npz の mtime, v5 で怪しい手の数など)
+
+
+def v5_counts(vid):
+    """動画一覧用: v5 で怪しい手の数（v5.npz が無ければ None）。v5.npz の更新時刻でキャッシュ。"""
+    p = os.path.join(DATA, vid + '.v5.npz')
+    if not os.path.exists(p):
+        return None
+    mt = os.path.getmtime(p)
+    c = _counts.get(vid)
+    if c and c[0] == mt:
+        return c[1]
+    with np.load(os.path.join(DATA, vid + '.npz')) as d:
+        truth, side, match = d['truth'], d['side'], d['match']
+    a = suspect.analyze(truth, side, match, suspect.load_v5(os.path.join(DATA, vid + '.npz')))
+    res = {'n': len(truth), 'suspicious': int(a['suspicious'].sum()), 'need': int(a['need'].sum()),
+           'auto': int(a['auto'].sum())}
+    _counts[vid] = (mt, res)
+    return res
 
 
 def ready_videos():
@@ -82,6 +102,12 @@ class Video:
         self.truth, self.exclude = fx.apply_fixes(self.npz, self.orig)
         self.diff = (self.vote != self.truth).sum(1)
         self.reach = [self._reach(i) for i in range(self.n)]
+        v5 = suspect.load_v5(self.npz)
+        self.v5 = self.v5clean = self.sus = None
+        if v5 is not None and len(v5['pred']) == self.n:
+            self.v5 = v5['pred']
+            self.v5clean = v5.get('clean')
+            self.sus = suspect.analyze(self.orig, self.side, self.match, v5)
         print(f'{vid}: {self.n} moves, loaded in {time.time() - t0:.1f}s, '
               f'unreachable {sum(r is False for r in self.reach_ok())}', flush=True)
 
@@ -95,12 +121,42 @@ class Video:
         return [None if r is None else bool(r) for r in self.reach]
 
     def summary(self):
+        """moves の各行: [手, 側, 試合, 届く(-1/0/1), CNN と違うマス, 状態, v5 の点, v5 と違うマス, v5 の種類, run の長さ]
+        v5 の種類: 0 怪しくない / 1 要確認（学習で使う正解でも怪しい）/ 2 学習時に自動で直る（truth だけ怪しい）"""
         ok = self.reach_ok()
-        moves = [[i, int(self.side[i]), int(self.match[i]), -1 if ok[i] is None else int(ok[i]),
-                  int(self.diff[i]), (self.fixes.get(i) or {}).get('status')] for i in range(self.n)]
-        order = sorted(range(self.n), key=lambda i: (ok[i] is not False, -int(self.diff[i]), i))
-        return {'video': self.vid, 'n': self.n, 'moves': moves, 'order': order, 'progress': self.progress(),
-                'unreachable': sum(x is False for x in ok), 'judged': sum(x is not None for x in ok)}
+        s = self.sus
+        moves = []
+        for i in range(self.n):
+            row = [i, int(self.side[i]), int(self.match[i]), -1 if ok[i] is None else int(ok[i]),
+                   int(self.diff[i]), (self.fixes.get(i) or {}).get('status')]
+            if s is not None:
+                kind = 1 if s['need'][i] else 2 if s['auto'][i] else 0
+                sc = s['scoreClean'][i] if kind == 1 else s['score'][i]
+                row += [round(float(sc), 1), int(s['mis'][i]), kind, int(s['runLen'][i])]
+            moves.append(row)
+        orders = {'reach': sorted(range(self.n), key=lambda i: (ok[i] is not False, -int(self.diff[i]), i))}
+        if s is not None:
+            orders['v5'] = [int(i) for i in s['order']]
+        out = {'video': self.vid, 'n': self.n, 'moves': moves, 'orders': orders, 'progress': self.progress(),
+               'unreachable': sum(x is False for x in ok), 'judged': sum(x is not None for x in ok),
+               'hasV5': s is not None}
+        if s is not None:
+            out['v5'] = {'suspicious': int(s['suspicious'].sum()), 'need': int(s['need'].sum()),
+                         'auto': int(s['auto'].sum()), 'th': suspect.TH}
+        return out
+
+    def v5_info(self, i):
+        s = self.sus
+        if s is None:
+            return None
+        run = int(s['run'][i])
+        return {'board': fx.encode(self.v5[i]),
+                'clean': fx.encode(self.v5clean[i]) if self.v5clean is not None else None,
+                'score': round(float(s['score'][i]), 1), 'scoreClean': round(float(s['scoreClean'][i]), 1),
+                'mis': int(s['mis'][i]), 'misClean': int(s['misClean'][i]), 'hc': int(s['hc'][i]),
+                'rise': int(s['rise'][i]), 'riseClean': int(s['riseClean'][i]),
+                'kind': 1 if s['need'][i] else 2 if s['auto'][i] else 0,
+                'run': run, 'runLen': int(s['runLen'][i]), 'runPos': i - run + 1 if run >= 0 else 0}
 
     def progress(self):
         c = {'ok': 0, 'fixed': 0, 'exclude': 0}
@@ -125,7 +181,7 @@ class Video:
             'nextTruth': enc(self.truth[q]) if q >= 0 else None,
             'nextReachOk': bool(self.reach[q]) if q >= 0 else None,
             'reach': None if r is None else (r or False),
-            'diff': int(self.diff[i]), 'fix': self.fixes.get(i),
+            'diff': int(self.diff[i]), 'fix': self.fixes.get(i), 'v5': self.v5_info(i),
             'frames': [f[k] for k in self.imageK], 'imageK': self.imageK, 'fps': self.fps,
             'progress': self.progress(),
         }
@@ -194,6 +250,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parts[:2] == ['api', 'videos']:
                 return self._send(200, {'videos': ready_videos(), 'loaded': list(_videos)})
+            if parts[:2] == ['api', 'v5counts']:          # 初回は全動画の truth を読むので数秒〜十数秒
+                return self._send(200, {v: v5_counts(v) for v in ready_videos()})
             if len(parts) >= 3 and parts[:2] == ['api', 'video']:
                 v = get_video(parts[2])
                 if len(parts) == 3:

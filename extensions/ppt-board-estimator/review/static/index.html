@@ -10,12 +10,16 @@
 <header>
   <a href="#" class="title">正解レビュー</a>
   <select id="video"></select>
+  <select id="orderSel" title="並び順">
+    <option value="v5">v5 が正解を疑う順</option>
+    <option value="reach">届かない手 → CNN 食い違い順</option>
+  </select>
   <span id="progress"></span>
   <button id="helpBtn" class="ghost" title="キー操作">?</button>
 </header>
 <div id="help" hidden>
   <b>キー</b>: → / J 次の手 ・ ← / K 前の手 ・ Enter / O 確認済み（次へ） ・ X 除外 ・ U 元に戻す ・
-  0〜8 色（0 空, 1 G, 2 S, 3 Z, 4 L, 5 J, 6 O, 7 I, 8 T） ・ V CNN 印の表示切替 ・ Esc 一覧へ<br>
+  0〜8 色（0 空, 1 G, 2 S, 3 Z, 4 L, 5 J, 6 O, 7 I, 8 T） ・ V CNN 印の表示切替 ・ A v5 の盤面を正解にする ・ Esc 一覧へ<br>
   盤面をクリック / ドラッグで塗る（指を離した時に保存）。右クリックで空にする。
 </div>
 
@@ -23,12 +27,14 @@
   <div class="bar">
     <label><input type="radio" name="flt" value="all" checked> 全部</label>
     <label><input type="radio" name="flt" value="todo"> 未確認</label>
+    <label><input type="radio" name="flt" value="v5need"> v5: 要確認</label>
+    <label><input type="radio" name="flt" value="v5auto"> v5: 学習時に自動で直る</label>
     <label><input type="radio" name="flt" value="bad"> 届かない手</label>
     <label><input type="radio" name="flt" value="done"> 確認済み・直した・除外</label>
     <span id="listInfo"></span>
   </div>
   <table id="moves">
-    <thead><tr><th>#</th><th>手</th><th>試合</th><th>側</th><th>前の手から</th><th>CNN と違うマス</th><th>状態</th></tr></thead>
+    <thead><tr><th>#</th><th>手</th><th>試合</th><th>側</th><th>前の手から</th><th>CNN と違うマス</th><th class="v5col">v5 点</th><th class="v5col">v5 と違うマス</th><th class="v5col">v5</th><th>状態</th></tr></thead>
     <tbody></tbody>
   </table>
   <div class="pager"><button id="pgPrev">前の 200</button> <span id="pgInfo"></span> <button id="pgNext">次の 200</button></div>
@@ -50,18 +56,21 @@
     </div>
     <div class="edit">
       <div id="grid" class="grid big"></div>
-      <div class="legend">黄色の枠 = CNN 6コマ多数決と違うマス（角の小さな四角が CNN の色）</div>
+      <div class="legend">黄色の枠 = CNN 6コマ多数決と違うマス（右下の小さな四角が CNN の色）。左上の桃色枠の四角 = v5 と違うマス（四角が v5 の色）</div>
     </div>
     <div class="side">
       <div id="palette"></div>
       <div class="buttons">
         <button id="okBtn" class="ok">この手は正しい（確認済み）<kbd>Enter</kbd></button>
         <button id="exBtn" class="ex">この手は学習から除外<kbd>X</kbd></button>
+        <button id="v5Btn" class="v5">v5 の盤面を正解にする<kbd>A</kbd></button>
         <button id="undoBtn">元の正解に戻す<kbd>U</kbd></button>
       </div>
       <div id="status"></div>
+      <div id="v5info"></div>
       <div class="minis">
         <div><div class="mt">前の手の正解</div><div id="gPrev" class="grid mini"></div></div>
+        <div id="v5Box"><div class="mt">v5 の推定</div><div id="gV5" class="grid mini v5"></div></div>
         <div><div class="mt">CNN 多数決</div><div id="gVote" class="grid mini"></div></div>
         <div><div class="mt">次の手の正解</div><div id="gNext" class="grid mini"></div></div>
       </div>

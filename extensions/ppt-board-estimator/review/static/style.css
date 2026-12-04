@@ -43,6 +43,12 @@ figcaption { color: var(--dim); font-size: 12px; text-align: center; }
 .grid.mini { --cell: var(--mini); }
 .grid.mini .c { border: 0; }
 .grid.mini .c.chg { outline: 1px solid #fff; outline-offset: -1px; }
+.grid.mini.v5 .c.chg { outline: 2px solid #ff4fd8; outline-offset: -2px; }
+.grid.big .c.v5mm::before { content: ""; position: absolute; left: 1px; top: 1px; width: 7px; height: 7px; background: var(--w); outline: 1px solid #ff4fd8; }
+.grid.big.nomark .c.v5mm::before { display: none; }
+button.v5 { border-color: #8a3c7a; }
+#v5info { color: #c8ccd4; font-size: 13px; max-width: 320px; }
+.k1 { color: #ff7a7a; font-weight: 600; } .k2 { color: var(--dim); }
 .legend { color: var(--dim); font-size: 12px; margin-top: 4px; max-width: 250px; }
 .side { display: flex; flex-direction: column; gap: 10px; min-width: 250px; }
 #palette { display: grid; grid-template-columns: repeat(5, 44px); gap: 6px; }
