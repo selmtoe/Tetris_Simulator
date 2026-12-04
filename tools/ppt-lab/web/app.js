@@ -1148,7 +1148,8 @@
     }
 
     function renderVideos() {
-        const root = node('section', null, 'lab-video-library');
+        // ppt-videos-view: スマホ用の指定（theme/mobile-videos.css）をこの画面だけに効かせる目印
+        const root = node('section', null, 'lab-video-library ppt-videos-view');
         mainView.replaceChildren(root);
 
         const header = node('div', null, 'lab-video-library-heading');
@@ -1193,7 +1194,10 @@
             const input = type === 'search' ? node('input') : node('select');
             if (type === 'search') {
                 input.type = 'search';
-                input.placeholder = '動画名・プレイヤー・タグ（and / or / () 可）';
+                // スマホでは長い案内が欄に収まらないので短くする
+                input.placeholder = window.matchMedia('(max-width: 600px)').matches
+                    ? '動画名・プレイヤー・タグ'
+                    : '動画名・プレイヤー・タグ（and / or / () 可）';
                 input.value = state.filters[key];
             } else {
                 values.forEach(([value, text]) => {

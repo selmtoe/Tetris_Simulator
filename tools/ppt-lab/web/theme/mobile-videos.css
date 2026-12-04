@@ -1,1 +1,89 @@
 /* スマホ対応（videos）。この画面の担当だけが書く。 */
+/* 動画一覧（#videos / #videos/matches）のスマホ表示。
+   renderVideos が付ける .ppt-videos-view の中だけに効かせる（テト譜など同じクラスを使う画面は変えない）。
+   PC（601px 以上）の見た目は変えない。 */
+@media (max-width: 600px) {
+  /* 追加ボタン（サーバー版だけ）は折り返す */
+  .ppt-videos-view .lab-video-library-heading .lab-inline-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+  /* 動画一覧 / 試合一覧 の切り替え: 横幅を半分ずつ、指で押せる高さ */
+  .ppt-videos-view .lab-video-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .ppt-videos-view .lab-video-tabs .btn-outline { min-height: 42px; font-size: 14px; padding: 8px 10px; }
+
+  /* 絞り込み: 検索は1行、プレイヤー1・2、タグ・勝敗を半分ずつ、並び順は1行、
+     最後に「絞り込みを解除」「連続再生」を半分ずつ。どれも画面幅に収める */
+  .ppt-videos-view .lab-video-filters {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    align-items: end;
+    margin-bottom: 12px;
+  }
+  .ppt-videos-view .lab-video-filters label,
+  .ppt-videos-view .lab-video-filters label:first-child,
+  .ppt-videos-view .lab-video-filters label:not(:first-child) {
+    flex: none;
+    min-width: 0;
+    max-width: none;
+    font-size: 12px;
+  }
+  .ppt-videos-view .lab-video-filters label:first-child,
+  .ppt-videos-view .lab-video-filters label:nth-child(6) { grid-column: 1 / -1; }
+  /* 16px 未満だと iPhone が入力時に拡大してしまう */
+  .ppt-videos-view .lab-video-filters input,
+  .ppt-videos-view .lab-video-filters select {
+    width: 100%;
+    max-width: none;
+    min-height: 42px;
+    font-size: 16px;
+    box-sizing: border-box;
+  }
+  .ppt-videos-view .lab-video-filters .btn-outline {
+    width: 100%;
+    min-height: 42px;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ppt-videos-view .lab-video-count { margin: 0 0 10px; }
+
+  /* カードは1列 */
+  .ppt-videos-view .ppt-tile-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    margin-top: 8px;
+  }
+  .ppt-videos-view .ppt-tile { padding: 12px; gap: 6px; min-width: 0; }
+  .ppt-videos-view .ppt-tile .card-title { font-size: 15px; overflow-wrap: anywhere; }
+  .ppt-videos-view .ppt-tile .card-title-action { display: block; padding: 2px 0; }
+  .ppt-videos-view .ppt-tile-players { font-size: 13px; }
+  /* サムネの上のボタン（解析失敗・名前未確認）を押しやすく */
+  .ppt-videos-view button.ppt-tile-badge { min-height: 32px; padding: 6px 12px; font-size: 12px; }
+  /* タグは小さめに詰め、カードが縦に伸びすぎないようにする */
+  .ppt-videos-view .ppt-tile .lab-video-tags { display: flex; flex-wrap: wrap; gap: 6px; min-height: 0; }
+  .ppt-videos-view .ppt-tile .lab-video-tags .tag { margin: 0; font-size: 12px; padding: 4px 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ppt-videos-view .ppt-tile .lab-analysis-count { margin-top: 2px; font-size: 13px; font-weight: 600; color: var(--text-main); }
+
+  /* 試合一覧のカード */
+  .ppt-videos-view .lab-video-match-card { padding: 12px; min-width: 0; }
+  .ppt-videos-view .lab-video-match-card .card-meta { gap: 6px; font-size: 11px; min-width: 0; }
+  .ppt-videos-view .lab-video-match-card .card-meta > .lab-source-badge { flex: none; overflow: visible; }
+  .ppt-videos-view .lab-video-match-time { margin: 2px 0 8px; font-size: 13px; }
+  .ppt-videos-view .lab-video-match-card .card-meta > span:nth-child(2) { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ppt-videos-view .lab-video-match-card .card-meta > span:last-child { flex: none; white-space: nowrap; }
+  .ppt-videos-view .lab-video-match-card .card-title { font-size: 15px; overflow-wrap: anywhere; }
+  .ppt-videos-view .lab-video-match-card .card-title-action { display: block; padding: 4px 0; }
+  .ppt-videos-view .lab-video-match-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+  .ppt-videos-view .lab-video-match-tags .tag { margin: 0; font-size: 12px; padding: 4px 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ページ送り */
+  .ppt-videos-view .lab-video-pagination { gap: 12px; margin: 20px 0; }
+  .ppt-videos-view .lab-video-pagination .btn-outline { min-height: 44px; min-width: 96px; font-size: 14px; }
+}
