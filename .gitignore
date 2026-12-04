@@ -29,3 +29,4 @@ dataset-events/
 models-event/
 models-reader/
 dataset-phase/
+.tmp-emsdk/
