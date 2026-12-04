@@ -2178,7 +2178,14 @@
                 state.tagSelected = selected;
                 const names = Array.from(selected);
                 history.replaceState(null, '', '#tags' + (names.length ? '/' + names.map(encodeURIComponent).join('+') : ''));
+                const added = selected.has(tag.key);
                 render();
+                // スマホでは結果がタグの一覧（プレイヤー100人以上）の下に出て見えないので、そこまで送る
+                if (added && window.matchMedia('(max-width: 600px)').matches) {
+                    requestAnimationFrame(() => {
+                        document.querySelector('.ppt-tag-results-bar')?.scrollIntoView({ block: 'start' });
+                    });
+                }
             });
             return pill;
         };
@@ -2254,7 +2261,7 @@
             state.tagQuery = '';
             render();
         });
-        const bar = node('div', null, 'lab-inline-actions');
+        const bar = node('div', null, 'lab-inline-actions ppt-tag-results-bar');
         bar.append(node('span', '該当 ' + total + ' 件', 'lab-video-count'), clear);
         // 1つだけ選んだタグが自分で作ったタグなら、種類を変えられる
         if (wanted.length === 1 && !AUTO_TAG_KINDS.includes(tagKind(wanted[0]))
@@ -3734,6 +3741,8 @@
         let sentKey = null;
         let lastIndex = -1;
         let pinger = null;
+        // ビューワーの再生/停止ボタン（タッチ画面だけ）に知らせた再生状態
+        let sentPlaying = null;
         const send = (action, data) => {
             try {
                 frame.contentWindow?.postMessage({ type: VIEWER_MESSAGE, action, ...data }, VIEWER_ORIGIN);
@@ -3773,6 +3782,7 @@
             ready = false;
             sentKey = null;
             lastIndex = -1;
+            sentPlaying = null;
             handshake();
             startPing();
         });
@@ -3780,6 +3790,16 @@
         return {
             frame,
             get ready() { return ready; },
+            // 動画の再生状態をビューワーの再生/停止ボタンに合わせる（変わったときだけ送る）
+            syncPlaying(force) {
+                if (!ready) return;
+                // 読み込み中（3）も「再生中」とみなす（ボタンの表示がちらつかないように）
+                const status = videoState();
+                const playing = status === 1 || status === 3;
+                if (!force && playing === sentPlaying) return;
+                sentPlaying = playing;
+                send('playing', { playing });
+            },
             show(match, pages, index) {
                 if (!match || !pages.length) return;
                 latest = {
@@ -3798,7 +3818,9 @@
                     ready = true;
                     if (pinger) { clearInterval(pinger); pinger = null; }
                     sentKey = null;
+                    sentPlaying = null;
                     flush();
+                    this.syncPlaying(true);
                     return;
                 }
                 if (message.key !== (latest && latest.key)) return;
@@ -3821,6 +3843,13 @@
                     const media = document.getElementById('detail-video');
                     if (media) media.pause();
                     state.ytPlayer?.pauseVideo?.();
+                    return;
+                }
+                // ビューワーの「再生/停止」（タッチ画面で盤面を見ながら動画を操作する）
+                if (message.type === 'labViewerTogglePlay') {
+                    togglePlayback();
+                    // YouTube は状態が変わるまで少しかかる
+                    [150, 600, 1500].forEach(delay => setTimeout(() => this.syncPlaying(), delay));
                 }
             }
         };
@@ -4285,6 +4314,7 @@
             stopSync();
             return;
         }
+        if (state.bridge && state.bridge.frame === frame) state.bridge.syncPlaying();
         if (document.hidden || !state.follow || state.syncing) return;
         if (Date.now() - state.lastSeekAt < SEEK_MUTE_MS) return;
         const status = videoState();

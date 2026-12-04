@@ -114,3 +114,15 @@
         height: 20px;
     }
 }
+
+/* 通知（右上に出るトースト）: 幅 340px のままだと 320px の画面からはみ出す */
+@media (max-width: 600px) {
+    .ppt-toasts { top: 60px; left: 8px; right: 8px; align-items: stretch; }
+    .ppt-toast { min-width: 0; max-width: none; }
+}
+
+/* マウスの無い端末: メニュー（保存・編集の鉛筆）は「押して開く／もう一度押して閉じる」だけにする。
+   :hover・:focus-within で開いたままだと、タップで閉じられない */
+@media (hover: none) {
+    .lab-save-menu:not(.open) > .lab-save-actions { display: none; }
+}

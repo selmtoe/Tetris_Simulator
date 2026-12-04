@@ -755,13 +755,44 @@ flex-wrap: wrap;
     #viewer-controls .lab-viewer-step[data-step="prev"] { right: calc(100% + 8px); }
     #viewer-controls .lab-viewer-step[data-step="next"] { left: calc(100% + 8px); }
     #viewer-controls .lab-viewer-step:disabled { opacity: .35; cursor: default; }
+    /* Play/pause for the Lab's video, left of the previous button. The whole
+       row (play, prev, page, next) is shifted right by half the play button
+       so it stays centred; the expanded panel is shifted back. */
+    #viewer-controls .lab-viewer-play {
+        display: none;
+        position: absolute;
+        top: 0;
+        right: calc(100% + 60px);
+        width: 44px;
+        height: 42px;
+        padding: 0;
+        margin: 0;
+        border: 1px solid var(--border-color);
+        border-radius: 21px;
+        background: var(--lab-surface, var(--bg-color));
+        color: var(--font-color);
+        cursor: pointer;
+        touch-action: manipulation;
+    }
+    #viewer-controls .lab-viewer-play svg { display: block; margin: auto; }
     @media (pointer: coarse) {
-        html[data-lab-video-viewer] #viewer-controls .lab-viewer-step { display: block; }
+        html[data-lab-video-viewer] #viewer-controls .lab-viewer-step,
+        html[data-lab-video-viewer] #viewer-controls .lab-viewer-play { display: block; }
+        html[data-lab-video-viewer] #viewer-controls:has(.lab-viewer-play) { margin-left: 26px; }
+        html[data-lab-video-viewer] #viewer-controls:has(.lab-viewer-play) #viewer-controls-panel { margin-left: -26px; }
+    }
+    @media (max-width: 340px) {
+        #viewer-controls .lab-viewer-step[data-step="prev"] { right: calc(100% + 6px); }
+        #viewer-controls .lab-viewer-step[data-step="next"] { left: calc(100% + 6px); }
+        #viewer-controls .lab-viewer-play { right: calc(100% + 56px); }
     }
     @media (max-width: 270px) {
         #viewer-controls .lab-viewer-step { width: 36px; }
         #viewer-controls .lab-viewer-step[data-step="prev"] { right: calc(100% + 4px); }
         #viewer-controls .lab-viewer-step[data-step="next"] { left: calc(100% + 4px); }
+        #viewer-controls .lab-viewer-play { width: 36px; right: calc(100% + 44px); }
+        html[data-lab-video-viewer] #viewer-controls:has(.lab-viewer-play) { margin-left: 20px; }
+        html[data-lab-video-viewer] #viewer-controls:has(.lab-viewer-play) #viewer-controls-panel { margin-left: -20px; }
     }
     @media (prefers-reduced-motion: reduce) {
         #viewer-controls .viewer-controls-shell,

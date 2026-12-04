@@ -87,3 +87,9 @@
   .ppt-videos-view .lab-video-pagination { gap: 12px; margin: 20px 0; }
   .ppt-videos-view .lab-video-pagination .btn-outline { min-height: 44px; min-width: 96px; font-size: 14px; }
 }
+
+/* 2巡目: カードの題名（リンク）を指で押せる高さに */
+@media (max-width: 600px) {
+  .ppt-tile .card-title-action,
+  .ppt-videos-view .lab-video-match-card .card-title-action { padding: 7px 0; min-height: 40px; box-sizing: border-box; }
+}

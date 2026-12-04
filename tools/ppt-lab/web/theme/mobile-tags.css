@@ -58,3 +58,42 @@
   .ppt-opening-filters label { flex: 1 1 calc(50% - 8px); min-width: 0; max-width: none; }
   .ppt-opening-filters select { width: 100%; max-width: none; }
 }
+
+/* 2巡目: 指で押すタグ・ボタンを高さ 40px 以上に（幅 600px 以下だけ） */
+@media (max-width: 600px) {
+  /* 動画カード・試合カード・動画の見出し・テト譜カードのタグ（押すとタグの画面へ） */
+  .ppt-tile .lab-video-tags .tag,
+  .lab-video-match-tags .tag,
+  .lab-video-heading .lab-video-tags .tag,
+  .ppt-tetofu-tags .tag,
+  .ppt-player-panel a.tag {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    box-sizing: border-box;
+  }
+  /* 対戦相手の表の名前は省略表示（inline-block）のまま、行の高さで縦の中央に置く */
+  .ppt-player-table td:first-child .tag { line-height: 38px; padding-top: 0; padding-bottom: 0; }
+  .lab-video-heading .lab-video-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+  .lab-video-heading .lab-video-tags .tag { margin: 0; }
+
+  /* Tags 画面のタグ一覧（小さくしすぎると指で押せない） */
+  .ppt-tag-cloud .tag, .ppt-tag-cloud .ppt-tag-pill {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    box-sizing: border-box;
+    padding: 0 12px;
+    margin: 0 4px 6px 0;
+    font-size: 12px;
+  }
+  .ppt-tag-group-toggle { min-height: 44px; }
+  /* タグを選んだら結果の先頭へ送る（固定ヘッダーに隠れないように） */
+  .ppt-tag-results-bar { scroll-margin-top: 64px; }
+
+  /* テト譜カード: 右下の鉛筆・メニュー・元の動画へのリンク */
+  .ppt-grid-tetofu .ppt-tetofu-title { padding-right: 50px; }
+  .ppt-card-edit { width: 40px; height: 40px; }
+  .ppt-card-actions button { min-height: 44px; }
+  .ppt-tetofu-source { display: flex; align-items: center; min-height: 40px; margin-top: 0; margin-bottom: 0; }
+}

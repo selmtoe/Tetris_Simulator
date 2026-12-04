@@ -113,11 +113,20 @@
   .ppt-names-view .ppt-name-images img { width: 100%; height: auto; min-height: 11px; image-rendering: pixelated; }
 
   /* ---- Diagnosis ----------------------------------------------------- */
-  .lab-diag-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .lab-diag-card { min-width: 0; overflow-wrap: anywhere; }
   .lab-diag-filters { flex-wrap: wrap; }
   .lab-diag-filters .btn-outline { min-height: 40px; }
-  .lab-diag-row { min-width: 0; overflow-wrap: anywhere; }
+  .lab-diag-row { min-width: 0; overflow-wrap: anywhere; padding: 10px; }
+  /* 集計の数字は 3 列で詰める（2 列だと 11 枚で画面 1 つ分を超える） */
+  .lab-diag-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .lab-diag-card { padding: 8px; }
+  .lab-diag-card b { font-size: 19px; }
+  .lab-diag-card span { display: block; font-size: 11px; line-height: 1.4; }
+  /* 試合番号と動画名はいつも 1 行（名前の長さで折り返したりしなかったりしない） */
+  .lab-diag-title { flex: 1 1 0; }
+  .lab-diag-row .lab-match-diag { flex: 1 1 100%; margin-top: 0; }
+  /* 設定のオン/オフ（行全体が label なので押せるが、箱が 13px だと見えにくい） */
+  .ppt-setting-row input[type=checkbox] { width: 22px; height: 22px; margin: 4px 0; }
 
   /* ---- Settings: データ管理（名前の対応表は1件=1枚） ------------------ */
   .ppt-setting-card input[type=search] {

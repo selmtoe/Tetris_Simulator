@@ -145,4 +145,14 @@
     padding: 6px 8px;
     font-size: 15px;
   }
+
+  /* 見出し: 題名を画面幅いっぱいに使い、鉛筆・「動画一覧に戻る」はタグの下に並べる
+     （右に置くと題名が 1 行 7 文字ほどの細い列になる） */
+  .lab-analyzed-video .lab-video-heading { grid-template-columns: minmax(0, 1fr); }
+  .lab-analyzed-video .lab-video-heading .lab-video-heading-actions {
+    grid-column: 1;
+    grid-row: auto;
+    justify-content: flex-start;
+    white-space: normal;
+  }
 }

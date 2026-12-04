@@ -8,7 +8,7 @@
         parentOrigin = source.origin;
     } catch { return; }
     document.documentElement.dataset.labVideoViewer = 'true';
-    let ready = false, key = null, applying = false, resizeFrame = 0, lastSize = '';
+    let ready = false, key = null, applying = false, resizeFrame = 0, lastSize = '', setPlaying = () => {};
     const notify = (type, data = {}) => window.parent.postMessage({type, key, ...data}, parentOrigin);
     const fit = () => {
         resizeFrame = 0;
@@ -62,6 +62,24 @@
             button.addEventListener('click', () => step(delta));
             controls.append(button);
         }
+        // Play/pause for the Lab's video (touch screens only, like the step
+        // buttons). The Lab plays or pauses and answers with action 'playing'.
+        const play = document.createElement('button');
+        play.type = 'button';
+        play.className = 'lab-viewer-play';
+        const showPlaying = playing => {
+            play.dataset.playing = String(Boolean(playing));
+            const label = playing ? '動画を一時停止' : '動画を再生';
+            play.setAttribute('aria-label', label);
+            play.title = label;
+            play.innerHTML = playing
+                ? '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/></svg>'
+                : '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.2-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z" fill="currentColor"/></svg>';
+        };
+        showPlaying(false);
+        play.addEventListener('click', () => notify('labViewerTogglePlay'));
+        controls.append(play);
+        setPlaying = showPlaying;
         const syncStep = () => {
             for (const button of controls.querySelectorAll('.lab-viewer-step'))
                 button.disabled = button.dataset.step === 'prev' ? currentPageIndex <= 0 : currentPageIndex >= fumenPages.length - 1;
@@ -93,6 +111,7 @@
         try {
             if (message.action === 'ready') { notify('labViewerReady');return; }
             if (message.action === 'theme') { window.LabAppearance?.setTheme(message.theme);return; }
+            if (message.action === 'playing') { setPlaying(message.playing === true);return; }
             if (message.action === 'load') {
                 if (typeof message.key !== 'string' || !Array.isArray(message.pages) || !message.pages.length || message.pages.length > 50000) return;
                 applying = true;key = message.key;
