@@ -4,7 +4,8 @@
 出力: 各マスの確定盤面（9クラス）
 usage: py -3.11 train_reader.py <out.pt> <train npz...> [--val <npz...>] [--epochs N]
 """
-import argparse, math, os, random, time
+import argparse, math, os, random, sys, time
+from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
