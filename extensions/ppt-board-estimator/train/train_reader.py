@@ -115,15 +115,31 @@ class XStore:
 def load(paths):
     store = XStore(paths)
     truth, active, hold, short, match = [], [], [], [], []
+    exclude, fixed_total = [], [0]
     changed = naive = 0
     for j, (p, m) in enumerate(zip(paths, store.maps)):
         with np.load(p) as d:
             t, c, nv = clean_labels(m, d['truth'], d['laters'])
+            # TR_READER_FIXES=1: <動画>.fixes.json（正解レビューの修正）を学習で使う正解の上に当て、除外の手を覚える
+            ex = np.zeros(len(t), bool)
+            if os.environ.get('TR_READER_FIXES') == '1':
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'review'))
+                from fixes import load_fixes, decode
+                for n, fx in load_fixes(p).items():
+                    if 0 <= n < len(t):
+                        if fx.get('truth'):
+                            t[n] = decode(fx['truth'])
+                        if fx.get('status') == 'exclude':
+                            ex[n] = True
+                fixed_total[0] += int(sum(1 for fx in load_fixes(p).values() if fx.get('truth')))
+            exclude.append(ex)
             truth.append(t); changed += c; naive += nv
             active.append(d['active']); hold.append(d['hold']); short.append(d['short'])
             match.append(d['match'].astype(np.int64) + 1000 * j)
     truth = np.concatenate(truth)
     total = len(truth)
+    if os.environ.get('TR_READER_FIXES') == '1':
+        print(f'fixes: replaced {fixed_total[0]} truths, excluded {int(np.concatenate(exclude).sum())} phases', flush=True)
     print(f'loaded {total} phases from {len(paths)} files; rise-corrected labels {changed}; '
           f'naive frame-mean board exact {naive / total:.4f}', flush=True)
     onehot = lambda a: np.eye(8, dtype=np.float32)[np.where(a < 0, 7, a)][:, :7]
@@ -131,7 +147,7 @@ def load(paths):
                 active=torch.from_numpy(onehot(np.concatenate(active))),
                 hold=torch.from_numpy(onehot(np.concatenate(hold))),
                 short=torch.from_numpy(np.concatenate(short).astype(np.float32)[:, None]),
-                match=np.concatenate(match))
+                match=np.concatenate(match), exclude=np.concatenate(exclude))
 
 
 def batch(data, idx, dev, augment=False):

@@ -104,10 +104,11 @@ def main():
         dev = 'cuda'
         net = PhaseReaderT().to(dev); net.load_state_dict(torch.load(sys.argv[2], map_location=dev))
         data = load(sys.argv[3:])
+        vi = np.where(~data['exclude'])[0]
         for noisy in (False, True):
             for frames in (None, 3, 2):
                 print(f"{'乱れあり' if noisy else '乱れなし'} {'6コマ' if not frames else f'{frames}コマに間引き'}: "
-                      f'{evaluate(net, data, dev, noisy=noisy, frames=frames):.4f}', flush=True)
+                      f'{evaluate(net, data, dev, vi, noisy=noisy, frames=frames):.4f}', flush=True)
         return
     ap = argparse.ArgumentParser()
     ap.add_argument('out'); ap.add_argument('train', nargs='+')
@@ -128,7 +129,8 @@ def main():
     rng = np.random.default_rng(0)
     held = set(rng.choice(matches, max(1, len(matches) // 10), replace=False).tolist())
     is_held = np.array([m in held for m in data['match']])
-    tr_idx, va_idx = np.where(~is_held)[0], np.where(is_held)[0]
+    keep = ~data['exclude']
+    tr_idx, va_idx = np.where(~is_held & keep)[0], np.where(is_held & keep)[0]
     val = load(args.val) if args.val else None
     net = PhaseReaderT().to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -152,8 +154,9 @@ def main():
         b3 = evaluate(net, data, dev, va_idx, frames=3)
         msg = f'epoch {ep + 1} loss {loss_sum / len(perm):.4f} held-out board {b:.4f} noisy {bn:.4f} 3frames {b3:.4f}'
         if val:
-            msg += (f' | other video {evaluate(net, val, dev):.4f} noisy {evaluate(net, val, dev, noisy=True):.4f}'
-                    f' 3frames {evaluate(net, val, dev, frames=3):.4f}')
+            vi = np.where(~val['exclude'])[0]
+            msg += (f' | other video {evaluate(net, val, dev, vi):.4f} noisy {evaluate(net, val, dev, vi, noisy=True):.4f}'
+                    f' 3frames {evaluate(net, val, dev, vi, frames=3):.4f}')
         score = b + bn + b3
         if score > best:
             best = score; torch.save(net.state_dict(), args.out); msg += ' saved'
