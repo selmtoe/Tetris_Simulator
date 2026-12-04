@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import operator
 import os
 import re
 import subprocess
@@ -28,6 +29,7 @@ from pathlib import Path
 THUMB_WIDTH = 142
 THUMB_HEIGHT = 11
 SAME_IMAGE_THRESHOLD = 0.985
+GROUPS_CACHE_VERSION = 1
 STRIP_WIDTH = 700
 PREFIX_BYTES = 64 * 1024
 # 試合ごとの画像指紋を残すファイル（解析結果と同じフォルダに置く）。
@@ -100,6 +102,31 @@ def read_player_names(autosave: Path) -> dict:
         'p2': str((names.get('p2') or {}).get('text', '')),
         'p1crop': crop('p1'), 'p2crop': crop('p2')
     }
+
+
+def read_winners(manifest: Path) -> dict[int, dict]:
+    """試合ごとの勝敗 {試合番号: {'winner', 'winnerStatus'}}（winner-detection.json / winners.json）。
+
+    名前（autosave）は読まない。診断のように勝敗だけ要るときは、これだけ呼べばよい。
+    """
+    base = Path(manifest).parent
+    winners: dict[int, dict] = {}
+    for candidate in (base / 'winner-detection.json', base / 'winners.json'):
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(candidate.read_text(encoding='utf-8-sig'))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for entry in payload.get('matches') or []:
+            try:
+                number = int(entry.get('match', 0))
+            except (TypeError, ValueError):
+                continue
+            winners[number] = {'winner': str(entry.get('winner') or ''),
+                               'winnerStatus': str(entry.get('status') or '')}
+        break
+    return winners
 
 
 def _valid_crop(value) -> bool:
@@ -212,18 +239,21 @@ def extract_strip(ffmpeg: Path, video: Path, seconds: float, box, output: Path) 
 
 
 def _normalize(values):
+    # 計算の順番と式は以前と同じ（結果は1ビットも変わらない）。ジェネレータをやめて速くしただけ
     mean = sum(values) / len(values)
-    variance = sum((v - mean) ** 2 for v in values) / len(values)
+    diffs = [v - mean for v in values]
+    variance = sum([d ** 2 for d in diffs]) / len(values)
     deviation = math.sqrt(variance)
     if deviation < 1.0:
         return None
-    return [(v - mean) / deviation for v in values]
+    return [d / deviation for d in diffs]
 
 
 def _correlation(left, right) -> float:
     if not left or not right or len(left) != len(right):
         return 0.0
-    return sum(a * b for a, b in zip(left, right)) / len(left)
+    # sum(a * b for ...) と同じ順番の足し算（map のほうが 2〜3 倍速い）
+    return sum(map(operator.mul, left, right)) / len(left)
 
 
 def player_thumb(image, region):
@@ -264,15 +294,132 @@ def require_imaging() -> None:
         raise RuntimeError('名前画像の比較に Pillow が必要です（Python 3.11 の環境で起動してください）') from error
 
 
+# name-crops の PNG を読んで縮めた画素（142x11 の輝度 1,562 バイト）を、ファイルの
+# 更新時刻と大きさごとに覚える。名前確認の組分けは 1 本の動画で数百枚を開き、PNG を開く
+# だけで 1 枚 2〜7ms かかっていた（全動画を作り直すと数分）。画素から先の計算は毎回同じ式で行う。
+_CROP_PIXELS: dict[str, tuple[tuple[int, int], bytes | None]] = {}
+_CROP_PIXELS_LOCK = threading.Lock()
+_CROP_PIXELS_LIMIT = 60000
+# 覚えた画素はファイルにも残す（起動し直した直後に 1万7千枚を開き直さないため）。
+# 形式: 先頭 8 バイト = 見出し(JSON)の長さ、見出し = [[ファイル名, mtime_ns, size, 画素の位置 or -1], ...]、
+# 続けて画素（1 枚 THUMB_WIDTH*THUMB_HEIGHT バイト）。ファイル名・更新時刻・大きさが合うものだけ使う。
+_CROP_PIXELS_STORE: dict = {'file': None, 'dir': None, 'dirty': False, 'savedAt': 0.0}
+_CROP_PIXELS_MAGIC = b'PPTCROP1'
+
+
+def use_crop_pixel_file(cache_file: Path, crop_dir: Path) -> None:
+    """画素の保存先を決めて、保存済みの分を読み込む（server の起動時に 1 回）。"""
+    _CROP_PIXELS_STORE.update({'file': Path(cache_file), 'dir': os.fspath(crop_dir), 'dirty': False})
+    try:
+        raw = Path(cache_file).read_bytes()
+    except OSError:
+        return
+    size = THUMB_WIDTH * THUMB_HEIGHT
+    try:
+        if raw[:8] != _CROP_PIXELS_MAGIC:
+            return
+        length = int.from_bytes(raw[8:16], 'little')
+        header = json.loads(raw[16:16 + length].decode('utf-8'))
+        body = memoryview(raw)[16 + length:]
+        loaded = {}
+        for name, mtime_ns, file_size, offset in header:
+            if offset < 0:
+                pixels = None
+            else:
+                pixels = bytes(body[offset:offset + size])
+                if len(pixels) != size:
+                    continue
+            loaded[os.path.join(_CROP_PIXELS_STORE['dir'], str(name))] = ((int(mtime_ns), int(file_size)), pixels)
+    except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+        return
+    with _CROP_PIXELS_LOCK:
+        for key, value in loaded.items():
+            _CROP_PIXELS.setdefault(key, value)
+
+
+def save_crop_pixels(min_interval: float = 0.0) -> None:
+    """新しく読んだ画素があれば保存する（書き込みは一時ファイル→置き換え）。
+
+    min_interval 秒以内に保存したばかりなら書かない（全動画の作り直しの途中で
+    動画ごとに数十MBを書き直さないため。最後にまとめて呼ぶ）。
+    """
+    target = _CROP_PIXELS_STORE.get('file')
+    folder = _CROP_PIXELS_STORE.get('dir')
+    if target is None or not _CROP_PIXELS_STORE.get('dirty'):
+        return
+    if min_interval and time.monotonic() - _CROP_PIXELS_STORE['savedAt'] < min_interval:
+        return
+    _CROP_PIXELS_STORE['savedAt'] = time.monotonic()
+    with _CROP_PIXELS_LOCK:
+        items = list(_CROP_PIXELS.items())
+        _CROP_PIXELS_STORE['dirty'] = False
+    header = []
+    blobs = []
+    offset = 0
+    for key, (stamp, pixels) in items:
+        if os.path.dirname(key) != folder:
+            continue
+        if pixels is None:
+            header.append([os.path.basename(key), stamp[0], stamp[1], -1])
+            continue
+        header.append([os.path.basename(key), stamp[0], stamp[1], offset])
+        blobs.append(pixels)
+        offset += len(pixels)
+    encoded = json.dumps(header, separators=(',', ':')).encode('utf-8')
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_suffix('.tmp')
+        with temp.open('wb') as handle:
+            handle.write(_CROP_PIXELS_MAGIC)
+            handle.write(len(encoded).to_bytes(8, 'little'))
+            handle.write(encoded)
+            for blob in blobs:
+                handle.write(blob)
+        os.replace(temp, target)
+    except OSError:
+        _CROP_PIXELS_STORE['dirty'] = True
+
+
+def crop_pixels(path, stamp: tuple[int, int] | None = None) -> bytes | None:
+    """name-crops の PNG を 142x11 の輝度に縮めた画素（読めなければ None）。
+
+    stamp は (st_mtime_ns, st_size)。フォルダを os.scandir で走査したときの値を渡せば
+    ファイルごとの stat を省ける（省けばここで stat する）。
+    """
+    from PIL import Image          # 無ければ ImportError のまま上げる（黙って文字だけにしない）
+    key = os.fspath(path)
+    if stamp is None:
+        try:
+            info = os.stat(key)
+        except OSError:
+            return None
+        stamp = (info.st_mtime_ns, info.st_size)
+    with _CROP_PIXELS_LOCK:
+        hit = _CROP_PIXELS.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    try:
+        with Image.open(key) as image:
+            image.load()
+            thumb = image.convert('L').resize((THUMB_WIDTH, THUMB_HEIGHT), Image.LANCZOS)
+            pixels = thumb.tobytes()
+    except (OSError, ValueError):
+        pixels = None
+    with _CROP_PIXELS_LOCK:
+        if len(_CROP_PIXELS) >= _CROP_PIXELS_LIMIT:
+            _CROP_PIXELS.clear()
+        _CROP_PIXELS[key] = (stamp, pixels)
+        _CROP_PIXELS_STORE['dirty'] = True
+    return pixels
+
+
 def crop_vector(path: Path):
     """name-crops の PNG（142x11）を、比較用の正規化ベクトルにする。"""
-    from PIL import Image          # 無ければ ImportError のまま上げる（黙って文字だけにしない）
-    try:
-        with Image.open(Path(path)) as image:
-            image.load()
-            return image_vector(image)
-    except (OSError, ValueError):
+    pixels = crop_pixels(path)
+    if pixels is None:
         return None
+    # image_vector と同じ: 輝度の画素を float にして正規化する
+    return _normalize([float(value) for value in pixels])
 
 
 def name_region(box, crop, width: int, height: int):
@@ -505,12 +652,22 @@ class NameReview:
     """1本の動画に対する名前確認データ（試合ごとの画像・組・名前）。"""
 
     def __init__(self, cache_root: Path, ffmpeg: Path | None, recall=None,
-                 recall_text=None, recall_visual=None, crop_dir: Path | None = None):
+                 recall_text=None, recall_visual=None, crop_dir: Path | None = None,
+                 recall_many=None):
         self.cache_root = Path(cache_root)
         self.ffmpeg = ffmpeg
         self.recall = recall
         self.recall_text = recall_text
         self.recall_visual = recall_visual
+        # recall_many: 指紋の一覧 → {指紋: 名前}（recall を 1 回の問い合わせでまとめて引く。無ければ recall を使う）
+        self.recall_many = recall_many
+        # 名前の組分け（name_groups）の結果。組分けは OCR の表記・指紋・名前画像だけで決まり、
+        # 名前の記憶には左右されない。名前を 1 件保存するたびに全動画を作り直すとき、
+        # ここが重い部分（画像の相関）なので、入力が同じなら前回の結果を使う（ファイルにも残す）。
+        self._groups_file = self.cache_root / 'name-groups.json'
+        self._groups: dict | None = None
+        self._groups_dirty = False
+        self._groups_saved_at = 0.0
         # 解析直後に切り出した名前画像（name-crops/<指紋>.png）の置き場。
         # ここに PNG があれば、元の動画が消えていても同じ人をまとめられる。
         self.crop_dir = Path(crop_dir) if crop_dir else name_crop_dir()
@@ -524,7 +681,71 @@ class NameReview:
         return folder
 
     def image_path(self, video_id: str, index: int, side: str) -> Path:
-        return self.cache_dir(video_id) / f'match_{index:03d}_{side}.png'
+        # パスを返すだけ（フォルダは作らない。以前は呼ぶたびに mkdir していた）
+        return self.cache_root / video_id / f'match_{index:03d}_{side}.png'
+
+    # ---- 組分けの記憶 ------------------------------------------------------
+    def _load_groups(self) -> dict:
+        with self._lock:
+            if self._groups is None:
+                self._groups = {}
+                try:
+                    raw = json.loads(self._groups_file.read_text(encoding='utf-8'))
+                    if isinstance(raw, dict) and raw.get('version') == GROUPS_CACHE_VERSION:
+                        self._groups = dict(raw.get('videos') or {})
+                except (OSError, json.JSONDecodeError):
+                    pass
+            return self._groups
+
+    def save_groups(self, min_interval: float = 0.0) -> None:
+        self._load_groups()
+        with self._lock:
+            if not self._groups_dirty:
+                return
+            if min_interval and time.monotonic() - self._groups_saved_at < min_interval:
+                return
+            self._groups_dirty = False
+            self._groups_saved_at = time.monotonic()
+            text = json.dumps({'version': GROUPS_CACHE_VERSION, 'videos': self._groups},
+                              ensure_ascii=False, separators=(',', ':'))
+        try:
+            self._groups_file.parent.mkdir(parents=True, exist_ok=True)
+            temp = self._groups_file.with_suffix('.tmp')
+            temp.write_text(text, encoding='utf-8')
+            os.replace(temp, self._groups_file)
+        except OSError:
+            with self._lock:
+                self._groups_dirty = True
+
+    def _grouped(self, video_id: str, rows: list[dict], vector_of) -> list[dict]:
+        """name_groups(rows, vector_of) と同じ結果。入力（表記・指紋・名前画像の更新時刻）が
+        前回と同じなら、覚えている結果を返す。"""
+        signature = []
+        for row in rows:
+            for side in ('p1', 'p2'):
+                fingerprint = str(row.get(side + 'fingerprint') or '')
+                stamp = None
+                if fingerprint:
+                    try:
+                        info = os.stat(os.path.join(os.fspath(self.crop_dir), f'{fingerprint}.png'))
+                        stamp = [info.st_mtime_ns, info.st_size]
+                    except OSError:
+                        stamp = None
+                signature.append([int(row.get('index') or 0), side, str(row.get(side) or '').strip(),
+                                  fingerprint, stamp])
+        key = hashlib.sha1(json.dumps([SAME_IMAGE_THRESHOLD, signature], ensure_ascii=False,
+                                      separators=(',', ':')).encode('utf-8')).hexdigest()
+        memo = self._load_groups()
+        with self._lock:
+            hit = memo.get(video_id)
+        if hit and hit.get('key') == key:
+            # 呼ぶ側が書き換えても覚えている分が変わらないよう、写しを返す
+            return json.loads(json.dumps(hit['entries'], ensure_ascii=False))
+        entries = name_groups(rows, vector_of)
+        with self._lock:
+            memo[video_id] = {'key': key, 'entries': json.loads(json.dumps(entries, ensure_ascii=False))}
+            self._groups_dirty = True
+        return entries
 
     # ---- 構築 -------------------------------------------------------------
     def forget(self, video_id: str) -> None:
@@ -541,6 +762,8 @@ class NameReview:
         data = self._build(video_id, manifest)
         with self._lock:
             self._built[video_id] = data
+        save_crop_pixels(min_interval=60.0)
+        self.save_groups(min_interval=60.0)
         return data
 
     def light(self, video_id: str, manifest: Path) -> dict:
@@ -554,22 +777,7 @@ class NameReview:
         except (OSError, json.JSONDecodeError) as error:
             raise ValueError(f'解析結果を読めません: {error}') from error
         base = manifest.parent
-        winners: dict[int, dict] = {}
-        for candidate in (base / 'winner-detection.json', base / 'winners.json'):
-            if not candidate.is_file():
-                continue
-            try:
-                payload = json.loads(candidate.read_text(encoding='utf-8-sig'))
-            except (OSError, json.JSONDecodeError):
-                continue
-            for entry in payload.get('matches') or []:
-                try:
-                    number = int(entry.get('match', 0))
-                except (TypeError, ValueError):
-                    continue
-                winners[number] = {'winner': str(entry.get('winner') or ''),
-                                   'winnerStatus': str(entry.get('status') or '')}
-            break
+        winners = read_winners(manifest)
         rows = []
         for row in read_match_names(manifest, root):
             extra = winners.get(int(row['index']), {})
@@ -596,22 +804,7 @@ class NameReview:
                 'p1crop': row['p1crop'], 'p2crop': row['p2crop']
             })
         # 勝敗（winner-detection.json があれば試合ごとに付ける）
-        winners: dict[int, dict] = {}
-        for candidate in (base / 'winner-detection.json', base / 'winners.json'):
-            if not candidate.is_file():
-                continue
-            try:
-                payload = json.loads(candidate.read_text(encoding='utf-8-sig'))
-            except (OSError, json.JSONDecodeError):
-                continue
-            for entry in payload.get('matches') or []:
-                try:
-                    number = int(entry.get('match', 0))
-                except (TypeError, ValueError):
-                    continue
-                winners[number] = {'winner': str(entry.get('winner') or ''),
-                                   'winnerStatus': str(entry.get('status') or '')}
-            break
+        winners = read_winners(manifest)
         for row in rows:
             extra = winners.get(int(row['index']), {})
             row['winner'] = extra.get('winner', '')
@@ -619,7 +812,12 @@ class NameReview:
         if not rows:
             return {'matches': [], 'source': str(source), 'warning': '試合がありません'}
 
-        self.cache_dir(video_id)
+        folder = self.cache_dir(video_id)
+        try:
+            # 試合ごとの画像があるかは、ファイルごとに調べず 1 回の一覧で見る
+            cached_images = set(os.listdir(folder))
+        except OSError:
+            cached_images = set()
         for row in rows:
             row['p1Image'] = ''
             row['p2Image'] = ''
@@ -650,14 +848,14 @@ class NameReview:
                 row[side + 'fingerprint'] = fingerprint          # まとめる用（最後に消す）
                 row[side + 'Fingerprint'] = fingerprint
                 image = self.image_path(video_id, int(row['index']), side)
-                if image.is_file():
+                if image.name in cached_images and image.is_file():
                     row[side + 'Image'] = f"/api/videos/{video_id}/name-image/{row['index']}/{side}"
                 elif fingerprint and (Path(self.crop_dir) / f'{fingerprint}.png').is_file():
                     # 動画を消した後でも、解析直後に残した名前画像を表示できる
                     row[side + 'Image'] = f'/api/name-crops/{fingerprint}.png'
 
         # 同じ人を1組にまとめる。第一キーは名前画像の指紋（P1/P2 をまたいでも同じ組）。
-        entries = name_groups(rows, vector_of)
+        entries = self._grouped(video_id, rows, vector_of)
         by_index = {int(row['index']): row for row in rows}
         for entry in entries:
             if not entry['group']:
@@ -667,23 +865,38 @@ class NameReview:
                 if row is not None:
                     row[member['side'] + 'Group'] = entry['group']
 
+        # 指紋 → 確定名は 1 回の問い合わせでまとめて引く（以前は 1 枚ごとに DB を開いていた）
+        known: dict[str, str] | None = None
+        if self.recall and self.recall_many:
+            try:
+                known = self.recall_many([row.get(side + 'Fingerprint') for row in rows
+                                          for side in ('p1', 'p2') if row.get(side + 'Fingerprint')]) or {}
+            except Exception:
+                known = None
+        text_memo: dict[str, str] = {}
         for row in rows:
             # 以前に確定した名前があれば、OCRより優先して候補にする
             for side in ('p1', 'p2'):
                 guess = ''
                 fingerprint = row.get(side + 'Fingerprint')
                 if fingerprint and self.recall:
-                    try:
-                        guess = self.recall(fingerprint) or ''
-                    except Exception:
-                        guess = ''
+                    if known is not None:
+                        guess = known.get(fingerprint) or ''
+                    else:
+                        try:
+                            guess = self.recall(fingerprint) or ''
+                        except Exception:
+                            guess = ''
                 if not guess and self.recall_text:
                     # 指紋は画素の完全一致なので配信が変わると外れる。
                     # OCRが読んだ文字が既知の名前と一致するなら、それを使う。
-                    try:
-                        guess = self.recall_text(row.get(side, '')) or ''
-                    except Exception:
-                        guess = ''
+                    text = row.get(side, '')
+                    if text not in text_memo:
+                        try:
+                            text_memo[text] = self.recall_text(text) or ''
+                        except Exception:
+                            text_memo[text] = ''
+                    guess = text_memo[text]
                 if not guess and self.recall_visual:
                     # 配信内のグルーピングと同じ「画像の類似度」で、過去の画像とも照合する。
                     vector = vector_of(fingerprint)

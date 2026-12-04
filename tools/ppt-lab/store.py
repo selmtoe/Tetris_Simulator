@@ -491,6 +491,14 @@ class Store:
         with self.connect() as db:
             rows = db.execute('SELECT tag FROM tag_links WHERE target=? ORDER BY tag', (target,)).fetchall()
         return [row['tag'] for row in rows]
+
+    def tags_by_target(self) -> dict[str, list[str]]:
+        """全対象の tags_for をまとめて 1 回で引く（{target: [tag, ...]}、並びは tags_for と同じ）。"""
+        result: dict[str, list[str]] = {}
+        with self.connect() as db:
+            for row in db.execute('SELECT target, tag FROM tag_links ORDER BY target, tag'):
+                result.setdefault(row['target'], []).append(row['tag'])
+        return result
     def materialize_tags(self, target: str, names: list[str]) -> list[str]:
         """自動で付くタグを保存する（ロックはしない＝あとで消せる）。"""
         clean = []

@@ -3261,6 +3261,9 @@
         };
         load();
 
+        // データ管理の情報は 3 つのカードで使う。1 回だけ取りに行く（以前は同じ集計を 3 回同時に頼んでいた）
+        const dataInfo = api('/api/data/info').catch(() => null);
+
         // --- 動画の保存 ---
         const storage = card('動画の保存');
         (async () => {
@@ -3278,7 +3281,7 @@
                 row.append(settingControl(item));
                 storage.append(row);
             });
-            const info = await api('/api/data/info').catch(() => null);
+            const info = await dataInfo;
             if (info) {
                 const row = node('div', null, 'ppt-setting-row');
                 row.append(node('span', '動画の合計サイズ', 'ppt-setting-label'));
@@ -3308,7 +3311,7 @@
             cache.append(row);
         };
         (async () => {
-            const info = await api('/api/data/info').catch(() => null);
+            const info = await dataInfo;
             cacheRow('名前画像', 'crops', info ? (info.cropSize / 1024).toFixed(0) + ' KB' : '—');
             cacheRow('解析キャッシュ', 'analysis', info ? (info.analysisCacheSize / 1024 / 1024).toFixed(1) + ' MB（' + info.analysisCacheCount + '件）' : '—');
         })();
@@ -3316,7 +3319,7 @@
         // --- このアプリについて ---
         const about = card('このアプリについて');
         (async () => {
-            const info = await api('/api/data/info').catch(() => null);
+            const info = await dataInfo;
             if (!info) return;
             const line = (label, value) => {
                 const row = node('div', null, 'ppt-setting-row');

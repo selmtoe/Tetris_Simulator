@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat as stat_module
 import threading
 import time
 from pathlib import Path
@@ -124,21 +126,37 @@ class Diagnostics:
 
     # ---- 1 試合 ---------------------------------------------------------------
     def _diagnose(self, manifest: Path, index: int, info: dict, winner: str) -> dict:
-        folder = manifest.parent / f'match_{index:03d}'
-        auto = folder / 'autosave' / 'latest_editing_autosave.v2.json'
-        sim = folder / 'simulator'
-        recovered = next(iter(sorted(sim.glob('*_recovered.json'))), None) if sim.is_dir() else None
+        folder = os.path.join(os.path.dirname(os.fspath(manifest)), f'match_{index:03d}')
+        auto = Path(folder, 'autosave', 'latest_editing_autosave.v2.json')
+        # simulator/ は 1 回の走査で済ませる（Windows は走査結果に更新時刻が入るので stat 不要）。
+        # 選ぶファイルは以前と同じ「名前順で最初の *_recovered.json」。
+        recovered, recovered_stamp = None, 0
+        try:
+            with os.scandir(os.path.join(folder, 'simulator')) as scan:
+                # glob と同じく大文字小文字を区別しない（Windows の Path の並びも同じ）
+                found = sorted((entry for entry in scan
+                                if entry.name.lower().endswith('_recovered.json')),
+                               key=lambda entry: entry.name.lower())
+            if found:
+                recovered = Path(found[0].path)
+                recovered_stamp = found[0].stat().st_mtime
+        except OSError:
+            recovered, recovered_stamp = None, 0
         status = str(info.get('status') or '')
         quality = info.get('quality') or {}
         out = {'index': index, 'status': status or 'complete',
                'opening': bool(info.get('opening')),
                'quality': bool(quality.get('suspicious')),
                'drift': bool(info.get('drift'))}
-        if not auto.is_file():
+        try:
+            auto_info = os.stat(auto)
+        except OSError:
+            auto_info = None
+        if auto_info is None or not stat_module.S_ISREG(auto_info.st_mode):
             out['noResult'] = True
             return out
         key = f'{auto}|{winner}'
-        stamp = [auto.stat().st_mtime, recovered.stat().st_mtime if recovered else 0]
+        stamp = [auto_info.st_mtime, recovered_stamp]
         cached = self.cache.get(key)
         if cached and cached.get('stamp') == stamp:
             out.update(cached['value'])
