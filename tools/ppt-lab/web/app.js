@@ -5138,7 +5138,8 @@
     }
 
     function renderNames() {
-        const root = node('section', null, 'lab-video-library');
+        // ppt-names-view: スマホ用の見た目（theme/mobile-names.css）をこの画面だけに当てる目印
+        const root = node('section', null, 'lab-video-library ppt-names-view');
         mainView.replaceChildren(root);
 
         const header = node('div', null, 'lab-video-library-heading');
@@ -5179,6 +5180,8 @@
         root.append(hint);
 
         state.nameGroups = new Map(groups.map(item => [item.key, item]));
+        const videoNames = groups.slice().sort((x, y) => y.rows.length - x.rows.length)
+            .map(item => item.guess || item.name);
         const grid = node('div', null, 'ppt-name-groups');
         root.append(grid);
 
@@ -5206,6 +5209,10 @@
             input.dataset.key = entry.key;
             input.type = 'text';
             input.maxLength = 40;
+            // スマホのキーボードで勝手に大文字・自動修正されないように
+            input.autocomplete = 'off';
+            input.setAttribute('autocapitalize', 'off');
+            input.spellcheck = false;
             const firstRow = entry.rows.length ? state.matches.find(row => row.index === entry.rows[0].index) : null;
             const firstSide = [...entry.sides][0] || 'p1';
             const edited = firstRow ? state.edits.get(firstRow.index) : null;
@@ -5223,6 +5230,29 @@
                 updateSummary();
             });
             card.append(input);
+            // 候補ボタン（スマホだけ表示）: 押すと入力欄にその表記が入る。片手で選べるように。
+            // この組の表記ゆれのあとに、同じ動画のほかの組の名前（試合数の多い順）を並べる
+            const candidates = node('div', null, 'ppt-name-candidates');
+            const seen = new Set();
+            [entry.guess, entry.name].concat((entry.variants || []).map(item => item.text), videoNames)
+                .forEach(text => {
+                    const value = String(text || '').trim();
+                    if (!value || seen.has(value) || seen.size >= 6) return;
+                    seen.add(value);
+                    const pick = node('button', value, 'btn-outline ppt-name-candidate');
+                    pick.type = 'button';
+                    pick.addEventListener('click', () => {
+                        input.value = value;
+                        input.dispatchEvent(new Event('input'));
+                    });
+                    candidates.append(pick);
+                });
+            // いま入力欄に入っている名前の候補を押された見た目にする
+            const markCandidate = () => candidates.querySelectorAll('button').forEach(pick =>
+                pick.setAttribute('aria-pressed', String(pick.textContent === input.value.trim())));
+            input.addEventListener('input', markCandidate);
+            markCandidate();
+            if (seen.size) card.append(candidates);
             // 組の中のほかの表記（OCR の揺れ）も参照できるようにする
             if (entry.variants && entry.variants.length > 1) {
                 const text = item => (item.text || '（OCR空）') + ' (' + item.count + ')';
@@ -5284,6 +5314,10 @@
                 const input = node('input', null, 'ppt-name-input');
                 input.type = 'text';
                 input.maxLength = 40;
+                input.autocomplete = 'off';
+                input.setAttribute('autocapitalize', 'off');
+                input.spellcheck = false;
+                input.setAttribute('aria-label', '試合 ' + row.index + ' ' + side.toUpperCase());
                 input.value = editsFor(row)[side];
                 input.addEventListener('input', () => {
                     applyName(row, side, input.value);

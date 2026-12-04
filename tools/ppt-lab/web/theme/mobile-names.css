@@ -1,1 +1,180 @@
 /* スマホ対応（names）。この画面の担当だけが書く。 */
+/* 対象: 名前確定（#names/<id>）・Diagnosis・Settings（データ管理/自分のデータ）・タグ編集ダイアログ。
+   PC の見た目は変えない（候補ボタンを隠す1行以外は、すべて幅 600px 以下の中だけ）。 */
+
+/* 候補ボタンはスマホだけ（PC は従来どおり入力欄＋表記ゆれの文字） */
+.ppt-name-candidates { display: none; }
+
+@media (max-width: 600px) {
+  /* ---- 名前確定 ------------------------------------------------------ */
+  .ppt-names-view { padding-bottom: calc(84px + env(safe-area-inset-bottom, 0px)); }
+  .ppt-names-view .lab-video-library-heading { display: block; }
+  .ppt-names-view .lab-video-library-heading .section-title {
+    font-size: 19px;
+    line-height: 1.45;
+    margin: 0 0 4px;
+    overflow-wrap: anywhere;
+  }
+  /* 「動画に戻る」「登録」は画面の下に固定（寝転んで片手でも親指が届く） */
+  .ppt-names-view .lab-video-library-heading .lab-inline-actions {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    display: flex;
+    gap: 10px;
+    margin: 0;
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+    background: var(--surface-color);
+    border-top: 1px solid var(--border-color);
+    box-shadow: 0 -4px 14px rgba(16, 40, 35, 0.10);
+  }
+  .ppt-names-view .lab-video-library-heading .lab-inline-actions .btn-outline {
+    flex: 1 1 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 48px;
+    padding: 0 12px;
+    font-size: 16px;
+  }
+  .ppt-names-view .lab-video-library-heading .lab-inline-actions button.btn-outline {
+    flex-grow: 1.6;
+    background: var(--accent-color);
+    border-color: var(--accent-color);
+    color: #fff;
+    font-weight: 700;
+  }
+  .ppt-names-view .lab-video-library-heading .lab-inline-actions button.btn-outline:disabled { opacity: .6; }
+  .ppt-names-view > .lab-video-count,
+  .ppt-names-view > .lab-help-text { margin: 4px 0; font-size: 13px; line-height: 1.6; }
+
+  .ppt-names-view .ppt-name-groups { grid-template-columns: minmax(0, 1fr); gap: 12px; margin: 10px 0 18px; }
+  .ppt-names-view .ppt-name-group { padding: 12px; gap: 10px; min-width: 0; }
+  .ppt-names-view .ppt-name-group-head { flex-wrap: wrap; }
+  /* 切り抜き画像は幅いっぱい（文字が読める大きさ） */
+  .ppt-names-view .ppt-name-image {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+    padding: 4px;
+    align-self: stretch;
+  }
+  /* 16px 未満だと iOS が入力時に拡大してしまう */
+  .ppt-names-view .ppt-name-input {
+    box-sizing: border-box;
+    min-width: 0;
+    min-height: 48px;
+    font-size: 16px;
+    padding: 10px 12px;
+  }
+  .ppt-names-view .ppt-name-candidates { display: flex; flex-wrap: wrap; gap: 8px; }
+  .ppt-names-view .ppt-name-candidate {
+    min-height: 44px;
+    max-width: 100%;
+    padding: 0 16px;
+    font-size: 15px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ppt-names-view .ppt-name-candidate[aria-pressed="true"] {
+    background: var(--accent-color);
+    border-color: var(--accent-color);
+    color: #fff;
+  }
+  .ppt-names-view .ppt-name-override {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    font-size: 15px;
+  }
+  .ppt-names-view .ppt-name-override input { width: 22px; height: 22px; margin: 0; }
+  .ppt-names-view .ppt-name-details summary { padding: 12px 0; font-size: 15px; }
+
+  /* 試合ごとの一覧: 表をやめて1試合=1枚（# と画像の下に P1/P2 の入力欄） */
+  .ppt-names-view .ppt-name-table,
+  .ppt-names-view .ppt-name-table tbody { display: block; width: 100%; }
+  .ppt-names-view .ppt-name-table thead { display: none; }
+  .ppt-names-view .ppt-name-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 6px 8px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border-color);
+  }
+  .ppt-names-view .ppt-name-table td { display: block; padding: 0; border: 0; min-width: 0; }
+  .ppt-names-view .ppt-name-table td:nth-child(1) { grid-column: 1 / -1; font-weight: 700; font-size: 13px; }
+  .ppt-names-view .ppt-name-table td:nth-child(1)::before { content: "#"; }
+  .ppt-names-view .ppt-name-table td:nth-child(2) { grid-column: 1 / -1; }
+  .ppt-names-view .ppt-name-images { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+  .ppt-names-view .ppt-name-images img { width: 100%; height: auto; min-height: 11px; image-rendering: pixelated; }
+
+  /* ---- Diagnosis ----------------------------------------------------- */
+  .lab-diag-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .lab-diag-card { min-width: 0; overflow-wrap: anywhere; }
+  .lab-diag-filters { flex-wrap: wrap; }
+  .lab-diag-filters .btn-outline { min-height: 40px; }
+  .lab-diag-row { min-width: 0; overflow-wrap: anywhere; }
+
+  /* ---- Settings: データ管理（名前の対応表は1件=1枚） ------------------ */
+  .ppt-setting-card input[type=search] {
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 44px;
+    font: inherit;
+    font-size: 16px;
+    padding: 8px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--surface-color);
+    color: var(--text-main);
+  }
+  .ppt-setting-card > .btn-outline { min-height: 44px; }
+  .ppt-setting-row > .btn-outline { min-height: 40px; }
+  .ppt-mapping-table,
+  .ppt-mapping-table tbody { display: block; width: 100%; }
+  .ppt-mapping-table thead { display: none; }
+  .ppt-mapping-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 10px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border-color);
+  }
+  .ppt-mapping-table td { display: block; padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere; }
+  .ppt-mapping-table td:nth-child(1) { grid-column: 1 / -1; }
+  .ppt-mapping-table td:nth-child(2) { font-weight: 700; }
+  .ppt-mapping-table td:nth-child(4) { grid-column: 1 / -1; font-size: 12px; color: var(--text-muted); }
+  .ppt-mapping-table td[colspan] { grid-column: 1 / -1; }
+  .ppt-mapping-table .ppt-mapping-image { width: 100%; max-width: 284px; height: auto; image-rendering: pixelated; }
+  .ppt-mapping-table .ppt-row-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
+  .ppt-mapping-table .ppt-row-actions .btn-outline { flex: 1 1 auto; min-height: 44px; }
+  .ppt-setting-row .ppt-setting-value { overflow-wrap: anywhere; min-width: 0; }
+  .ppt-publish-log { max-width: 100%; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  /* ---- タグ編集ダイアログ -------------------------------------------- */
+  #tag-dialog,
+  #player-tag-dialog,
+  #player-tag-edit-dialog { width: calc(100% - 16px); max-height: calc(100dvh - 16px); padding: 16px; }
+  #tag-dialog .ppt-tag-picker .tag { min-height: 40px; padding: 8px 14px; font-size: 14px; }
+  :is(#tag-dialog, #player-tag-dialog, #player-tag-edit-dialog) input:not([type=checkbox]) { min-height: 44px; font-size: 16px; }
+  :is(#tag-dialog, #player-tag-dialog, #player-tag-edit-dialog) .lab-inline-actions { display: flex; gap: 10px; }
+  :is(#tag-dialog, #player-tag-dialog, #player-tag-edit-dialog) .lab-inline-actions button { flex: 1 1 0; min-height: 48px; font-size: 16px; }
+  /* タグ編集の1行を2段に（上: アイコン＋名前、下: 形・色・外す） */
+  #player-tag-edit-rows { gap: 12px; }
+  #player-tag-edit-rows .ppt-tag-edit-row {
+    grid-template-columns: 22px minmax(0, 1fr) 48px auto;
+    gap: 6px 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border-color);
+  }
+  #player-tag-edit-rows .ppt-tag-edit-icon { grid-column: 1; grid-row: 1; }
+  #player-tag-edit-rows .ppt-tag-edit-name { grid-column: 2 / -1; grid-row: 1; }
+  #player-tag-edit-rows .ppt-tag-edit-shape { grid-column: 1 / 3; grid-row: 2; }
+  #player-tag-edit-rows .ppt-tag-edit-color { grid-column: 3; grid-row: 2; width: 48px; height: 44px; }
+  #player-tag-edit-rows .ppt-tag-edit-remove { grid-column: 4; grid-row: 2; min-height: 44px; padding: 0 14px; font-size: 14px; }
+  #player-tag-edit-rows :is(input[type="text"], select) { min-height: 44px; margin: 0; font-size: 16px; }
+}
