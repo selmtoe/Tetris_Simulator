@@ -731,6 +731,38 @@ flex-wrap: wrap;
         height: 24px;
         margin: 0;
     }
+    /* PPT Lab's embedded viewer: on touch screens, previous/next buttons sit
+       beside the page number (touch screens only) and a horizontal swipe on the board steps pages.
+       The buttons exist only in that mode and stay hidden for mouse users. */
+    html[data-lab-video-viewer] #viewer-container { touch-action: pan-y; }
+    #viewer-controls .lab-viewer-step {
+        display: none;
+        position: absolute;
+        top: 0;
+        width: 44px;
+        height: 42px;
+        padding: 0;
+        margin: 0;
+        border: 1px solid var(--border-color);
+        border-radius: 21px;
+        background: var(--lab-surface, var(--bg-color));
+        color: var(--font-color);
+        font-size: 24px;
+        line-height: 1;
+        cursor: pointer;
+        touch-action: manipulation;
+    }
+    #viewer-controls .lab-viewer-step[data-step="prev"] { right: calc(100% + 8px); }
+    #viewer-controls .lab-viewer-step[data-step="next"] { left: calc(100% + 8px); }
+    #viewer-controls .lab-viewer-step:disabled { opacity: .35; cursor: default; }
+    @media (pointer: coarse) {
+        html[data-lab-video-viewer] #viewer-controls .lab-viewer-step { display: block; }
+    }
+    @media (max-width: 270px) {
+        #viewer-controls .lab-viewer-step { width: 36px; }
+        #viewer-controls .lab-viewer-step[data-step="prev"] { right: calc(100% + 4px); }
+        #viewer-controls .lab-viewer-step[data-step="next"] { left: calc(100% + 4px); }
+    }
     @media (prefers-reduced-motion: reduce) {
         #viewer-controls .viewer-controls-shell,
         #viewer-controls #viewer-controls-panel { transition: none; }

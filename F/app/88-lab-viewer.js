@@ -42,6 +42,45 @@
         if (!document.getElementById('viewer-analysis-btn')) document.getElementById('viewer-ai-score-btn').textContent = '分析';
         window.TetrisWorkspace.practice = () => notify('labViewerPractice');
         for (const id of ['viewer-share-btn', 'viewer-export-btn', 'viewer-ai-score-btn', 'viewer-analysis-btn']) document.getElementById(id)?.addEventListener('click', () => notify('labViewerPause'), true);
+        // Touch screens: previous/next buttons beside the page number (shown by
+        // fumen.css only for coarse pointers) and a horizontal
+        // swipe on the board. Both go through loadPage, so the Lab video follows.
+        const step = delta => {
+            if (!fumenPages.length) return;
+            const target = Math.max(0, Math.min(fumenPages.length - 1, currentPageIndex + delta));
+            if (target !== currentPageIndex) loadPage(target);
+        };
+        const controls = document.getElementById('viewer-controls');
+        for (const [delta, label, text] of [[-1, '前の局面', '‹'], [1, '次の局面', '›']]) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'lab-viewer-step';
+            button.dataset.step = delta < 0 ? 'prev' : 'next';
+            button.setAttribute('aria-label', label);
+            button.title = label;
+            button.textContent = text;
+            button.addEventListener('click', () => step(delta));
+            controls.append(button);
+        }
+        const syncStep = () => {
+            for (const button of controls.querySelectorAll('.lab-viewer-step'))
+                button.disabled = button.dataset.step === 'prev' ? currentPageIndex <= 0 : currentPageIndex >= fumenPages.length - 1;
+        };
+        const update = updatePageControls;
+        updatePageControls = function() { const result = update.apply(this, arguments);syncStep();return result; };
+        syncStep();
+        const container = document.getElementById('viewer-container');
+        let swipe = null;
+        container.addEventListener('pointerdown', event => {
+            swipe = event.pointerType === 'mouse' || event.target.closest('#viewer-controls') ? null : {id:event.pointerId, x:event.clientX, y:event.clientY};
+        });
+        container.addEventListener('pointerup', event => {
+            if (!swipe || swipe.id !== event.pointerId) return;
+            const dx = event.clientX - swipe.x, dy = event.clientY - swipe.y;
+            swipe = null;
+            if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.5) step(dx < 0 ? 1 : -1);
+        });
+        container.addEventListener('pointercancel', () => { swipe = null; });
         new ResizeObserver(schedule).observe(document.getElementById('viewer-container'));
         new ResizeObserver(schedule).observe(document.getElementById('viewer-controls'));
         new MutationObserver(schedule).observe(document.getElementById('viewerCanvas'), {attributes:true, attributeFilter:['width','height']});
