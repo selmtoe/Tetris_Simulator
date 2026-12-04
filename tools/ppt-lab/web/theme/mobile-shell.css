@@ -1,1 +1,116 @@
-/* スマホ対応（shell）。この画面の担当だけが書く。 */
+/* スマホ用の共通の外枠（ヘッダー・ナビ・状態表示・main・共通のボタン/入力欄/ダイアログ）。
+   PC 表示は変えないので、すべて 600px 以下の幅か、指で触る端末に限る。 */
+
+@media (max-width: 600px) {
+    /* 中身がはみ出しても body ごと横に揺れないようにする（各画面の中の横スクロールは残る） */
+    html, body { overflow-x: clip; }
+
+    /* ヘッダー: ロゴとナビを 1 行に並べ、ナビは横スクロールで全項目に届くようにする */
+    header .header-inner {
+        flex-direction: row;
+        align-items: center;
+        height: auto;
+        min-height: 52px;
+        padding: 0 0 0 12px;
+        gap: 8px;
+    }
+    header .logo {
+        margin: 0;
+        font-size: 18px;
+        display: flex;
+        align-items: center;
+        min-height: 44px;
+    }
+    header .nav-wrapper {
+        flex: 1 1 auto;
+        min-width: 0;
+        width: auto;
+        flex-direction: row;
+        gap: 0;
+    }
+    header .nav-links {
+        width: 100%;
+        justify-content: flex-start;
+        gap: 0;
+        overflow-x: auto;
+        overscroll-behavior-x: contain;
+        scrollbar-width: none;
+        -webkit-overflow-scrolling: touch;
+        padding-right: 6px;
+    }
+    header .nav-links::-webkit-scrollbar { display: none; }
+    /* 右寄せは auto 余白で行う（flex-end だとはみ出したとき左端の項目に届かなくなる） */
+    header .nav-item:first-child { margin-left: auto; }
+    header .nav-item {
+        display: flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 9px;
+        font-size: 13px;
+        flex-shrink: 0;
+    }
+
+    /* 状態表示と main の左右の余白を詰める（PC 用の 32px は広すぎる） */
+    .lab-status {
+        padding: 0 12px;
+        margin: 6px auto;
+        font-size: 13px;
+        overflow-wrap: anywhere;
+    }
+    main.container {
+        padding-left: 12px;
+        padding-right: 12px;
+        margin-top: 12px;
+        margin-bottom: 48px;
+        min-width: 0;
+        min-height: 0;
+    }
+
+    /* ダイアログは画面幅いっぱい近くまで使い、縦は画面に収めて中をスクロールさせる */
+    dialog.lab-dialog,
+    .lab-dialog {
+        width: calc(100% - 16px);
+        max-width: calc(100% - 16px);
+        max-height: calc(100dvh - 24px);
+        padding: 16px;
+        box-sizing: border-box;
+        overflow: auto;
+    }
+    .lab-dialog.lab-tool-dialog {
+        width: calc(100% - 8px);
+        max-width: calc(100% - 8px);
+        padding: 10px;
+    }
+    .lab-dialog h2 { font-size: 18px; }
+
+    /* 入力欄: 幅をはみ出させず、iOS が勝手に拡大しない 16px にする */
+    main.container input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]),
+    main.container select,
+    main.container textarea,
+    .lab-dialog input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]),
+    .lab-dialog select,
+    .lab-dialog textarea {
+        max-width: 100%;
+        font-size: 16px;
+        min-height: 40px;
+        box-sizing: border-box;
+    }
+    main.container textarea,
+    .lab-dialog textarea { min-height: 80px; }
+}
+
+/* 指で触る端末では、共通のボタンを押しやすい大きさにする（見た目の大きさは幅 600px 以下だけ変える） */
+@media (max-width: 600px) and (pointer: coarse), (max-width: 600px) and (hover: none) {
+    .btn-outline,
+    .lab-primary,
+    .lab-dialog button,
+    .lab-dialog .btn-outline {
+        min-height: 40px;
+        touch-action: manipulation;
+    }
+    .lab-dialog input[type=checkbox],
+    .lab-dialog input[type=radio] {
+        width: 20px;
+        height: 20px;
+    }
+}
