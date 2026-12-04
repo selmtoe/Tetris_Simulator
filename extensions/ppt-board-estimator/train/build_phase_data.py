@@ -2,7 +2,7 @@
 
 usage: py -3.11 build_phase_data.py <video> <batch dir> <out.npz>
 """
-import glob, json, os, random, re, subprocess, sys
+import glob, io, json, os, random, re, subprocess, sys, zipfile
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -78,6 +78,10 @@ for idx, it in enumerate(items):
     for f in it[1]:
         need.setdefault(f, set()).add(it[0])
 order = sorted(need)
+# 正解を目で直すアプリ用に、各手の区間の真ん中と最後のコマの盤面画像（JPEG）も残す（<out>.frames.zip）
+IMG_K = (K // 2, K - 1)
+want_img = {(it[1][k], it[0]) for it in items for k in IMG_K}
+images = {}
 dev = 'cuda'
 net = boardcnn.load(dev)
 s = cw / 1920
@@ -120,6 +124,11 @@ while target is not None:
         for side in need[pos]:
             x0, y0, x1, y1 = rects[side]
             crop = img[y0:y1, x0:x1].permute(2, 0, 1).float()
+            if (pos, side) in want_img:
+                from PIL import Image
+                bio = io.BytesIO()
+                Image.fromarray(img[y0:y1, x0:x1].numpy()).save(bio, 'JPEG', quality=90)
+                images[(pos, side)] = bio.getvalue()
             pending.append((pos, side, crop))
         if len(pending) >= 96:
             flush()
@@ -140,4 +149,12 @@ np.savez_compressed(OUT, X=X,
                     short=np.array([it[6] == 'short' for it in keep]),
                     side=np.array([it[0] for it in keep], np.int8),
                     match=np.array([it[7] for it in keep], np.int16))
-print('saved', OUT, X.shape, flush=True)
+zpath = OUT[:-4] + '.frames.zip' if OUT.endswith('.npz') else OUT + '.frames.zip'
+with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_STORED) as z:
+    for n, it in enumerate(keep):
+        for k in IMG_K:
+            data = images.get((it[1][k], it[0]))
+            if data:
+                z.writestr(f'{n:06d}_{k}.jpg', data)
+    z.writestr('frames.json', json.dumps({'K': K, 'imageK': IMG_K, 'frames': [it[1] for it in keep], 'fps': FPS}))
+print('saved', OUT, X.shape, 'images', zpath, flush=True)

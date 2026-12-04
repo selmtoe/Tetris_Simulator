@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 ROOT="/c/Users/hirom/Documents/tetris ai"
 Y="$ROOT/tools/video-recovery-runtime/tools/yt-dlp/yt-dlp.exe"
 D=$(cygpath -w "$ROOT/tools/video-recovery-runtime/tools/deno/deno.exe")
-OUT="$ROOT/scratch/phase-data"
+OUT="${OUT:-$ROOT/scratch/phase-data}"
 mkdir -p R:/est/dl "$OUT"
 for id in "$@"; do
   if [ -f "$OUT/$id.npz" ]; then echo "skip $id"; continue; fi
