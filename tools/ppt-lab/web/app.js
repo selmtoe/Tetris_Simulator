@@ -1960,7 +1960,7 @@
         root.append(header);
 
         // 動画一覧と同じ絞り込み（検索・タグ）
-        const controls = node('div', null, 'lab-video-filters');
+        const controls = node('div', null, 'lab-video-filters ppt-tetofu-filters');
         const searchWrap = node('label', '検索');
         const search = node('input');
         search.type = 'search';
@@ -5574,7 +5574,7 @@
         io.append(exportLink, importButton, file);
         container.append(io);
 
-        const controls = node('div', null, 'lab-video-filters');
+        const controls = node('div', null, 'lab-video-filters ppt-opening-filters');
         const add = (label, key, fallback, choices) => {
             const wrap = node('label', label);
             const select = node('select');
