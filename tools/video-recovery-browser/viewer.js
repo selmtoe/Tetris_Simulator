@@ -30,7 +30,15 @@ export function addViewer(container, result) {
     label.textContent=title; canvas.width=200; canvas.height=400; canvas.setAttribute('aria-label',title);
     wrapper.append(label,canvas); boards.append(wrapper); canvases.push(canvas);
   }
-  details.append(player,slider,caption,boards);
+  // Large step buttons: a range slider alone is hard to move by one step on a phone.
+  const steps=document.createElement('div'); steps.className='steps';
+  const step=(label,delta)=>{
+    const button=document.createElement('button'); button.type='button'; button.className='secondary'; button.textContent=label;
+    button.onclick=()=>{slider.value=String(Math.max(0,Math.min(Number(slider.max),Number(slider.value)+delta)));update();};
+    steps.append(button);
+  };
+  step('◀ 前の手',-1); step('次の手 ▶',1);
+  details.append(player,slider,steps,caption,boards);
   const update=()=>{
     const labels=result.autosave.labels[player.value] || []; slider.max=String(Math.max(0,labels.length-1));
     if (!labels.length) { caption.textContent='このプレイヤーの解析結果はありません。'; canvases.forEach(c=>draw(c,'_'.repeat(400))); return; }

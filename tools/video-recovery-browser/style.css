@@ -1,2 +1,48 @@
-:root{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#dfe8f3;background:#101722;color-scheme:dark}*{box-sizing:border-box}body{margin:0}main{max-width:880px;margin:auto;padding:56px 22px 40px}.eyebrow{font-size:12px;letter-spacing:.16em;color:#83c9bf}h1{font-size:clamp(28px,5vw,43px);line-height:1.35;letter-spacing:-.03em;margin:16px 0}.intro{color:#b9c7d8;font-size:17px}.notice{padding:14px 18px;background:#302c20;border-left:3px solid #d2b870;line-height:1.8}.panel{border:1px solid #334052;border-radius:14px;background:#182231;padding:26px;margin-top:24px}h2{font-size:20px;margin:0 0 24px}label{display:block;margin:18px 0 8px;font-weight:600}input,select{font:inherit;padding:12px;width:100%;border:1px solid #526073;border-radius:7px;background:#111b29;color:#e5edf8}input[type=file]{font-size:14px}button{font:inherit;border:0;border-radius:8px;background:#83c9bf;color:#102a2b;padding:13px 24px;cursor:pointer;font-weight:700}button.secondary{background:#2a394d;color:#e0e9f5}button:disabled{opacity:.45;cursor:default}.actions{display:flex;gap:12px;margin-top:24px}.hint,footer{font-size:13px;color:#a8b8ca;line-height:1.8}.hint{margin-top:20px}progress{width:100%;height:12px;accent-color:#83c9bf}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:#b3c9df;max-height:300px;overflow:auto}a{color:#9de1d7;display:inline-block;margin:8px 18px 8px 0}details{margin:24px 0}footer{margin-top:36px}.match{border-top:1px solid #334052;padding-top:12px;margin-top:16px}#range[hidden]{display:none}:focus-visible{outline:2px solid #bdefff;outline-offset:3px}
-.boards{display:flex;gap:20px;flex-wrap:wrap}.boards canvas{max-width:100%;border:1px solid #43526a;border-radius:5px}.boards p{font-size:13px}.match select{margin-top:15px;width:min(320px,100%)}
+:root{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#dfe8f3;background:#101722;color-scheme:dark;-webkit-text-size-adjust:100%}
+*{box-sizing:border-box}body{margin:0}
+main{max-width:880px;margin:auto;padding:max(40px,env(safe-area-inset-top)) max(22px,env(safe-area-inset-right)) 40px max(22px,env(safe-area-inset-left))}
+.eyebrow{font-size:12px;letter-spacing:.16em;color:#83c9bf;margin:0}
+h1{font-size:clamp(26px,6vw,43px);line-height:1.35;letter-spacing:-.02em;margin:12px 0}
+.intro{color:#b9c7d8;font-size:16px;line-height:1.8}
+.panel{border:1px solid #334052;border-radius:14px;background:#182231;padding:24px;margin-top:20px}.panel[hidden]{display:none}
+h2{font-size:19px;margin:0 0 16px}h3{font-size:17px;margin:0 0 4px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+label{display:block;margin:16px 0 8px;font-weight:600}
+input,select{font:inherit;font-size:16px;padding:12px;width:100%;border:1px solid #526073;border-radius:7px;background:#111b29;color:#e5edf8}
+/* The native file input is kept (tests and assistive tech use it) but the label is the big tap target. */
+#file{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.file-button{display:flex;flex-direction:column;gap:4px;align-items:center;justify-content:center;min-height:96px;margin:0;padding:16px;text-align:center;
+  border:2px dashed #5b7590;border-radius:12px;background:#111b29;cursor:pointer;font-size:17px}
+.file-button small{font-weight:400;font-size:13px;color:#a8b8ca}
+.file-button:hover{border-color:#83c9bf}#file:focus-visible+.file-button{outline:2px solid #bdefff;outline-offset:3px}
+body.running .file-button{opacity:.5;pointer-events:none}
+.file-info{margin:10px 0 0;padding:10px 12px;border-radius:8px;background:#1f3040;overflow-wrap:anywhere;font-size:14px}.file-info[hidden]{display:none}
+.note{font-size:13px;line-height:1.8;color:#c8d3df;padding:12px 14px;background:#2a2a20;border-left:3px solid #d2b870;border-radius:4px;margin:16px 0}
+.options{margin:12px 0}.options summary{cursor:pointer;color:#9de1d7;padding:6px 0}
+.range{display:grid;grid-template-columns:1fr 1fr;gap:12px}.range[hidden]{display:none}
+button{font:inherit;border:0;border-radius:8px;background:#83c9bf;color:#102a2b;padding:13px 24px;cursor:pointer;font-weight:700;min-height:48px}
+button.secondary{background:#2a394d;color:#e0e9f5}button:disabled{opacity:.45;cursor:default}button[hidden]{display:none}
+.actions{display:flex;gap:12px;margin-top:20px}.actions button{flex:1 1 0}
+.hint,footer,.detail{font-size:13px;color:#a8b8ca;line-height:1.8}.hint{margin:16px 0 0}.detail{margin:6px 0;overflow-wrap:anywhere}
+.state{font-size:17px;font-weight:600;margin:0 0 10px}
+progress{width:100%;height:12px;accent-color:#83c9bf}
+.error{margin:14px 0;padding:12px 14px;border-left:3px solid #e07a7a;background:#2e1c22;border-radius:4px}.error[hidden]{display:none}
+.error p{margin:4px 0;overflow-wrap:anywhere}.error details{margin:8px 0 0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:#b3c9df;max-height:300px;overflow:auto}#capabilities:empty{display:none}
+a{color:#9de1d7}.downloads{display:flex;flex-wrap:wrap;gap:8px 18px;margin:8px 0}
+.downloads a{display:inline-flex;align-items:center;min-height:40px}
+details{margin:16px 0}summary{cursor:pointer;min-height:32px}footer{margin-top:32px}
+.match{border-top:1px solid #334052;padding-top:14px;margin-top:16px}
+.badge{font-size:12px;font-weight:600;padding:2px 8px;border-radius:99px;background:#24443f;color:#9de1d7}.badge.warn{background:#4a3a1d;color:#f0cf80}
+.names{margin:6px 0;overflow-wrap:anywhere}
+.match details summary{color:#9de1d7;font-weight:600}
+.match select{margin-top:12px;width:min(320px,100%)}
+.match input[type=range]{padding:0;border:0;margin:16px 0 8px;height:32px;accent-color:#83c9bf;background:none}
+.steps{display:flex;gap:10px}.steps button{flex:1 1 0;padding:10px}
+.boards{display:grid;grid-template-columns:repeat(2,minmax(0,200px));gap:12px}
+.boards canvas{display:block;width:100%;height:auto;border:1px solid #43526a;border-radius:5px}.boards p{font-size:13px;margin:8px 0 4px}
+:focus-visible{outline:2px solid #bdefff;outline-offset:3px}
+@media (max-width:600px){
+  main{padding-left:max(14px,env(safe-area-inset-left));padding-right:max(14px,env(safe-area-inset-right));padding-top:max(24px,env(safe-area-inset-top))}
+  .panel{padding:16px;border-radius:12px}
+  .intro{font-size:15px}
+}
