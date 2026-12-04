@@ -81,6 +81,13 @@ private:
 
 #endif
 
+#if defined(__EMSCRIPTEN__) && defined(TR_BROWSER_FULL)
+// The browser build has no second HOLD-model session (TR_QUEUE_HOLD_MODEL):
+// browser_runtime.cpp returns nullptr, so recovery.cpp keeps its default path.
+std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel();
+std::mutex& sharedQueueHoldModelMutex();
+#endif
+
 #if !defined(__EMSCRIPTEN__)
 // TR_QUEUE_HOLD_MODEL: the HOLD-slot model is loaded once per process and
 // shared (ORT Session::Run is thread-safe). Creating a CUDA session on every

@@ -1507,12 +1507,14 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
             // v87f (gate 2): a model peak belongs to the nearest run edge only, so a
             // HOLD-box flicker that splits one hold into two close edges is not
             // rewarded twice.
+#ifndef __EMSCRIPTEN__
             if (EventModel::gate() == 2) {
                 const std::size_t own = i > here ? i - here : here - i;
                 const std::size_t prev = i > before ? i - before : before - i;
                 const std::size_t next = after == SIZE_MAX ? SIZE_MAX : (i > after ? i - after : after - i);
                 if (prev < own || next < own) continue;
             }
+#endif
             best = std::max(best, eventHold[i]);
         }
         const double p = std::clamp(static_cast<double>(best), .02, .98);
@@ -4185,7 +4187,9 @@ bool collectQueuePhases(const std::filesystem::path& input, const Settings& sett
                       << " queue_preprocess_s=" << queuePreprocessSeconds
                       << " queue_inference_s=" << queueInferenceSeconds
                       << " queue_delivered_frames=" << deliveredQueueFrames
+#if defined(TR_NVDEC_DEFAULT)
                       << " queue_stride=" << nvdecQueueFrameStride
+#endif
                       << " queue_callback_frames=" << queueCallbackFrames
                       << " queue_scan_frames=" << queueScanFrames
                       << " queue_duplicate_frames=" << queueDuplicateFrames
@@ -9698,9 +9702,11 @@ bool refinePlacementOrderObservations(
             }();
             std::vector<BoardObservation> voters;
             for (const BoardObservation& sample : extraByTarget[targetIndex]) {
+#ifndef __EMSCRIPTEN__
                 if (voteFilter && firstStep > 0 &&
                     frameStatePre(sample, refinedRaw[firstStep].startSeconds, refinedRaw[firstStep].timeSeconds,
                                   refinedRaw[firstStep - 1].observed) < .5f) continue;
+#endif
                 voters.push_back(sample);
             }
             for (const BoardObservation& sample : voters) {

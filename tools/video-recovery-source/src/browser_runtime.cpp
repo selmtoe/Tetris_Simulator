@@ -3,11 +3,15 @@
 #include "onnx_model.hpp"
 #include "queue_onnx_model.hpp"
 #include "scene_detector.hpp"
+#include "scene_boundaries.hpp"
 #include "vision.hpp"
 #include "browser_ocr.hpp"
 #include <emscripten.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <map>
+#include <iomanip>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -55,6 +59,8 @@ EM_JS(void, browser_mf_conversion, (int id, int enabled), {
     Module.browserIO.readers.get(id).legacyMfColor = !!enabled;
 });
 
+// Generated from batch_runtime.hpp / range_batch_main.cpp at build time.
+#include "batch_log.inc"
 namespace {
 #include "opening_guard.inc"
 std::string lastError;
@@ -161,6 +167,8 @@ std::vector<QueueCnnPrediction> OnnxQueueModel::infer(const std::vector<float>& 
     }
     return result;
 }
+std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel() { return nullptr; }
+std::mutex& sharedQueueHoldModelMutex() { static std::mutex mutex; return mutex; }
 }
 
 namespace {
@@ -176,40 +184,50 @@ EMSCRIPTEN_KEEPALIVE const char* br_message() { return status.message.c_str(); }
 EMSCRIPTEN_KEEPALIVE int br_init(const char* inputName) {
     lastError.clear(); analyzer.reset();
     if (!tr::loadSettings("/config/tetris_recover.ini", settings, lastError)) return 0;
-    settings.onnxSamples = 3;
-    settings.beamWidth = 32;
+    // Same as the Windows batch: the ini as is, plus the forced empty opening
+    // and the opening environment every regression/production run uses
+    // (tools/regress.py engine_env). An explicit value is kept.
     settings.forceEmptyOpening = true;
+    setenv("TR_OPENING_PIECE_FLEXIBLE", "1", 0);
+    setenv("TR_OPENING_RESOLVE", "1", 0);
     analyzer = std::make_unique<tr::VideoRangeAnalyzer>(inputName, "/models/tetris.onnx", settings);
     return 1;
 }
-EMSCRIPTEN_KEEPALIVE void br_range_context(double fps, double legacy, double goExit, double goDuration) {
+// Scene boundary of one match, built like range_batch_main.cpp does from a
+// streamed tr::SceneMatchRange (frames are the scene scan's frame indices).
+EMSCRIPTEN_KEEPALIVE void br_range_context(double fps, double startFrame, double endFrame,
+                                           double goFirstFrame, double goLastFrame) {
     browserRange = {};
     browserRange.index = 1; browserRange.fps = fps;
-    browserRange.legacyStartSeconds = legacy;
-    browserRange.legacyStartFrame = static_cast<std::int64_t>(std::llround(legacy * fps));
-    browserRange.goExitSeconds = goExit; browserRange.goDurationSeconds = goDuration;
-    browserRange.goExitFrame = goExit < 0 ? -1 : static_cast<std::int64_t>(std::llround(goExit * fps));
+    browserRange.startFrame = browserRange.legacyStartFrame = static_cast<std::int64_t>(startFrame);
+    browserRange.endFrame = static_cast<std::int64_t>(endFrame);
+    browserRange.startSeconds = browserRange.legacyStartSeconds = std::round(startFrame / fps * 1e9) / 1e9;
+    browserRange.endSeconds = std::round(endFrame / fps * 1e9) / 1e9;
+    browserRange.goFirstFrame = static_cast<std::int64_t>(goFirstFrame);
+    browserRange.goLastFrame = static_cast<std::int64_t>(goLastFrame);
+    if (browserRange.goFirstFrame >= 0 && browserRange.goLastFrame >= browserRange.goFirstFrame &&
+        browserRange.goLastFrame < browserRange.endFrame) {
+        browserRange.goExitFrame = browserRange.goLastFrame + 1;
+        browserRange.goExitSeconds = static_cast<double>(browserRange.goExitFrame) / fps;
+        browserRange.goDurationSeconds = static_cast<double>(browserRange.goLastFrame - browserRange.goFirstFrame + 1) / fps;
+    }
 }
 EMSCRIPTEN_KEEPALIVE const char* br_start_decision() { return browserDecisionJson.c_str(); }
+EMSCRIPTEN_KEEPALIVE double br_start_seconds() { return browserRange.startSeconds; }
 EMSCRIPTEN_KEEPALIVE void br_diagnostics(int enabled) {
     if (enabled) setenv("TR_BROWSER_PARITY_EXPORT", "/output/parity-boards.json", 1);
     else unsetenv("TR_BROWSER_PARITY_EXPORT");
 }
-EMSCRIPTEN_KEEPALIVE int br_analyze(double start, double end, const char* inputName) {
+EMSCRIPTEN_KEEPALIVE int br_analyze(const char* inputName) {
     lastError.clear();
     if (!analyzer) { lastError = "Analyzer is not initialized"; return 0; }
-    if (!analyzer->analyze(start, end, status, recovery, lastError)) return 0;
-    browserRange.startSeconds = start; browserRange.endSeconds = end;
-    browserRange.startFrame = static_cast<std::int64_t>(std::llround(start * browserRange.fps));
-    browserStartDecision = {};
-    browserStartDecision.initialStartSeconds = browserStartDecision.finalStartSeconds = start;
-    browserStartDecision.initialRule = browserStartDecision.finalRule = usableGoExit(browserRange) ? "adaptive-go-exit" : "legacy-analysis-start";
-    browserStartDecision.initialState = browserStartDecision.finalState = inspectOpeningState(recovery, settings);
-    if (!applyBrowserOpeningGuard(*analyzer, browserRange, browserStartDecision, settings, status, recovery, lastError)) return 0;
+    recovery = {};
+    if (!browserAnalyzeRange(*analyzer, browserRange, browserStartDecision, settings, status, recovery, lastError)) return 0;
     {
         const auto& d = browserStartDecision;
         std::ostringstream out; out.precision(12);
-        out << "{\"initialStartSeconds\":" << d.initialStartSeconds << ",\"finalStartSeconds\":" << d.finalStartSeconds
+        out << "{\"mode\":\"" << d.mode << "\",\"initialStartSeconds\":" << d.initialStartSeconds
+            << ",\"finalStartSeconds\":" << d.finalStartSeconds
             << ",\"initialRule\":\"" << d.initialRule << "\",\"finalRule\":\"" << d.finalRule
             << "\",\"guardSearched\":" << (d.guardSearched ? "true" : "false")
             << ",\"guardReanalyzed\":" << (d.guardReanalyzed ? "true" : "false")
@@ -219,25 +237,32 @@ EMSCRIPTEN_KEEPALIVE int br_analyze(double start, double end, const char* inputN
     }
     status.setMessage("Reading player names");
     tr::browserRecognizeNames(inputName, browserRange.startSeconds, settings, recovery);
-    if (!tr::writeRecoveryAutosave(inputName, "/output/autosave.json", recovery, lastError)) return 0;
+    // Same outcome rules as range_batch_main.cpp::analyzeRange.
     int unresolvedPlayer = 0;
     std::size_t unresolvedPhase = 0;
+    bool needsCorrection = tr::firstRecoveryUnresolved(recovery, unresolvedPlayer, unresolvedPhase);
+    const auto quality = tr::evaluateRecoveryQuality(recovery.p1, recovery.p2);
+    if (needsCorrection && isLateMatchEndTolerance(recovery, unresolvedPlayer, unresolvedPhase, quality)) {
+        trimLateMatchEndTail(recovery, unresolvedPlayer, unresolvedPhase);
+        needsCorrection = false;
+    }
+    if (recovery.trajectoryRepair.timeBudgetExceeded) needsCorrection = true;
+    recovery.includeSourceVideoInTraining = false;
+    if (!tr::writeRecoveryAutosave(inputName, "/output/autosave.json", recovery, lastError)) return 0;
     // An editable incomplete match is a normal outcome, not an inference
     // failure. Preserve it and continue with the next match like the PC app.
-    if (tr::firstRecoveryUnresolved(recovery, unresolvedPlayer, unresolvedPhase)) {
+    if (needsCorrection) {
         lastError.clear();
         return 2;
     }
     return tr::writeRecoveredSimulatorLinks(inputName, "/output", settings, recovery, lastError) ? 1 : 0;
 }
 EMSCRIPTEN_KEEPALIVE void br_scene_reset() { scenePredictions.clear(); }
-EMSCRIPTEN_KEEPALIVE void br_scene_logits(const float* logits, int count) {
-    for (int i = 0; i < count; ++i) scenePredictions.push_back(classify(logits + i * 8));
-}
-EMSCRIPTEN_KEEPALIVE void br_scene_frame(const float* logits, int index) {
-    if (index < 0) return;
+EMSCRIPTEN_KEEPALIVE int br_scene_frame(const float* logits, int index, int classCount) {
+    if (index < 0 || classCount < 8 || classCount > static_cast<int>(ClassCount)) return 0;
     if (static_cast<std::size_t>(index) >= scenePredictions.size()) scenePredictions.resize(index + 1);
-    scenePredictions[index] = classify(logits);
+    scenePredictions[index] = classify(logits, static_cast<std::size_t>(classCount));
+    return 1;
 }
 EMSCRIPTEN_KEEPALIVE const char* br_scene_finish(double fps, double minimum) {
     std::vector<tr::SceneMatchRange> matches;
@@ -248,7 +273,9 @@ EMSCRIPTEN_KEEPALIVE const char* br_scene_finish(double fps, double minimum) {
         out << "{\"index\":" << m.index << ",\"start_seconds\":" << m.startSeconds
             << ",\"end_seconds\":" << m.endSeconds << ",\"start_frame\":" << m.startFrame
             << ",\"end_frame\":" << m.endFrame << ",\"start_rule\":\"" << m.startRule
-            << "\",\"end_rule\":\"" << m.endRule << "\"";
+            << "\",\"end_rule\":\"" << m.endRule << "\""
+            << ",\"ready_frame\":" << m.readyFrame << ",\"go_first_frame\":" << m.goFirstFrame
+            << ",\"go_last_frame\":" << m.goLastFrame;
         const double goExit = static_cast<double>(m.goLastFrame + 1) / fps;
         const double goDuration = static_cast<double>(m.goLastFrame - m.goFirstFrame + 1) / fps;
         // Same default start policy as range_batch_main.cpp::usableGoExit.

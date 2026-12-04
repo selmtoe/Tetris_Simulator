@@ -1,0 +1,8 @@
+# Build outputs, pinned npm packages and copied models/config (rebuilt by
+# tools/video-recovery-source/build-browser.py). Large binaries stay out of git.
+runtime/
+vendor/
+models/
+config/
+ocr/
+__pycache__/

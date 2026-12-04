@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>配信解析 · ブラウザ版</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<p class="eyebrow">TETRIS STUDY / LOCAL ANALYSIS</p>
+<h1>この端末で、配信を解析。</h1>
+<p class="intro">動画は端末の中で処理します。サーバーへの送信はありません。</p>
+<p class="notice">解析後は盤面と置き方を確認してください。保存した結果は、PC版でも開いて確認・修正できます。</p>
+<section class="panel"><h2>動画と処理方法</h2>
+<label for="file">MP4 / MOV 動画</label><input id="file" type="file" accept="video/mp4,video/quicktime,.mp4,.mov">
+<label for="provider">計算に使うもの</label><select id="provider">
+<option value="auto">自動選択（GPUが使える場合はGPU）</option><option value="webgpu">GPUを使う</option><option value="wasm">CPUを使う</option></select>
+<label for="mode">解析する範囲</label><select id="mode"><option value="stream">配信全体から試合を探す</option><option value="range">開始・終了を指定する</option><option value="detect">試合の区間検出だけを試す</option></select>
+<div id="range" hidden><label for="start">開始（秒）</label><input id="start" type="number" min="0" step="0.01" value="0"><label for="end">終了（秒）</label><input id="end" type="number" min="0.01" step="0.01" value="30"></div>
+<p class="hint">スマホ・タブレットでは、解析中はこの画面を開いたままにしてください。まず短い試合で動作と時間を確認できます。</p>
+<div class="actions"><button id="run">解析を始める</button><button id="stop" class="secondary" disabled>中止</button></div>
+</section>
+<section class="panel" aria-live="polite"><h2 id="state">動画を選んでください</h2><progress id="progress" max="100" value="0"></progress><p id="detail"></p><p id="elapsed"></p><pre id="capabilities"></pre><div id="results"></div><div id="report"></div></section>
+<details><summary>処理の記録</summary><pre id="log"></pre></details>
+<footer>WindowsのPC版はこれまでの速度で使えます。こちらはブラウザ内で独立して解析します。</footer>
+</main><script type="module" src="app.js"></script></body></html>
