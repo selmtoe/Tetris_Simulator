@@ -90,3 +90,14 @@
 - 試験クリップを本番と同じラッパーで解析し、v6 の読み込みと試合の完了を確認。
 - 残り: zebCVQwyhdk #16 は v6 を入れると火力が合わなくなる（読み取りなしの v92i では正常）。原因はまだ調べていない。
 - 戻すとき: models/phase_reader_v6.onnx を消せば読み取りなし、exe は frozen/engines/d841732db6c1_tetrace-v1.0-ppt-v81.exe を bin に戻す。
+
+## v7 (no active/HOLD inputs), 2026-12-05
+
+- Trained with `TR_READER_NO_PIECES=1` on the same data as v6. Filtered held-out accuracy is slightly
+  below v6 (e.g. W4Sqy2O93fQ 6 frames 0.9693 vs 0.9730).
+- Focus suite, v92i exe + v7 vs v92i-hm9 (no reader): attack-bad 6 (new: r8NZlHTZ0-Q#4,
+  zebCVQwyhdk#16), 47 matches changed, time +68%. v6 was attack-bad 5; no reader is 4.
+- zebCVQwyhdk#16 is still broken, so the hypothesis-dependent piece input is not the whole cause:
+  the reader score still prefers the wrong HOLD order even when both orders see the same reader board.
+  Next: dump per-candidate reader scores for both orders at 32.9-34.5 s with v7.
+- Conclusion for now: no reader is best; v7 is not deployed.
