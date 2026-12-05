@@ -135,6 +135,27 @@ function Get-AuxiliaryModelIdentities {
     return @($identities)
 }
 
+function Set-EngineSettings {
+    # tools/engine-settings.json（本番とテストで共通の設定）を環境変数に入れる。
+    $settingsPath = Join-Path $PSScriptRoot 'engine-settings.json'
+    if (-not (Test-Path -LiteralPath $settingsPath)) {
+        throw "設定ファイルがありません: $settingsPath"
+    }
+    $doc = [System.IO.File]::ReadAllText($settingsPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    $modelsDir = Join-Path $PSScriptRoot 'video-recovery-runtime'
+    foreach ($prop in $doc.env.PSObject.Properties) {
+        $value = [string]$prop.Value
+        if ($value.StartsWith('models/')) {
+            $value = Join-Path $modelsDir ($value -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $value)) {
+                throw "設定 $($prop.Name) のモデルがありません: $value（frozen\models にコピーがあります）"
+            }
+        }
+        Set-Item -Path "Env:$($prop.Name)" -Value $value
+    }
+    return [string]$doc.version
+}
+
 function Get-InferenceEnvironment {
     $values = [ordered]@{}
     foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'TR_*' } |
@@ -801,24 +822,15 @@ try {
         $env:TR_BATCH_WORKER_VRAM_MB = '1400'
         $env:TR_BATCH_VRAM_RESERVE_MB = '512'
         $env:TR_BATCH_RELEASE_DELAY_SECONDS = '5'
-        # Tetrace-V1.0-PPT（エンジン v74c）の検証条件。毎フレーム走査と開幕の読み直しを有効にする。
-        $env:TR_NVDEC_QUEUE_FRAME_STRIDE = '1'
-        $env:TR_OPENING_PIECE_FLEXIBLE = '1'
-        $env:TR_OPENING_RESOLVE = '1'
-        # 区間読み取りモデル v6（v92i エンジンと組み合わせて検証済み、2026-12-05）。
-        # ファイルが無ければ使わない（エンジンは読み取り無しで動く）。
-        # v7（落下/HOLDミノを入力しない版）が置かれていればそちらを優先する。
-        $phaseReader = Join-Path $PSScriptRoot 'video-recovery-runtime\models\phase_reader_v7.onnx'
-        if (-not (Test-Path -LiteralPath $phaseReader)) {
-            $phaseReader = Join-Path $PSScriptRoot 'video-recovery-runtime\models\phase_reader_v6.onnx'
+        # 結果を変える設定は tools/engine-settings.json の 1 か所だけに書く（2026-12-06）。
+        # テスト（tools/regress.py）も同じファイルを読むので、本番とテストの設定がずれない。
+        # 中身は 802 試合で確かめた v92i-hm9 の設定（盤面状態モデル、HOLD モデル、ビーム HOLD など）。
+        # models/ で始まる値は video-recovery-runtime\models\ のファイル。
+        foreach ($name in @('TR_PHASE_READER_MODEL', 'TR_PHASE_READER_WEIGHT')) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
         }
-        if (Test-Path -LiteralPath $phaseReader) {
-            $env:TR_PHASE_READER_MODEL = $phaseReader
-            $env:TR_PHASE_READER_WEIGHT = '1'
-        } else {
-            Remove-Item Env:TR_PHASE_READER_MODEL -ErrorAction SilentlyContinue
-            Remove-Item Env:TR_PHASE_READER_WEIGHT -ErrorAction SilentlyContinue
-        }
+        $engineSettingsVersion = Set-EngineSettings
+        Write-Host "解析の設定: $engineSettingsVersion（tools/engine-settings.json）"
         & $batch $source --detect $output $sceneModel $boardModel $settings 2>&1 |
             ForEach-Object {
                 $line = [string]$_
