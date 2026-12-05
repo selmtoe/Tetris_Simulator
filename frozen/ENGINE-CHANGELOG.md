@@ -671,7 +671,7 @@ egress.py run --label v55-hold-unclear --env TR_HOLD_UNCLEAR_NOT_EVIDENCE=1 --no
   oversubscribe the 8 GB card and CUDA thrashes. Earlier "slow engine" wall times were mostly this, plus repair loops
   that v6 removes.
 - tools/regress.py now sets TR_BATCH_WORKERS=2 by default. Production script tools/run-ppt-stream-analysis.ps1 still sets
-  TR_BATCH_WORKERS=3 / VRAM 1400 -> change pending the owner's decision.
+  TR_BATCH_WORKERS=3 / VRAM 1400 -> changed to 2 workers on 2026-12-06.
 
 ## 2026-11-12 match 5 (v6 combo) root cause, video-confirmed
 - P1, phase 34 (match-relative 19.28 s): NEXT read clearly as TLIJO and active T (0.17 s, fast drop), but the decoded

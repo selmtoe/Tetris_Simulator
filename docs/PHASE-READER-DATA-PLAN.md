@@ -148,4 +148,4 @@
   (run-ppt-stream-analysis.ps1) and tools/regress.py both read it. s1 = the v92i-hm9 flags, no reader.
 - Partial labhalf-s1-v6 (stopped at 15/19 groups, 580 matches): fixable attack errors s1+v6 0,
   hm9 0, rd-v5-b 1 (r8NZ#4); 224 matches differ from hm9; time 5,575 s vs 6,319 s (within run-to-run noise).
-- Production runs 3 workers; the flags were measured with 2. Watch the first PPT Lab analyses for VRAM trouble.
+- Production now runs 2 workers like regress.py (2026-11-12: 2 workers 402 s vs 3 workers 1,476-2,418 s on main56).

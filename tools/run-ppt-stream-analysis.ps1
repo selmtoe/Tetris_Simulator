@@ -811,9 +811,10 @@ try {
         # Windows PowerShell 5 wraps native stderr lines as ErrorRecord objects.
         # Keep consuming them so the real native exit code and saved log remain available.
         $ErrorActionPreference = 'Continue'
-        # 8GB GPU で 3 ワーカーを常時動かすための予算（実測の最適点）
+        # 同時に解析するのは 2 試合。2026-11-12 の実測で、56 試合が 2 並列 402 秒、3 並列 1,476〜2,418 秒
+        # （結果は同じ）。3 並列は 1 試合あたり実際 2.5〜3GB 使い、8GB の GPU からあふれて極端に遅くなる。
         if ($ForceCpu) { $env:TR_BATCH_CPU_MODE = '1' }
-        $env:TR_BATCH_WORKERS = '3'
+        $env:TR_BATCH_WORKERS = '2'
         $env:TR_BOARD_WORKERS = '2'
         $env:TR_BATCH_WORKER_RAM_MB = '1536'
         $env:TR_BATCH_RAM_RESERVE_MB = '2048'
