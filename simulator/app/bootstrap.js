@@ -381,8 +381,15 @@ document.getElementById('copy-link-btn').addEventListener('click', () => {
             }
 
             let data;
+            let pageNumber = null;
 
                 if (text.startsWith('http') && text.includes('#')) {
+                // A replay link names its position with ?page=N (1-based), as
+                // when the same link is opened directly.
+                try {
+                    const page = Number.parseInt(new URL(text).searchParams.get(REPLAY_PAGE_PARAM), 10);
+                    if (Number.isInteger(page) && page > 0) pageNumber = page;
+                } catch { /* not a URL: import without a page */ }
                 const base64Data = text.substring(text.indexOf('#') + 1);
                 const binaryString = atob(base64Data);
                 const bytes = Uint8Array.from(binaryString, c => c.charCodeAt(0));
@@ -392,7 +399,7 @@ document.getElementById('copy-link-btn').addEventListener('click', () => {
                 data = JSON.parse(text);
             }
             
-            if(applyGameState(data)) {
+            if(applyGameState(data, pageNumber)) {
                  alert('クリップボードから盤面を読み込みました。');
                  document.getElementById('share-modal').style.display = 'none';
             }
@@ -906,8 +913,13 @@ e.preventDefault();
         const label = ime ? physical : e.key === ' ' ? 'Space' : e.key;
         bindKey({ type: 'key', value: (ime ? physical : e.key).toLowerCase(), label, ...(ime ? { code: e.code } : {}) });
     }, true);
+    // e.key can change between keydown and keyup (Shift pressed or released
+    // while '/' or '1' is held gives '?' / '!'), so remember which key value
+    // each physical key set and clear that one on keyup.
+    const heldKeyByCode = {};
     document.addEventListener('keydown', e => {
         if (gameState === 'PLAYING' && !playerInputSuspended()) {
+            if (e.code) heldKeyByCode[e.code] = e.key.toLowerCase();
             players.forEach(p => {
                 if (p.isAi) return;
                 p.keys[e.key.toLowerCase()] = true;
@@ -923,8 +935,20 @@ e.preventDefault();
         }
     });
     document.addEventListener('keyup', e => {
-        players.forEach(p => { p.keys[e.key.toLowerCase()] = false; p.keys['code:' + e.code] = false; });
+        const held = heldKeyByCode[e.code];
+        delete heldKeyByCode[e.code];
+        players.forEach(p => {
+            p.keys[e.key.toLowerCase()] = false; p.keys['code:' + e.code] = false;
+            if (held) p.keys[held] = false;
+        });
     }, true);
+    // A key released while another window/tab has focus never sends keyup, so
+    // DAS/soft drop kept running after Alt+Tab.  (workspace.js did this only
+    // inside the Hub iframe.)
+    window.addEventListener('blur', () => {
+        for (const code of Object.keys(heldKeyByCode)) delete heldKeyByCode[code];
+        players.forEach(p => { p.keys = {}; });
+    });
 
     if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('./sw.js')

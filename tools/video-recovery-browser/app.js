@@ -75,7 +75,7 @@ async function start(request) {
   sourceName = file.name; matchCount = 0; rangeCount = 0;
   $('log').textContent = ''; $('results').replaceChildren(); $('report').replaceChildren(); $('capabilities').textContent = '';
   $('error').hidden = true; $('results-panel').hidden = true;
-  window.lastReport = null; window.lastError = null; window.completedMatches = [];
+  window.lastReport = null; window.lastError = null; window.completedMatches = []; window.failedMatches = [];
   $('run').disabled = true; $('stop').hidden = false; $('file').disabled = true; document.body.classList.add('running');
   $('state').textContent = '動画と解析エンジンを準備しています'; $('progress').value = 0; $('detail').textContent = '';
   $('status-panel').scrollIntoView({behavior: 'smooth', block: 'start'});
@@ -120,10 +120,25 @@ async function start(request) {
       row.append(links);
       addViewer(row, r);
       $('results').append(row);
+    } else if (data.type === 'match-failed') {
+      // This match failed; the worker goes on with the remaining ones.
+      const f = data.failure; window.failedMatches.push(f); matchCount++; tick();
+      $('results-panel').hidden = false;
+      const row = document.createElement('article'); row.className = 'match';
+      const title = document.createElement('h3'); title.textContent = `試合 ${f.index}`;
+      const badge = document.createElement('span'); badge.className = 'badge warn'; badge.textContent = '解析できませんでした';
+      title.append(badge);
+      const meta = document.createElement('p'); meta.className = 'detail';
+      const first = String(f.error || '').split('\n')[0].replace(/^(Uncaught )?(Error|TypeError|RangeError): /, '');
+      meta.textContent = `動画 ${clock((Number(f.range?.start_seconds) || 0) * 1000)}〜 · ${first || '原因が分かりませんでした'}`;
+      const more = document.createElement('details'), summary = document.createElement('summary'), pre = document.createElement('pre');
+      summary.textContent = '詳しい情報'; pre.textContent = String(f.error || ''); more.append(summary, pre);
+      row.append(title, meta, more); $('results').append(row);
     } else if (data.type === 'complete') {
       window.lastReport = data.report; $('state').textContent = '解析が終わりました'; $('progress').value = 100;
-      $('detail').textContent = data.report.results.length
-        ? `${data.report.results.length} 試合 / 合計 ${clock(data.report.elapsedMs)}`
+      const failed = data.report.failures?.length || 0;
+      $('detail').textContent = data.report.results.length || failed
+        ? `${data.report.results.length} 試合${failed ? `（ほかに解析できなかった試合 ${failed}）` : ''} / 合計 ${clock(data.report.elapsedMs)}`
         : '試合が見つかりませんでした。テトリス対戦の画面が映っている動画か確かめてください。';
       $('results-panel').hidden = false;
       download($('report'), '時間・環境・解析結果の記録を保存', `${stem()}.browser-analysis-report.json`, data.report); finish();
@@ -147,6 +162,7 @@ $('stop').onclick = () => {
 // the ordinary input and executes the exact same UI/worker path.
 window.startAnalysis = start;
 window.completedMatches = [];
+window.failedMatches = [];
 document.addEventListener('visibilitychange', () => {
   // The browser drops the wake lock when the page is hidden; take it again.
   if (running && document.visibilityState === 'visible') keepAwake();

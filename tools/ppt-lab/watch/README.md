@@ -16,7 +16,7 @@ PPT Lab に登録済みの配信者の YouTube チャンネルを巡回し、新
 3. **答え**: HTTP 窓口 `POST /answer` か `python watch.py answer <ID> yes|no`
 4. **解析**: 「する」の動画を古い順に 1 本ずつ `POST /api/videos` で登録する。次のときは待つ:
    GPU-HOLD がある／PPT Lab が止まっている／PPT Lab が別の解析中。
-   終わったら（needs-names）「解析が終わったよ。名前の確認待ち」を通知する。失敗も通知する
+   終わったら（needs-names）「解析が終わったよ。名前の確認待ち」を通知する（kind は `needs-names`）。失敗も通知する
 
 ## 起動
 
@@ -43,7 +43,8 @@ python tools\ppt-lab\watch\watch.py all     # 窓口＋巡回を常駐（ログ�
  "createdAt": "2026-12-04 08:47:26", "answers": ["yes", "no"]}
 ```
 
-`kind` は `ask`（質問）／`done`（解析完了・名前確認待ち）／`failed`（失敗）の 3 種類。
+`kind` は `ask`（質問）／`needs-names`（解析完了・名前確認待ち）／`done`（名前まで確定済み）／`failed`（失敗）の 4 種類。
+解析が終わった動画は `needs-names` のまま見守り、PPT Lab で名前を確定（動画が ready）したときだけ状態を `done` にする。
 
 ## 設定
 

@@ -387,6 +387,17 @@ class Store:
                 db.execute('UPDATE videos SET manifest=? WHERE id=?', (manifest, identifier))
             db.execute('UPDATE videos SET status=? WHERE id=?', (status, identifier))
 
+    def queue_video_if_idle(self, identifier: str) -> bool:
+        """解析待ち・解析中でなければ queued にする（確認と書き換えを1つの UPDATE で行う）。
+
+        「確認してから書き換える」を別々にすると、再解析ボタンの連打や2つの画面から
+        同時に押したとき、両方が確認を通って同じ動画の解析が2本積まれる。
+        """
+        with self.connect() as db:
+            cursor = db.execute("UPDATE videos SET status='queued' WHERE id=? "
+                                "AND status NOT IN ('queued','analyzing')", (identifier,))
+            return bool(cursor.rowcount)
+
     def video(self, identifier: str) -> dict | None:
         with self.connect() as db:
             row = db.execute('SELECT * FROM videos WHERE id=?', (identifier,)).fetchone()

@@ -5,8 +5,17 @@ function setupEditors() { ['p1', 'p2'].forEach(setupPlayerEditor);
 }
 
 
+// Skin changes call this again to rebuild the skin-dependent icons and
+// palette.  The board and the button/canvas listeners belong to the first call
+// only: re-running them erased the edited board and stacked duplicate
+// listeners (DEL removed two pieces, AUTO drawing painted then erased a cell).
+const wiredPlayerEditors = new Set();
 function setupPlayerEditor(playerId) {
-    editorData[playerId].board = Array.from({ length: BOARD_HEIGHT }, () => Array(BOARD_WIDTH).fill(null));
+    const firstSetup = !wiredPlayerEditors.has(playerId);
+    wiredPlayerEditors.add(playerId);
+    if (firstSetup || !editorData[playerId].board) {
+        editorData[playerId].board = Array.from({ length: BOARD_HEIGHT }, () => Array(BOARD_WIDTH).fill(null));
+    }
     const nextIcons = document.getElementById(`${playerId}-next-icons`);
     nextIcons.innerHTML = '';
     Object.keys(TETROMINOS).forEach(key => {
@@ -69,6 +78,7 @@ endIcon.addEventListener('click', () => {
     });
     nextIcons.appendChild(endIcon);
     
+    if (firstSetup) {
      document.getElementById(`${playerId}-next-delete-left`).addEventListener('click', () => {
         const data = editorData[playerId];
         const index = data.nextInsertionIndex;
@@ -92,6 +102,7 @@ endIcon.addEventListener('click', () => {
         editorData[playerId].nextInsertionIndex = 0;
         updateNextQueueDisplay(playerId);
     });
+    }
     const palette = document.getElementById(`${playerId}-palette`);
     palette.innerHTML = '';
 
@@ -128,6 +139,7 @@ palette.appendChild(autoSwatch);
 const canvas = document.getElementById(`field-editor-canvas-${playerId}`);
     
     canvas.width = BOARD_WIDTH * EDITOR_BLOCK_SIZE; canvas.height = BOARD_VISIBLE_HEIGHT * EDITOR_BLOCK_SIZE;
+    if (!firstSetup) { drawEditorField(playerId); return; }
     let isDrawing = false;
 let isEraserMode = false;
 

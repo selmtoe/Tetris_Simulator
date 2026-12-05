@@ -823,10 +823,12 @@
 
     function playerNames(match) {
         const wrap = node('span', null, 'lab-match-players');
-        const names = [shownName(match, 'p1'), shownName(match, 'p2')].filter(Boolean);
-        names.forEach((name, index) => {
+        // 名前の読めなかった側を飛ばしても、王冠は勝った側の名前に付ける
+        // （以前は詰めた並び順で判定し、P1 が空だと P2 の名前に P1 の王冠が付いていた）
+        const names = ['p1', 'p2'].map(side => [side, shownName(match, side)]).filter(([, name]) => name);
+        names.forEach(([side, name], index) => {
             if (index) wrap.append(document.createTextNode(' / '));
-            if (match.winner === (index === 0 ? 'p1' : 'p2')) {
+            if (match.winner === side) {
                 wrap.append(crownMark(match.winnerStatus !== 'ok'));
             }
             wrap.append(document.createTextNode(name));
@@ -1034,8 +1036,8 @@
         if (!want) return true;
         if (want === 'draw') return row.winner === 'draw';
         if (!player) return true;
-        const names = [shownName(row, 'p1'), shownName(row, 'p2')].filter(Boolean);
-        const side = names[0] === player ? 'p1' : names[1] === player ? 'p2' : '';
+        // 空の名前を詰めずに左右で判定する（P1 が空だと P2 の勝敗が逆に数えられていた）
+        const side = shownName(row, 'p1') === player ? 'p1' : shownName(row, 'p2') === player ? 'p2' : '';
         if (!side) return false;
         if (want === 'review') return !row.winner || row.winnerStatus !== 'ok';
         if (row.winner === 'draw') return false;
@@ -1107,11 +1109,11 @@
         const link = node('a', null, 'card-title-action');
         link.href = '#video/' + video.id;
         link.append(document.createTextNode('試合 ' + row.index + ' · '));
-        const names = [shownName(row, 'p1'), shownName(row, 'p2')].filter(Boolean);
+        const names = ['p1', 'p2'].map(side => [side, shownName(row, side)]).filter(([, name]) => name);
         if (!names.length) link.append(document.createTextNode('プレイヤー未登録'));
-        names.forEach((name, index) => {
+        names.forEach(([side, name], index) => {
             if (index) link.append(document.createTextNode(' / '));
-            if (row.winner === (index === 0 ? 'p1' : 'p2')) {
+            if (row.winner === side) {
                 link.append(crownMark(row.winnerStatus !== 'ok'));
             }
             link.append(document.createTextNode(name));
@@ -3151,6 +3153,9 @@
                 else if (state.ok === false) toast('同期に失敗しました：' + state.message);
             } catch (error) {
                 publishStatus.textContent = error.message;
+                // 通信が一瞬切れただけで（スマホ・Tailscale）見張りをやめると、
+                // 「同期中…」のまま固まる。画面にいる間は間隔をあけて聞き直す
+                setTimeout(pollPublish, 5000);
             }
         };
         publishButton.addEventListener('click', async () => {
@@ -4418,9 +4423,20 @@
         // 読み込むまでの間、前の試合のページで同期しないように空にしておく
         state.pages = [];
         const videoId = state.videoId;
-        const urls = await replayUrls(row.index);
-        // 読み込んでいる間に別の動画へ移っていたら、そちらの表示を壊さない
-        if (state.videoId !== videoId) return;
+        let urls;
+        try {
+            urls = await replayUrls(row.index);
+        } catch (error) {
+            // 読み込みに失敗したら「読み込んでいます…」のまま止めず、理由を出す
+            if (state.videoId === videoId && state.currentMatch === row) {
+                viewer.dataset.status = 'failed';
+                setViewerNotice((error && error.message) || 'リプレイを読み込めませんでした');
+            }
+            throw error;
+        }
+        // 読み込んでいる間に別の動画・別の試合へ移っていたら、そちらの表示を壊さない
+        // （前の試合の遅い応答が、後から選んだ試合の盤面・リンクを上書きしていた）
+        if (state.videoId !== videoId || state.currentMatch !== row) return;
         state.currentUrls = urls;
         state.pages = urls.pages || [];
         state.pageIndex = -1;
@@ -4498,7 +4514,16 @@
                     await loadTags();
                 }
                 await loadTetofu();
-                if (kind === 'match' && state.view === 'video') renderVideoDetail();
+                if (kind === 'match' && state.view === 'video') {
+                    // 描き直しても、いま見ていた試合・時刻のまま続ける
+                    // （これが無いと先頭の試合へ戻り、動画もその頭から再生し直していた）
+                    if (state.currentMatch === row) {
+                        state.pendingMatch = row.index;
+                        const now = videoTime();
+                        if (Number.isFinite(now)) state.pendingSeek = now;
+                    }
+                    renderVideoDetail();
+                }
                 notify(label + note + ' をテト譜に保存しました。');
             };
             // 設定「保存時にタグ選択を出す」がオフなら、タグなしでそのまま保存する
@@ -4777,7 +4802,7 @@
                         && (!segment || segment.videoId !== state.videoId || segment.matchIndex !== row.index)) {
                         stopFeature();
                     }
-                    showMatch(row);
+                    showMatch(row).catch(() => {});
                 });
                 railList.append(item);
             });
@@ -4955,7 +4980,7 @@
             const activeRow = railList.querySelector('.lab-match-row.active');
             if (activeRow) activeRow.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
             stopFeature();
-            showMatch(target);
+            showMatch(target).catch(() => {});
         };
         prev.addEventListener('click', () => step(-1));
         next.addEventListener('click', () => step(1));
@@ -5047,15 +5072,18 @@
 
     async function loadMatches(videoId) {
         const body = await api('/api/videos/' + videoId + '/matches');
+        // 応答を待つ間に別の動画へ移っていたら、そちらの試合一覧を上書きしない
+        if (state.videoId !== videoId) return;
         state.matches = Array.isArray(body.matches) ? body.matches : [];
         state.matchGroups = Array.isArray(body.groups) ? body.groups : [];
         state.warning = body.warning || '';
         // 試合ごとの診断（手元の PPT Lab だけ）。取れなくても一覧はそのまま出す
-        state.diagByIndex = new Map();
+        const diagByIndex = new Map();
+        state.diagByIndex = diagByIndex;
         if (window.PPT_STATIC !== true) {
             try {
                 const diag = await api('/api/diagnostics/' + videoId);
-                (diag.matches || []).forEach(item => state.diagByIndex.set(Number(item.index), item));
+                (diag.matches || []).forEach(item => diagByIndex.set(Number(item.index), item));
             } catch (error) { /* 診断が無くても続ける */ }
         }
     }
@@ -6033,7 +6061,10 @@
         return ['videos', 'tetofu', 'tags', 'names', 'video', 'settings', 'diagnosis'].includes(name) ? name : 'videos';
     }
 
+    let routeSeq = 0;
     async function route() {
+        // 読み込み中に次の画面へ移ったら、古い読み込みの結果で描き直さない
+        const seq = ++routeSeq;
         state.view = viewFromHash();
         if (hashParts()[1] === 'matches') state.mode = 'matches';
         if (hashParts()[1] === 'videos') state.mode = 'videos';
@@ -6118,8 +6149,10 @@
             }
             else await loadVideos();
         } catch (error) {
+            if (seq !== routeSeq) return;
             toast(error.message);
         }
+        if (seq !== routeSeq) return;
         render();
     }
 

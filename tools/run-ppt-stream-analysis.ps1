@@ -807,7 +807,11 @@ try {
         $env:TR_OPENING_RESOLVE = '1'
         # 区間読み取りモデル v6（v92i エンジンと組み合わせて検証済み、2026-12-05）。
         # ファイルが無ければ使わない（エンジンは読み取り無しで動く）。
-        $phaseReader = Join-Path $PSScriptRoot 'video-recovery-runtime\models\phase_reader_v6.onnx'
+        # v7（落下/HOLDミノを入力しない版）が置かれていればそちらを優先する。
+        $phaseReader = Join-Path $PSScriptRoot 'video-recovery-runtime\models\phase_reader_v7.onnx'
+        if (-not (Test-Path -LiteralPath $phaseReader)) {
+            $phaseReader = Join-Path $PSScriptRoot 'video-recovery-runtime\models\phase_reader_v6.onnx'
+        }
         if (Test-Path -LiteralPath $phaseReader) {
             $env:TR_PHASE_READER_MODEL = $phaseReader
             $env:TR_PHASE_READER_WEIGHT = '1'

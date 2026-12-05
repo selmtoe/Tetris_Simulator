@@ -1443,18 +1443,39 @@ def upload_date_from_html(html: str) -> str:
         return value[:10]
 
 
+# 動画ページを見に行った時刻（YouTube ID → time.time()）。取れなかった動画（非公開・削除・
+# チャンネル名が読めない）を、一覧の再読み込み（解析中は 2 秒ごと）のたびに取りに行かないよう、
+# 同じ動画は UPLOAD_DATE_RETRY_SECONDS あけてから再試行する。
+_UPLOAD_DATE_TRIED: dict[str, float] = {}
+UPLOAD_DATE_RETRY_SECONDS = 6 * 3600
+_UPLOAD_DATE_GUARD = threading.Lock()
+
+
+def _upload_date_due(video: dict) -> bool:
+    """日付かチャンネル名が欠けていて、いま取りに行ってよい YouTube の動画か。"""
+    if video.get('uploadDate') and video.get('channel'):
+        return False
+    youtube = youtube_id_of(video.get('source') or '')
+    if not youtube:
+        return False                  # 手元の録画は取りに行く先が無い
+    tried = _UPLOAD_DATE_TRIED.get(youtube)
+    return tried is None or time.time() - tried >= UPLOAD_DATE_RETRY_SECONDS
+
+
 def fill_upload_dates() -> None:
-    """日付の無い YouTube の動画について、裏で日付を取ってくる（1本ずつ・失敗は次回に回す）。"""
-    if STORE is None or UPLOAD_DATE_RUNNING[0]:
+    """日付の無い YouTube の動画について、裏で日付を取ってくる（1本ずつ・失敗は時間をあけて再試行）。"""
+    if STORE is None:
         return
-    UPLOAD_DATE_RUNNING[0] = True
+    with _UPLOAD_DATE_GUARD:
+        if UPLOAD_DATE_RUNNING[0]:
+            return
+        UPLOAD_DATE_RUNNING[0] = True
     try:
         for video in STORE.videos():
-            if video.get('uploadDate') and video.get('channel'):
+            if not _upload_date_due(video):
                 continue
             youtube = youtube_id_of(video.get('source') or '')
-            if not youtube:
-                continue
+            _UPLOAD_DATE_TRIED[youtube] = time.time()
             try:
                 date, channel = fetch_video_meta(youtube)
             except Exception:
@@ -1472,6 +1493,11 @@ def fill_upload_dates() -> None:
 def schedule_upload_dates() -> None:
     if not UPLOAD_DATE_RUNNING[0]:
         threading.Thread(target=fill_upload_dates, daemon=True).start()
+
+
+def upload_dates_wanted(videos: list[dict]) -> bool:
+    """一覧の中に、いま日付・チャンネル名を取りに行くべき動画があるか。"""
+    return any(video.get('status') != 'failed' and _upload_date_due(video) for video in videos)
 
 
 # プレイヤー統計の期間（YouTube に上がった日で数える）
@@ -2140,8 +2166,7 @@ class Handler(BaseHTTPRequestHandler):
                     # 再起動後はメモリのジョブが無いので、DB に残した理由を出す
                     video['error'] = STORE.last_job_message(str(video['id']))
             STORE.prune_tags()
-            if any((not video.get('uploadDate') or not video.get('channel'))
-                   and video.get('status') != 'failed' for video in videos):
+            if upload_dates_wanted(videos):
                 schedule_upload_dates()
             return self.send_json({'videos': videos})
         if path == '/api/tetofu':
@@ -2539,7 +2564,9 @@ class Handler(BaseHTTPRequestHandler):
             save_video = body.get('saveVideo')
             if save_video is None:
                 save_video = bool(STORE.settings().get('downloadVideo', True))
-            STORE.set_video_status(video_id, 'queued')
+            # 確認と queued への書き換えを1回で行う（連打で同じ動画の解析が2本積まれないように）
+            if not STORE.queue_video_if_idle(video_id):
+                raise ValueError('この動画はすでに解析待ちか解析中です')
             job_id = JOBS.start(video_id, source, bool(save_video)) if JOBS else ''
             return self.send_json({'id': video_id, 'jobId': job_id, 'status': 'queued'})
         if path.startswith('/api/videos/') and path.endswith('/title'):

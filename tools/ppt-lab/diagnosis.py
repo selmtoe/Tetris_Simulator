@@ -198,8 +198,11 @@ class Diagnostics:
         return rows
 
     def save(self) -> None:
+        # 写しを取ってから書き出す。cache をそのまま渡すと、ロックの外の json.dumps の最中に
+        # 診断中の別スレッド（全体の診断・動画ごとの診断）が追加して
+        # 「dictionary changed size during iteration」で保存が落ちる
         with self.lock:
-            payload = {'version': VERSION, 'items': self.cache}
+            payload = {'version': VERSION, 'items': dict(self.cache)}
         try:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.cache_file.with_suffix('.tmp')

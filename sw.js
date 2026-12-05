@@ -1,22 +1,22 @@
-const CACHE_NAME = 'tetris-simulator-v46-full-next';
+const CACHE_NAME = 'tetris-simulator-v47-input-fixes';
 const APP_SHELL = [
   './index.html',
   './styles/simulator.css?v=app-v20',
-  './simulator/app/virtual-controller.js',
+  './simulator/app/virtual-controller.js?v=app-v21',
   './simulator/app/runtime-config.js?v=app-v21',
   './simulator/app/player-engine.js?v=app-v27',
   './simulator/app/pc-finder.js?v=app-v5',
-  './simulator/app/editor.js',
-  './simulator/app/settings.js?v=app-v19',
+  './simulator/app/editor.js?v=app-v21',
+  './simulator/app/settings.js?v=app-v20',
   './shared/cell-cnn-inference.js?v=cell-cnn-v1',
   './simulator/app/scanner.js?v=cell-cnn-v1',
   './shared/tetris-event-codec.js?v=te1-v2',
-  './simulator/app/state-transport.js?v=app-v20',
-  './simulator/app/bootstrap.js?v=app-v20',
+  './simulator/app/state-transport.js?v=app-v21',
+  './simulator/app/bootstrap.js?v=app-v21',
   './simulator/app/workspace.js?v=workflow-v2',
-  './simulator/workers/cold-clear-wasm-worker.js?v=controller-timing-v3',
-  './simulator/workers/cold-clear-wasm.js?v=controller-timing-v2',
-  './simulator/workers/cold-clear.wasm?v=controller-timing-v2',
+  './simulator/workers/cold-clear-wasm-worker.js?v=search-draws-v4',
+  './simulator/workers/cold-clear-wasm.js?v=search-draws-v4',
+  './simulator/workers/cold-clear.wasm?v=search-draws-v4',
   './simulator/workers/cold-clear-worker.js',
   './simulator/workers/cold-clear-core.js',
   './simulator/workers/pc-finder-worker.js?v=app-v5',
@@ -41,7 +41,10 @@ const OPTIONAL_CANDIDATE_ASSETS = [];
 function precache(cache, asset, timeout = 15000) {
   return new Promise(resolve => {
     const timer = setTimeout(resolve, timeout);
-    cache.add(asset).catch(() => { /* 無いものは諦める */ })
+    // cache: 'reload' で HTTP キャッシュを通さずに取る。通常の fetch だと
+    // 更新直後に HTTP キャッシュに残った古い版（特に ?v= の無いファイル）を
+    // 新しいキャッシュへ入れてしまい、次の更新まで古いまま配り続ける。
+    cache.add(new Request(asset, { cache: 'reload' })).catch(() => { /* 無いものは諦める */ })
       .then(() => { clearTimeout(timer); resolve(); });
   });
 }

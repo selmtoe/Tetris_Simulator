@@ -230,8 +230,9 @@ function invalidateReplayCase(caseData = fumenCases[currentCaseIndex]) {
     if (caseData && typeof caseData === 'object') replayStateCaches.delete(caseData);
 }
 
-function switchCase(index) {
-    saveCurrentCase();
+// Make fumenCases[index] the active case, including its own 1P/2P mode.
+// Callers that leave a still-existing case must saveCurrentCase() first.
+function activateCase(index) {
     const nextIndex = Math.max(0, Math.min(Number(index) || 0, fumenCases.length - 1));
     const selected = normalizeCase(fumenCases[nextIndex]);
     fumenCases[nextIndex] = selected;
@@ -244,6 +245,11 @@ function switchCase(index) {
     const p2 = document.getElementById('p2-editor-col');
     if (p2) p2.style.display = gameMode === '2P' ? 'flex' : 'none';
     loadPage(0);
+}
+
+function switchCase(index) {
+    saveCurrentCase();
+    activateCase(index);
     updateScale();
 }
 
@@ -259,10 +265,8 @@ function addCase(kind = 'snapshot') {
 function deleteCurrentCase() {
     if (fumenCases.length <= 1) return;
     fumenCases.splice(currentCaseIndex, 1);
-    currentCaseIndex = Math.min(currentCaseIndex, fumenCases.length - 1);
-    fumenPages = normalizeCase(fumenCases[currentCaseIndex]).pages;
-    currentPageIndex = 0;
-    loadPage(0);
+    // The deleted case's 1P/2P mode must not be written into the next case.
+    activateCase(Math.min(currentCaseIndex, fumenCases.length - 1));
     if (typeof updateCaseControls === 'function') updateCaseControls();
     pushHistory();
 }
@@ -399,27 +403,30 @@ function detectOperationFromDraft(board, draft) {
 // case keeps the player's whole piece order in initial.sequence.  Walk the
 // pages up to pageIndex and follow where each new visible NEXT window sits in
 // that order; the remaining queue is the order from the current window on.
-// Returns null when the windows cannot be matched (falls back to visible NEXT).
+// Returns null when the requested page's own window cannot be matched (falls
+// back to visible NEXT).  A misread window on an earlier page is skipped
+// instead of disabling the full queue for every later page.
 function fullReplayQueueAt(caseData, playerId, pageIndex) {
     const clean = value => String(value || '').toUpperCase().replace(/[^IOTLSJZ]/g, '');
     const sequence = clean(caseData?.initial?.[playerId]?.sequence);
     const pages = caseData?.pages || [];
     if (!sequence || !pages.length) return null;
-    let pointer = -1;
+    const last = Math.max(0, Math.min(pageIndex, pages.length - 1));
+    // A page without a visible NEXT must not inherit an earlier page's queue.
+    const own = clean(pages[last]?.[playerId]?.next);
+    if (!own) return null;
+    let pointer = 0;
     let previous = '';
-    const last = Math.min(pageIndex, pages.length - 1);
     for (let index = 0; index <= last; index++) {
         const next = clean(pages[index]?.[playerId]?.next);
         if (!next || next === previous) continue;
-        const found = sequence.indexOf(next, Math.max(0, pointer));
-        if (found < 0) return null;
+        const found = sequence.indexOf(next, pointer);
+        if (found < 0) continue;
         pointer = found;
         previous = next;
     }
-    if (pointer < 0) return null;
-    const queue = sequence.slice(pointer);
-    // Only trust it when it really continues the page's visible NEXT.
-    return queue.startsWith(previous) ? queue.split('') : null;
+    // Only trust it when it really continues this page's visible NEXT.
+    return previous === own ? sequence.slice(pointer).split('') : null;
 }
 
 function replayStateAtPage(caseData, playerId, pageIndex) {
@@ -540,11 +547,8 @@ function applyCollectionData(data) {
     }
     if (!data || data.v !== 3 || !Array.isArray(data.cases) || !data.cases.length) return false;
     fumenCases = data.cases.map(normalizeCase);
-    currentCaseIndex = Math.max(0, Math.min(Number(data.currentCase) || 0, fumenCases.length - 1));
-    fumenPages = fumenCases[currentCaseIndex].pages;
-    gameMode = fumenCases[currentCaseIndex].gameMode || data.m || '1P';
-    currentPageIndex = 0;
-    loadPage(0);
+    // activateCase also syncs the 1P/2P buttons and the P2 editor column.
+    activateCase(data.currentCase);
     if (typeof updateCaseControls === 'function') updateCaseControls();
     return true;
 }

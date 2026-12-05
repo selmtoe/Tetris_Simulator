@@ -12,8 +12,8 @@ function setupCaseControls() {
     if (caseControlsReady) return;
     caseControlsReady = true;
     document.getElementById('case-selector')?.addEventListener('change', event => {
-        pushHistory();
         switchCase(Number(event.target.value));
+        pushHistory();
     });
     document.getElementById('new-snapshot-case')?.addEventListener('click', () => addCase('snapshot'));
     document.getElementById('new-replay-case')?.addEventListener('click', () => addCase('replay'));

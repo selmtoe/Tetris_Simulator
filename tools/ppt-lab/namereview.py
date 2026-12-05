@@ -672,8 +672,8 @@ class NameReview:
         # ここに PNG があれば、元の動画が消えていても同じ人をまとめられる。
         self.crop_dir = Path(crop_dir) if crop_dir else name_crop_dir()
         self._lock = threading.Lock()
-        self._built: dict[str, dict] = {}
-        self._light: dict[str, dict] = {}
+        self._built: dict[str, tuple] = {}     # 動画ID -> (manifest の版, データ)
+        self._light: dict[str, tuple] = {}
 
     def cache_dir(self, video_id: str) -> Path:
         folder = self.cache_root / video_id
@@ -754,24 +754,40 @@ class NameReview:
             self._built.pop(video_id, None)
             self._light.pop(video_id, None)
 
+    @staticmethod
+    def _manifest_stamp(manifest: Path) -> tuple:
+        """キャッシュの鍵に添える解析結果の版（場所・更新時刻・大きさ）。
+
+        動画を解析し直す（再解析・COM 試合の除外・エンジン更新の適用）と manifest が
+        変わる。動画 ID だけで覚えていると、再起動するまで古い試合一覧・名前画像を返し、
+        名前の保存でも古い行の指紋に名前を覚えさせてしまう。
+        """
+        try:
+            info = os.stat(manifest)
+        except OSError:
+            return (str(manifest), None, None)
+        return (str(manifest), info.st_mtime_ns, info.st_size)
+
     def load(self, video_id: str, manifest: Path) -> dict:
+        stamp = self._manifest_stamp(manifest)
         with self._lock:
             cached = self._built.get(video_id)
-        if cached:
-            return cached
+        if cached and cached[0] == stamp:
+            return cached[1]
         data = self._build(video_id, manifest)
         with self._lock:
-            self._built[video_id] = data
+            self._built[video_id] = (stamp, data)
         save_crop_pixels(min_interval=60.0)
         self.save_groups(min_interval=60.0)
         return data
 
     def light(self, video_id: str, manifest: Path) -> dict:
         """画像を作らない軽量版（試合一覧・フィルタ用）。"""
+        stamp = self._manifest_stamp(manifest)
         with self._lock:
             cached = self._light.get(video_id)
-        if cached:
-            return cached
+        if cached and cached[0] == stamp:
+            return cached[1]
         try:
             root = json.loads(manifest.read_text(encoding='utf-8-sig'))
         except (OSError, json.JSONDecodeError) as error:
@@ -789,7 +805,7 @@ class NameReview:
             })
         data = {'matches': rows, 'source': str(root.get('source', '')), 'warning': ''}
         with self._lock:
-            self._light[video_id] = data
+            self._light[video_id] = (stamp, data)
         return data
     def _build(self, video_id: str, manifest: Path) -> dict:
         root = load_manifest(manifest)

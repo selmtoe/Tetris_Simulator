@@ -26,8 +26,8 @@ PC で常駐している HTTP 窓口（今は PC の中からしか開けない:
  "url": "https://www.youtube.com/watch?v=aHzyrQjZV9A", "title": "…", "channel": "あかさ",
  "createdAt": "2026-12-04 08:47:26", "answers": ["yes", "no"]}
 ```
-`kind` は `ask`（質問）／`done`（解析が終わって名前の確認待ち）／`failed`（失敗）の 3 種類。
-`done` と `failed` は知らせるだけで、答えはいらない。
+`kind` は `ask`（質問）／`needs-names`（解析が終わって名前の確認待ち）／`done`（名前まで確定済み）／`failed`（失敗）の 4 種類。
+`needs-names`・`done`・`failed` は知らせるだけで、答えはいらない。
 
 PC 側は、通知を出すときに任意のコマンドを 1 つ実行することもできる（標準入力に上の JSON を渡す）。
 なので「PC からあなたに送る」形にも「あなたが PC に取りに来る」形にもできる。

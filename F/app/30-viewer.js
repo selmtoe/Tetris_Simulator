@@ -198,15 +198,23 @@ function sendToSimulator() {
             ? displayNextForPage(playerId, currentPageIndex)
             : page.next || '');
         const operation = typeof operationForPage === 'function' ? operationForPage(page) : null;
-        let sequence = `${operation?.type || ''}${pageNext}`;
+        // Native video pages carry the active piece; a HOLD-using operation's
+        // type is the HOLD/NEXT piece, not the piece in play.
+        const active = sanitize(page.active).slice(0, 1).toUpperCase();
+        let sequence = `${active || operation?.type || ''}${pageNext}`;
         let hold = page.hold || '';
 
         if (typeof currentCaseIsReplay === 'function' && currentCaseIsReplay() &&
             typeof replayStateAtPage === 'function') {
             const replayState = replayStateAtPage(currentCase(), playerId, currentPageIndex);
+            const queue = (replayState?.queue || []).join('');
             if (replayState?.current) {
-                sequence = `${replayState.current}${(replayState.queue || []).join('')}`;
+                sequence = `${replayState.current}${queue}`;
                 hold = replayState.hold || hold;
+            } else if (queue.length > pageNext.length) {
+                // No piece in play on this page (e.g. line-clear delay): the
+                // simulator spawns queue[0], so pass the full remaining queue.
+                sequence = `${active || operation?.type || ''}${queue}`;
             }
         }
 

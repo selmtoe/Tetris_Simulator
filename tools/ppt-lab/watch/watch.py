@@ -340,7 +340,47 @@ def answer(video_id: str, reply: str, via: str = 'cli') -> dict:
 
 
 # ---- 解析（PPT Lab に登録し、needs-names まで見守る） -----------------------------------
+def follow_names(videos: list[dict] | None = None) -> list[str]:
+    """needs-names の動画を見守り、PPT Lab で名前が確定して ready になったものだけ done にする。
+
+    needs-names は「解析は終わったが名前の確定待ち」。以前は needs-names にした後は二度と
+    見なかったので、名前を確定しても done にならず、状態の意味があいまいだった。
+    返り値: done にした YouTube ID。
+    """
+    with LOCK:
+        state = load_state()
+    waiting = [r for r in state['videos'].values()
+               if r.get('status') == 'needs-names' and r.get('labVideoId')]
+    if not waiting:
+        return []
+    if videos is None:
+        try:
+            videos = pptlab_videos()
+        except Exception as error:
+            log(f'pptlab db unreadable while following names: {error}')
+            return []
+    lab_status = {str(v.get('id')): str(v.get('status') or '') for v in videos}
+    confirmed = [r['id'] for r in waiting if lab_status.get(str(r.get('labVideoId'))) == 'ready']
+    if not confirmed:
+        return []
+    with LOCK:
+        latest = load_state()
+        changed = []
+        for vid in confirmed:
+            record = latest['videos'].get(vid)
+            if record and record.get('status') == 'needs-names':
+                record['status'] = 'done'
+                record['namesConfirmedAt'] = stamp()
+                changed.append(vid)
+        if changed:
+            save_state(latest)
+    for vid in changed:
+        log(f'names confirmed {vid}: needs-names -> done')
+    return changed
+
+
 def run(cfg: dict) -> None:
+    follow_names()
     with LOCK:
         state = load_state()
     busy = [r for r in state['videos'].values() if r.get('status') in ('registering', 'analyzing')]
@@ -356,11 +396,16 @@ def run(cfg: dict) -> None:
         lab_status = str((lab or {}).get('status') or '')
         job = next((j for j in jobs if str(j.get('id')) == str(record.get('jobId'))), None)
         if lab_status in ('needs-names', 'ready'):
-            record['status'] = 'needs-names' if lab_status == 'needs-names' else 'done'
+            # 解析が終わっても、名前が確定するまでは done にしない（needs-names のまま見守る）。
+            # done は PPT Lab 側で名前を確定して ready になったときだけ（follow_names）。
+            names_pending = lab_status == 'needs-names'
+            record['status'] = 'needs-names' if names_pending else 'done'
             record['finishedAt'] = stamp()
-            notify(cfg, 'done', record,
+            if not names_pending:
+                record['namesConfirmedAt'] = stamp()
+            notify(cfg, 'needs-names' if names_pending else 'done', record,
                    f'【PPT Lab】「{record.get("title")}」の解析が終わったよ。'
-                   f'{"名前の確認待ち（PPT Lab で名前を確定してね）" if lab_status == "needs-names" else "完了"}')
+                   f'{"名前の確認待ち（PPT Lab で名前を確定してね）" if names_pending else "名前も確定済み"}')
         elif lab is None and job is None and record.get('registeredAt') and \
                 now() - dt.datetime.strptime(record['registeredAt'], '%Y-%m-%d %H:%M:%S').timestamp() > 1800:
             record['status'] = 'failed'
@@ -368,7 +413,10 @@ def run(cfg: dict) -> None:
             notify(cfg, 'failed', record, f'【PPT Lab】「{record.get("title")}」: {record["error"]}')
         elif lab_status == 'failed' or (job and job.get('status') == 'failed'):
             record['status'] = 'failed'
-            record['error'] = str((job or {}).get('error') or (job or {}).get('message') or '')[:300]
+            # /api/jobs は DB の行を返す。失敗理由は data.message（data.error）に入っている
+            detail = (job or {}).get('data') if isinstance((job or {}).get('data'), dict) else {}
+            record['error'] = str(detail.get('error') or detail.get('message')
+                                  or (job or {}).get('error') or (job or {}).get('message') or '')[:300]
             notify(cfg, 'failed', record, f'【PPT Lab】「{record.get("title")}」の解析に失敗: {record["error"]}')
         else:
             record['status'] = 'analyzing'

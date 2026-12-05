@@ -52,9 +52,9 @@ async function processPptImage(file) {
         const img = new Image();
         img.onload = async () => {
             try {
-                pushHistory();
                 const imgBitmap = await createImageBitmap(img);
                 await runHighPrecisionAnalysis(imgBitmap);
+                pushHistory();
                 
                 // 描画更新を確実にするため requestAnimationFrame でラップ
                 requestAnimationFrame(() => {

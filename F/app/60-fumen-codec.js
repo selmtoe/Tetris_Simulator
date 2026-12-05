@@ -137,6 +137,11 @@ async function decodeSharedStateText(value) {
         }
     }
     if (text.startsWith('#')) text = text.slice(1);
+    // A Fumen hash (#?d=v115@..., as fumen-for-mobile links use) is not
+    // Base64: atob() threw on '?'/'@', so loadStateFromURL never reached its
+    // v115 branch.  '@' cannot occur in Base64, so this cannot misfire.
+    const fumenMatch = text.match(/v115@[\w+/?]*/);
+    if (fumenMatch) return fumenMatch[0];
     text = decodeURIComponent(text).replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
 
     if (text.startsWith('z1.')) {
@@ -354,6 +359,20 @@ const FumenCodec = {
         const pages = [];
         let prevField = Array(240).fill(0);
         let repeatCount = 0;
+        let quiz = null;
+        const advanceQuiz = (state, type) => {
+            const queue = state.next.toUpperCase().split('');
+            let current = state.current.toUpperCase();
+            const hold = state.hold.toUpperCase();
+            if (!current) current = queue.shift() || '';
+            if (type === current) return { hold, current: queue.shift() || '', next: queue.join('') };
+            if (hold && type === hold) return { hold: current, current: queue.shift() || '', next: queue.join('') };
+            if (!hold && type === queue[0]) {
+                queue.shift();
+                return { hold: current, current: queue.shift() || '', next: queue.join('') };
+            }
+            return null;
+        };
 
         while (idx < str.length) {
             let currentField = Array(240).fill(0);
@@ -430,17 +449,14 @@ const FumenCodec = {
 
                 commentStr = unescape(commentStr);
 
+                quiz = null;
                 if (commentStr.startsWith('#Q=')) {
                     const matchStrict = commentStr.match(/#Q=\[([a-zA-Z]*)\]\(([a-zA-Z]*)\)([a-zA-Z]*)/);
                     if (matchStrict) {
-                        hold = matchStrict[1];
-                        next = matchStrict[2] + matchStrict[3];
+                        quiz = { hold: matchStrict[1], current: matchStrict[2], next: matchStrict[3] };
                     } else {
                         const match = commentStr.match(/#Q=\[([a-zA-Z]*)\]([a-zA-Z]*)/);
-                        if (match) {
-                            hold = match[1];
-                            next = match[2];
-                        }
+                        if (match) quiz = { hold: match[1], current: '', next: match[2] };
                     }
                 }
             }
@@ -477,35 +493,71 @@ const FumenCodec = {
             // only after applying this page's locked mino and line clear.
             // The old decoder advanced `prevField` before parsing the action,
             // which made every following page drift (and changed colours).
-            const pageField = [...currentField];
-            if (operation?.lock !== false && operation && typeof operationCells === 'function') {
-                const fumenPiece = this.TYPE_TO_FUMEN[operation.type] || 0;
-                for (const [x, y] of operationCells(operation)) {
-                    const fieldRow = y - 17;
-                    if (x >= 0 && x < 10 && fieldRow >= 0 && fieldRow < 23) {
-                        currentField[fieldRow * 10 + x] = fumenPiece;
-                    }
-                }
+            // A page without the comment flag inherits the previous comment.
+            // For a quiz, tetris-fumen advances it by the previous page's
+            // locked mino, so pages 2.. keep their HOLD/NEXT.  When this
+            // page places the quiz's current piece, that piece is the
+            // operation and NEXT is the queue after it (the simulator export
+            // prepends operation.type; keeping it in NEXT duplicated it).
+            if (quiz) {
+                hold = quiz.hold.toUpperCase();
+                next = (operation && operation.type === quiz.current.toUpperCase()
+                    ? quiz.next : quiz.current + quiz.next).toUpperCase();
             }
+            if (quiz && lockFlag === 0 && operation) quiz = advanceQuiz(quiz, operation.type);
 
-            const nextPrevField = Array(240).fill(0);
-            let writeRow = 22;
-            for (let y = 22; y >= 0; y--) {
-                let isFull = true;
-                for (let x = 0; x < 10; x++) {
-                    if (currentField[y * 10 + x] === 0) {
-                        isFull = false;
-                        break;
+            const pageField = [...currentField];
+            // tetris-fumen updates the field only for a locked action: fill
+            // the mino, clear lines, then apply the rise (garbage row 23 is
+            // pushed up from below) and mirror flags.  Ignoring rise/mirror
+            // or dropping the garbage row made every following page of a
+            // garbage-practice fumen decode against the wrong diff base.
+            if (lockFlag === 0) {
+                if (operation && typeof operationCells === 'function') {
+                    const fumenPiece = this.TYPE_TO_FUMEN[operation.type] || 0;
+                    for (const [x, y] of operationCells(operation)) {
+                        const fieldRow = y - 17;
+                        if (x >= 0 && x < 10 && fieldRow >= 0 && fieldRow < 23) {
+                            currentField[fieldRow * 10 + x] = fumenPiece;
+                        }
                     }
                 }
-                if (!isFull) {
+
+                const cleared = Array(240).fill(0);
+                for (let x = 0; x < 10; x++) cleared[230 + x] = currentField[230 + x];
+                let writeRow = 22;
+                for (let y = 22; y >= 0; y--) {
+                    let isFull = true;
                     for (let x = 0; x < 10; x++) {
-                        nextPrevField[writeRow * 10 + x] = currentField[y * 10 + x];
+                        if (currentField[y * 10 + x] === 0) {
+                            isFull = false;
+                            break;
+                        }
                     }
-                    writeRow--;
+                    if (!isFull) {
+                        for (let x = 0; x < 10; x++) {
+                            cleared[writeRow * 10 + x] = currentField[y * 10 + x];
+                        }
+                        writeRow--;
+                    }
                 }
+                if (raise) {
+                    for (let i = 0; i < 220; i++) cleared[i] = cleared[i + 10];
+                    for (let x = 0; x < 10; x++) {
+                        cleared[220 + x] = cleared[230 + x];
+                        cleared[230 + x] = 0;
+                    }
+                }
+                if (mirror) {
+                    for (let y = 0; y < 23; y++) {
+                        const row = cleared.slice(y * 10, y * 10 + 10).reverse();
+                        for (let x = 0; x < 10; x++) cleared[y * 10 + x] = row[x];
+                    }
+                }
+                prevField = cleared;
+            } else {
+                prevField = currentField;
             }
-            prevField = nextPrevField;
 
             const customBoard = Array.from({length: 40}, () => Array(10).fill(null));
             for(let y=0; y<23; y++) {

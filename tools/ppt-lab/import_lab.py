@@ -7,6 +7,7 @@
 """
 import base64
 import json
+import re
 import sqlite3
 import sys
 from collections import defaultdict
@@ -14,6 +15,7 @@ from datetime import datetime, timezone
 from hashlib import sha1
 from pathlib import Path
 
+YOUTUBE_URL_ID = re.compile(r'(?:[?&]v=|youtu\.be/|/live/|/shorts/|/embed/)([A-Za-z0-9_-]{11})')
 LAB_DB = Path(r'C:\Users\hirom\Documents\tetris ai\tools\video-recovery-runtime\data\lab-private\lab.sqlite3')
 PPT_DIR = Path.home() / 'AppData/Local/PPTLab'
 PPT_DB = PPT_DIR / 'pptlab.sqlite3'
@@ -64,14 +66,16 @@ def main():
     now = datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')
 
     # 既存動画の YouTube ID を集める（source / タイトルの [ID] / マニフェストの source）
-    import re
     existing_sources = {}
     for row in db.execute('SELECT id, source, title, manifest FROM videos'):
         source = str(row['source'] or '')
         title = str(row['title'] or '')
         found = ''
-        if 'youtube.com/watch?v=' in source:
-            found = source.split('watch?v=')[-1][:11]
+        # watch?v= だけでなく youtu.be/ ・ /live/ ・ /shorts/ の URL も同じ動画として見る
+        # （以前は watch?v= 以外で登録した配信を見落とし、同じ配信を二重に取り込んでいた）
+        hit = YOUTUBE_URL_ID.search(source)
+        if hit:
+            found = hit.group(1)
         if not found:
             hit = re.search(r'\[([A-Za-z0-9_-]{11})\]', title)
             if hit:
@@ -79,7 +83,7 @@ def main():
         if not found and row['manifest']:
             try:
                 data = json.loads(Path(row['manifest']).read_text(encoding='utf-8-sig'))
-                match = re.search(r'watch\?v=([A-Za-z0-9_-]{11})', str(data.get('source') or ''))
+                match = YOUTUBE_URL_ID.search(str(data.get('source') or ''))
                 if match:
                     found = match.group(1)
             except (OSError, json.JSONDecodeError):
@@ -110,7 +114,9 @@ def main():
         unnamed = 0
         for index, match in enumerate(rows, start=1):
             players = [str(name or '').strip() for name in (match.get('players') or [])]
-            if not any(players):
+            # 片側だけ名前がある試合も「名前待ち」。以前は両方空のときだけ数えたので、
+            # 片側が空の試合が残っていても動画が ready（名前確定済み）になっていた
+            if sum(1 for name in players[:2] if name) < 2:
                 unnamed += 1
             entry = {
                 'index': index,

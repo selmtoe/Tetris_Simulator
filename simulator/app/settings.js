@@ -641,8 +641,10 @@ if (gameMode === '2P') {
         contents.forEach(content => content.classList.toggle('active', content.id === `tab-content-${tabName}`));
     }
     
+    // onclick, not addEventListener: this runs on every open (and after each
+    // key binding), which stacked another listener per tab each time.
     tabs.forEach(tab => {
-        tab.addEventListener('click', () => switchTab(tab.dataset.tab));
+        tab.onclick = () => switchTab(tab.dataset.tab);
     });
 
     switchTab(initialTab);

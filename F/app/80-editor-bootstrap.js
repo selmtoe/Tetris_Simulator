@@ -54,21 +54,21 @@ viewerCanvas = document.getElementById('viewerCanvas');
     updateUndoRedoButtons();
 
     document.getElementById('mode-1p').addEventListener('click', () => {
-        pushHistory();
         gameMode = '1P';
         document.getElementById('mode-1p').classList.add('active');
         document.getElementById('mode-2p').classList.remove('active');
         document.getElementById('p2-editor-col').style.display = 'none';
+        pushHistory();
         updateCaseControls();
         if (currentDisplayMode === 'editor') renderEditorPage();
         setTimeout(updateScale, 0);
     });
         document.getElementById('mode-2p').addEventListener('click', () => {
-        pushHistory();
         gameMode = '2P';
         document.getElementById('mode-2p').classList.add('active');
         document.getElementById('mode-1p').classList.remove('active');
         document.getElementById('p2-editor-col').style.display = 'flex';
+        pushHistory();
         updateCaseControls();
         drawEditorField('p2');
         updateNextQueueDisplay('p2');
@@ -100,7 +100,6 @@ viewerCanvas = document.getElementById('viewerCanvas');
         if (currentPageIndex < fumenPages.length - 1) {
             loadPage(currentPageIndex + 1);
         } else {
-            pushHistory();
             const currentPage = fumenPages[currentPageIndex];
             const newPage = typeof createPageAfterOperation === 'function' && currentCaseIsReplay()
                 ? createPageAfterOperation(currentPage)
@@ -109,24 +108,25 @@ viewerCanvas = document.getElementById('viewerCanvas');
             invalidateReplayCase();
             saveCurrentCase();
             loadPage(currentPageIndex + 1);
+            pushHistory();
              updatePageControls();
         }
     });
     document.getElementById('new-page').addEventListener('click', () => {
-        pushHistory();
         fumenPages.splice(currentPageIndex + 1, 0, createBlankPage());
         invalidateReplayCase();
         loadPage(currentPageIndex + 1);
+        pushHistory();
     });
     document.getElementById('delete-page').addEventListener('click', () => {
         if (fumenPages.length > 1) {
-            pushHistory();
             fumenPages.splice(currentPageIndex, 1);
             invalidateReplayCase();
             if (currentPageIndex >= fumenPages.length) {
                 currentPageIndex = fumenPages.length - 1;
             }
             loadPage(currentPageIndex);
+            pushHistory();
          }
     });
     
@@ -156,15 +156,15 @@ viewerCanvas = document.getElementById('viewerCanvas');
                 if (match) {
                     const pages = FumenCodec.decode(match[0]);
                     if (pages && pages.length > 0) {
-                        pushHistory();
                         pages.forEach(p => {
                             const newPage = createBlankPage();
-                            newPage.p1 = { ...newPage.p1, board: p.board, hold: p.hold, next: p.next };
+                            newPage.p1 = { ...newPage.p1, board: p.board, hold: p.hold, next: p.next, operation: p.operation || null };
                             fumenPages.splice(currentPageIndex + 1, 0, newPage);
                             invalidateReplayCase();
                             currentPageIndex++;
                         });
                         loadPage(currentPageIndex);
+                        pushHistory();
                         alert('テト譜リンクからページを挿入しました');
                         return;
                     }
@@ -173,11 +173,11 @@ viewerCanvas = document.getElementById('viewerCanvas');
         } catch(e) {}
 
         if (pageClipboard) {
-            pushHistory();
             const newPage = JSON.parse(JSON.stringify(pageClipboard));
             fumenPages.splice(currentPageIndex + 1, 0, newPage);
             invalidateReplayCase();
             loadPage(currentPageIndex + 1);
+            pushHistory();
             alert('コピーしたページを挿入しました');
         } else {
             alert('クリップボードにページがなく、有効なテト譜リンクも検出されませんでした');
@@ -185,23 +185,23 @@ viewerCanvas = document.getElementById('viewerCanvas');
     });
 
     document.getElementById('swap-p1p2-curr-btn').addEventListener('click', () => {
-        pushHistory();
         const p = fumenPages[currentPageIndex];
         [p.p1, p.p2] = [p.p2, p.p1];
         invalidateReplayCase();
         markHistoryPageChanged(p);
         loadPage(currentPageIndex);
+        pushHistory();
         editMenuModal.style.display = 'none';
     });
     
 document.getElementById('swap-p1p2-all-btn').addEventListener('click', () => {
-        pushHistory();
         fumenPages.forEach(p => {
              [p.p1, p.p2] = [p.p2, p.p1];
         });
         invalidateReplayCase();
         markAllHistoryPagesChanged();
         loadPage(currentPageIndex);
+        pushHistory();
         editMenuModal.style.display = 'none';
     });
 // Loaders

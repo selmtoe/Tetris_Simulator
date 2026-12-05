@@ -138,7 +138,10 @@ function fullReplayQueueAt(activeCase, playerId, pageIndex) {
         pointer = found;
         previous = next;
     }
-    if (pointer < 0) return '';
+    // The window found must be this page's own NEXT.  A page whose NEXT is
+    // blank (unread) would otherwise reuse an earlier page's window and put
+    // already-placed pieces back into the queue.
+    if (pointer < 0 || previous !== clean(pages[Math.min(pageIndex, pages.length - 1)]?.[playerId]?.next)) return '';
     const queue = sequence.slice(pointer);
     return queue.startsWith(previous) ? queue : '';
 }
@@ -148,9 +151,13 @@ function replayPageToPlayerState(page, fullQueue = '') {
     const sanitize = value => String(value || '').replace(/[^IOTLSJZ]/gi, '');
     const source = page || {};
     const operation = source.operation || source.o;
-    const active = operation && typeof operation === 'object'
+    // Native video exports carry the page's own active piece.  Prefer it: the
+    // operation type is the placed piece, which is the HOLD piece (or the
+    // first NEXT) when HOLD was used on this page, and the last page has no
+    // operation at all.
+    const active = sanitize(source.active).slice(0, 1) || (operation && typeof operation === 'object'
         ? String(operation.type || operation.piece || '')
-        : '';
+        : '');
     const visible = sanitize(source.next || '');
     const queue = sanitize(fullQueue).length > visible.length ? sanitize(fullQueue) : visible;
     return {

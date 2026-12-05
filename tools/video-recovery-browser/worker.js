@@ -192,17 +192,18 @@ async function run(request) {
     report({type: 'detection', detection});
   }
   if (request.detectOnly) ranges = [];
-  const results = [];
+  const results = [], failures = [];
   for (const [index, range] of ranges.entries()) {
     const start = range.start_seconds, end = range.end_seconds;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > io.metadata.duration + 0.1) {
-      throw new Error('解析区間が動画の範囲外です。');
-    }
     const matchStarted = milliseconds();
-    report({type: 'progress', stage: `試合 ${index + 1}/${ranges.length}`, progress: 0});
-    const timer = setInterval(() => report({type: 'progress', stage: `試合 ${index + 1}/${ranges.length}`,
-      progress: module._br_progress(), detail: module.UTF8ToString(module._br_message())}), 500);
+    let timer = null;
     try {
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > io.metadata.duration + 0.1) {
+        throw new Error('解析区間が動画の範囲外です。');
+      }
+      report({type: 'progress', stage: `試合 ${index + 1}/${ranges.length}`, progress: 0});
+      timer = setInterval(() => report({type: 'progress', stage: `試合 ${index + 1}/${ranges.length}`,
+        progress: module._br_progress(), detail: module.UTF8ToString(module._br_message())}), 500);
       // Frames of the scene scan, as the Windows batch receives them. A range
       // given by hand (seconds only) has no GO run and starts where given.
       const fps = io.metadata.fps;
@@ -226,11 +227,25 @@ async function run(request) {
         elapsedMs: milliseconds() - matchStarted, autosave, files};
       results.push(result); report({type: 'match', result});
       for (const file of Object.keys(files)) module.FS.unlink(`/output/${file}`);
+    } catch (error) {
+      // One broken match must not stop the rest of the queue: record it and
+      // go on. Close decoders the aborted analysis left open and drop its
+      // partial output so the next match cannot pick it up.
+      for (const reader of io.readers.values()) { try { reader.close(); } catch {} }
+      io.readers.clear();
+      try {
+        for (const file of module.FS.readdir('/output')) {
+          const path = `/output/${file}`;
+          if (file !== '.' && file !== '..' && !file.endsWith('.previous') && module.FS.isFile(module.FS.stat(path).mode)) module.FS.unlink(path);
+        }
+      } catch {}
+      const failure = {index: index + 1, range, error: String(error?.stack || error), elapsedMs: milliseconds() - matchStarted};
+      failures.push(failure); report({type: 'match-failed', failure});
     } finally { clearInterval(timer); }
   }
   report({type: 'complete', report: {schema: 'tetris-browser-benchmark/v1', capabilities, detection,
     elapsedMs: milliseconds() - started, stats: io.stats, wasmMemoryBytes: module.HEAPU8.length,
-    results, qualityValidation: 'requires-user-review'}});
+    results, failures, qualityValidation: 'requires-user-review'}});
 }
 
 onmessage = async ({data}) => {

@@ -759,6 +759,16 @@ class JobManager:
         downloaded = False
         try:
             with self._worker:
+                # 待っている間に動画が削除されていたら走らせない。以前は削除済みの動画を
+                # そのまま取得・解析し（GPU を数十分使う）、誰も参照しないバッチと動画を残していた。
+                try:
+                    deleted = self.store.video(video_id) is None
+                except Exception:
+                    deleted = False
+                if deleted:
+                    message = '動画が削除されたため解析しませんでした'
+                    self._update(job_id, status='failed', error=message, message=message)
+                    return
                 self._update(job_id, status='running', message='準備しています…')
                 self.store.set_video_status(video_id, 'analyzing')
                 if source.lower().startswith(('http://', 'https://')):

@@ -91,6 +91,14 @@ const virtualController = (() => {
             layouts[orientation] = JSON.parse(JSON.stringify(defaultLayout[orientation]));
         }
         
+        // Rotating the phone while a button is held switches to the other
+        // layout; the held button's touchend then looks it up in the new layout
+        // and the old one stayed pressed (DAS/soft drop stuck after rotating
+        // back).  Release everything when the layout changes.
+        if (buttons !== layouts[orientation]) {
+            for (const id in buttons) buttons[id].isPressed = false;
+            for (const touchId in activeTouches) delete activeTouches[touchId];
+        }
         buttons = layouts[orientation];
        
         for(const id in buttons) {
@@ -295,7 +303,9 @@ const virtualController = (() => {
 
     function saveLayouts() {
         try {
-            localStorage.setItem('tetrisVirtualPadLayouts', JSON.stringify(layouts));
+            // isPressed is runtime state; a saved true would hold that button
+            // down from the next page load on.
+            localStorage.setItem('tetrisVirtualPadLayouts', JSON.stringify(layouts, (key, value) => key === 'isPressed' ? undefined : value));
         } catch (e) {
             console.error("Failed to save virtual pad layouts:", e);
         }
@@ -306,6 +316,9 @@ const virtualController = (() => {
             const savedLayouts = JSON.parse(localStorage.getItem('tetrisVirtualPadLayouts'));
             if (savedLayouts && savedLayouts.portrait && savedLayouts.landscape) {
                 layouts = savedLayouts;
+                for (const orientation of ['portrait', 'landscape']) {
+                    for (const id in layouts[orientation]) layouts[orientation][id].isPressed = false;
+                }
             } else {
                 layouts = JSON.parse(JSON.stringify(defaultLayout));
             }
@@ -331,6 +344,9 @@ const virtualController = (() => {
             const text = await navigator.clipboard.readText();
             const newLayouts = JSON.parse(text);
             if (newLayouts && newLayouts.portrait && newLayouts.landscape) {
+                for (const orientation of ['portrait', 'landscape']) {
+                    for (const id in newLayouts[orientation]) newLayouts[orientation][id].isPressed = false;
+                }
                 layouts = newLayouts;
                 saveLayouts();
                 handleResize();

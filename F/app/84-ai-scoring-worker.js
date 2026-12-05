@@ -998,7 +998,10 @@ async function scoreRecordedOperation(pageIndex, source, operation, context, nod
                     return;
                 }
                 const startOrdinal = Math.max(0, Math.min(lastOrdinal, Number(data.startPage) || 0));
-                const endOrdinal = Math.max(startOrdinal, Math.min(lastOrdinal, Number(data.endPage) || lastOrdinal));
+                // endPage 0 (range "1 to 1") is a valid index, not "unset".
+                const requestedEnd = Number.isFinite(Number(data.endPage)) && data.endPage !== null && data.endPage !== ''
+                    ? Number(data.endPage) : lastOrdinal;
+                const endOrdinal = Math.max(startOrdinal, Math.min(lastOrdinal, requestedEnd));
                 const total = endOrdinal - startOrdinal + 1;
                 const results = [];
                 let context = { b2b: false, ren: -1 };
@@ -1030,7 +1033,9 @@ async function scoreRecordedOperation(pageIndex, source, operation, context, nod
 
             const lastMovePage = pages.length - 2;
         const startPage = Math.max(0, Math.min(lastMovePage, Number(data.startPage) || 0));
-        const endPage = Math.max(startPage, Math.min(lastMovePage, Number(data.endPage) || lastMovePage));
+        const requestedEndPage = Number.isFinite(Number(data.endPage)) && data.endPage !== null && data.endPage !== ''
+            ? Number(data.endPage) : lastMovePage;
+        const endPage = Math.max(startPage, Math.min(lastMovePage, requestedEndPage));
         const total = endPage - startPage + 1;
         const results = [];
         let context = { b2b: false, ren: -1 };
