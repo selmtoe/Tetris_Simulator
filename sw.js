@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tetris-simulator-v45-no-kasane';
+const CACHE_NAME = 'tetris-simulator-v46-full-next';
 const APP_SHELL = [
   './index.html',
   './styles/simulator.css?v=app-v20',
@@ -11,7 +11,7 @@ const APP_SHELL = [
   './shared/cell-cnn-inference.js?v=cell-cnn-v1',
   './simulator/app/scanner.js?v=cell-cnn-v1',
   './shared/tetris-event-codec.js?v=te1-v2',
-  './simulator/app/state-transport.js?v=app-v19',
+  './simulator/app/state-transport.js?v=app-v20',
   './simulator/app/bootstrap.js?v=app-v20',
   './simulator/app/workspace.js?v=workflow-v2',
   './simulator/workers/cold-clear-wasm-worker.js?v=controller-timing-v3',

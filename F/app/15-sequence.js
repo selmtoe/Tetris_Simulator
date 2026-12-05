@@ -395,13 +395,42 @@ function detectOperationFromDraft(board, draft) {
     return unique.sort((a, b) => rotationIndex(a.rotation) - rotationIndex(b.rotation))[0];
 }
 
+// Video exports store only the visible NEXT (5 pieces) on each page, while the
+// case keeps the player's whole piece order in initial.sequence.  Walk the
+// pages up to pageIndex and follow where each new visible NEXT window sits in
+// that order; the remaining queue is the order from the current window on.
+// Returns null when the windows cannot be matched (falls back to visible NEXT).
+function fullReplayQueueAt(caseData, playerId, pageIndex) {
+    const clean = value => String(value || '').toUpperCase().replace(/[^IOTLSJZ]/g, '');
+    const sequence = clean(caseData?.initial?.[playerId]?.sequence);
+    const pages = caseData?.pages || [];
+    if (!sequence || !pages.length) return null;
+    let pointer = -1;
+    let previous = '';
+    const last = Math.min(pageIndex, pages.length - 1);
+    for (let index = 0; index <= last; index++) {
+        const next = clean(pages[index]?.[playerId]?.next);
+        if (!next || next === previous) continue;
+        const found = sequence.indexOf(next, Math.max(0, pointer));
+        if (found < 0) return null;
+        pointer = found;
+        previous = next;
+    }
+    if (pointer < 0) return null;
+    const queue = sequence.slice(pointer);
+    // Only trust it when it really continues the page's visible NEXT.
+    return queue.startsWith(previous) ? queue.split('') : null;
+}
+
 function replayStateAtPage(caseData, playerId, pageIndex) {
     normalizeReplayCase(caseData);
     const player = caseData.pages?.[pageIndex]?.[playerId] || {};
     const cached = replayStateCaches.get(caseData)?.[playerId]?.[pageIndex] || { current: '', hold: '' };
+    const visible = String(player.next || '').toUpperCase().split('').filter(piece => PIECE_TYPES.includes(piece));
+    const full = fullReplayQueueAt(caseData, playerId, pageIndex);
     return {
         current: cached.current,
-        queue: String(player.next || '').toUpperCase().split('').filter(piece => PIECE_TYPES.includes(piece)),
+        queue: full && full.length > visible.length ? full : visible,
         hold: cached.hold
     };
 }

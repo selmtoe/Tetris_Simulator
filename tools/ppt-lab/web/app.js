@@ -3853,6 +3853,19 @@
                     togglePlayback();
                     // YouTube は状態が変わるまで少しかかる
                     [150, 600, 1500].forEach(delay => setTimeout(() => this.syncPlaying(), delay));
+                    return;
+                }
+                // ビューワー内の「シミュレータ」: いまビューワーに出ている局面からシミュレータを開く
+                // （以前は誰も受け取っておらず、押しても何も起きなかった）
+                if (message.type === 'labViewerPractice') {
+                    const media = document.getElementById('detail-video');
+                    if (media) media.pause();
+                    state.ytPlayer?.pauseVideo?.();
+                    const urls = state.currentUrls;
+                    if (!urls || !urls.combined || (state.currentMatch && state.currentMatch.failed)) return;
+                    const page = Math.max(0, Number.isInteger(lastIndex) && lastIndex >= 0 ? lastIndex : (state.pageIndex || 0));
+                    const href = simulatorLink(urls.combined, page + 1);
+                    if (href) window.open(href, '_blank', 'noopener');
                 }
             }
         };
@@ -3998,6 +4011,9 @@
         if (caption) {
             caption.textContent = '局面 ' + (page + 1) + ' / ' + state.pages.length + ' · 動画 ' + timeText(seconds);
         }
+        // ビューワー内でページを動かしたときも「シミュレータ」「ビューワー」のリンクを今の局面に合わせる。
+        // これが無いと、リンクは最後にスライダーで選んだ局面のままになり、開くとページがずれていた。
+        updateMatchToolLinks(page);
         seekVideoTo(seconds, { pause: opts.pause !== false });
     }
 

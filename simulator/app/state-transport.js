@@ -119,7 +119,31 @@ function requestedReplayPage() {
 // Rebuild a v2 game state from one decoded replay page.  The viewer stores the
 // placement that produces the following page, so the active piece of a page is
 // the type of that operation followed by the visible NEXT queue.
-function replayPageToPlayerState(page) {
+// Video exports store only the visible NEXT (5 pieces) per page; the whole
+// piece order is in initial.sequence.  Follow each new visible NEXT window
+// through the order up to pageIndex and return the order from the current
+// window on (null when the windows cannot be matched).
+function fullReplayQueueAt(activeCase, playerId, pageIndex) {
+    const clean = value => String(value || '').toUpperCase().replace(/[^IOTLSJZ]/g, '');
+    const sequence = clean(activeCase?.initial?.[playerId]?.sequence);
+    const pages = Array.isArray(activeCase?.pages) ? activeCase.pages : [];
+    if (!sequence || !pages.length) return '';
+    let pointer = -1;
+    let previous = '';
+    for (let index = 0; index <= Math.min(pageIndex, pages.length - 1); index++) {
+        const next = clean(pages[index]?.[playerId]?.next);
+        if (!next || next === previous) continue;
+        const found = sequence.indexOf(next, Math.max(0, pointer));
+        if (found < 0) return '';
+        pointer = found;
+        previous = next;
+    }
+    if (pointer < 0) return '';
+    const queue = sequence.slice(pointer);
+    return queue.startsWith(previous) ? queue : '';
+}
+
+function replayPageToPlayerState(page, fullQueue = '') {
     const empty = () => Array.from({ length: BOARD_HEIGHT }, () => Array(BOARD_WIDTH).fill(null));
     const sanitize = value => String(value || '').replace(/[^IOTLSJZ]/gi, '');
     const source = page || {};
@@ -127,9 +151,11 @@ function replayPageToPlayerState(page) {
     const active = operation && typeof operation === 'object'
         ? String(operation.type || operation.piece || '')
         : '';
+    const visible = sanitize(source.next || '');
+    const queue = sanitize(fullQueue).length > visible.length ? sanitize(fullQueue) : visible;
     return {
         b: boardToString(source.board || empty()),
-        n: sanitize(`${active}${source.next || ''}`),
+        n: sanitize(`${active}${queue}`),
         h: sanitize(source.hold || '')
     };
 }
@@ -150,13 +176,14 @@ function replayCollectionToGameState(collection, pageNumber) {
     const pages = Array.isArray(activeCase.pages) ? activeCase.pages : [];
     const requested = Number.isInteger(pageNumber) && pageNumber > 0 ? pageNumber - 1 : -1;
     if (requested >= 0 && pages.length) {
-        const page = pages[Math.max(0, Math.min(requested, pages.length - 1))] || {};
+        const pageIndex = Math.max(0, Math.min(requested, pages.length - 1));
+        const page = pages[pageIndex] || {};
         const pageResult = {
             v: 2,
             m: activeCase.gameMode || collection.m || '1P',
-            p1: replayPageToPlayerState(page.p1)
+            p1: replayPageToPlayerState(page.p1, fullReplayQueueAt(activeCase, 'p1', pageIndex))
         };
-        if (pageResult.m === '2P') pageResult.p2 = replayPageToPlayerState(page.p2);
+        if (pageResult.m === '2P') pageResult.p2 = replayPageToPlayerState(page.p2, fullReplayQueueAt(activeCase, 'p2', pageIndex));
         return pageResult;
     }
     const result = {
