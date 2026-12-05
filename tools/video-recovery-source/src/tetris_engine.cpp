@@ -5,7 +5,10 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <cstdio>
+#include <map>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -2012,6 +2015,18 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
             }
             return phaseReaderWeight * value;
         };
+        // TR_READER_SCORE_DUMP=a,b (debug): for steps whose time is inside [a, b], print the best
+        // candidate per (piece, cleared lines, hold op) with its reader / observation / parent score.
+        static const std::pair<double, double> readerScoreDump = [] {
+            const char* value = std::getenv("TR_READER_SCORE_DUMP");
+            double a = 0, b = -1;
+            if (value) std::sscanf(value, "%lf,%lf", &a, &b);
+            return std::make_pair(a, b);
+        }();
+        const bool dumpScores = item.timeSeconds >= readerScoreDump.first &&
+            item.timeSeconds <= readerScoreDump.second;
+        struct ScoreDumpEntry { double total, reader, observation, parent; int x, y, rotation, rise; };
+        std::map<std::string, ScoreDumpEntry> scoreDump;
         const GarbageHoleScoreContext garbageScoreContext =
             makeGarbageHoleScoreContext(item.observed, itemEvidence);
         const GarbageHoleHints holeHints = garbageHoleLookaheadHints(raw, step);
@@ -2262,6 +2277,19 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                             const double correctionPenalty = flexiblePiece &&
                                 isPiece(previous.piece) && piece != previous.piece
                                 ? 2.0 : 0.0;
+                            if (dumpScores) {
+                                const double reader = readerScore(move.fullBoard);
+                                const double total = parent.score + reader + observationScore -
+                                    option.penalty - scorePenalty(move.clearedLines > 0);
+                                char key[64];
+                                std::snprintf(key, sizeof key, "%c clr%d op%d", cellChar(piece),
+                                              move.clearedLines, option.op);
+                                auto found = scoreDump.find(key);
+                                if (found == scoreDump.end() || found->second.total < total) {
+                                    scoreDump[key] = {total, reader, observationScore, parent.score,
+                                                      move.x, move.y, move.rotation, rise.lines};
+                                }
+                            }
                             candidates.push_back({shifted, move.fullBoard,
                                                   parent.score + readerScore(move.fullBoard) + observationScore *
                                                       (protectFromPcEffect
@@ -2287,6 +2315,18 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
             }
         }
 
+        if (dumpScores) {
+            std::fprintf(stderr, "[rscore] step %zu t=%.3f reader=%d prevPiece=%c
+", step, item.timeSeconds,
+                         useReader ? 1 : 0, cellChar(previous.piece));
+            std::vector<std::pair<std::string, ScoreDumpEntry>> rows(scoreDump.begin(), scoreDump.end());
+            std::sort(rows.begin(), rows.end(), [](const auto& l, const auto& r) { return l.second.total > r.second.total; });
+            for (const auto& [key, e] : rows) {
+                std::fprintf(stderr, "   %-14s total %10.2f = parent %10.2f + reader %8.2f + obs %8.2f  (x%d y%d r%d rise%d)
+",
+                             key.c_str(), e.total, e.parent, e.reader, e.observation, e.x, e.y, e.rotation, e.rise);
+            }
+        }
         if (candidates.empty()) {
             // A legal history cannot be continued. Preserve the best legal
             // prefix and make the remaining segment explicitly unresolved so
