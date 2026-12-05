@@ -141,3 +141,11 @@
 - Nothing "broke": the focus runs were compared with a baseline that used a different env.
   Fix for the future: a focus control must use the same exe AND the same env; regress.py should refuse
   (or warn on) a baseline whose recorded env differs.
+
+### Settings unified (2026-12-06)
+
+- tools/engine-settings.json is the one place for result-changing settings; PPT Lab
+  (run-ppt-stream-analysis.ps1) and tools/regress.py both read it. s1 = the v92i-hm9 flags, no reader.
+- Partial labhalf-s1-v6 (stopped at 15/19 groups, 580 matches): fixable attack errors s1+v6 0,
+  hm9 0, rd-v5-b 1 (r8NZ#4); 224 matches differ from hm9; time 5,575 s vs 6,319 s (within run-to-run noise).
+- Production runs 3 workers; the flags were measured with 2. Watch the first PPT Lab analyses for VRAM trouble.
