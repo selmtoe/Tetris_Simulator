@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -114,11 +115,13 @@ class DriftCache:
             self._data.setdefault('files', {})
         return self._data
 
-    def get(self, recovered: Path) -> dict:
-        try:
-            stamp = recovered.stat().st_mtime_ns
-        except OSError:
-            return {}
+    def get(self, recovered: Path, stamp: int | None = None) -> dict:
+        """stamp は recovered の st_mtime_ns（recovered_entry で取ったもの。省けばここで stat する）。"""
+        if stamp is None:
+            try:
+                stamp = recovered.stat().st_mtime_ns
+            except OSError:
+                return {}
         key = str(recovered)
         with self._lock:
             files = self._load()['files']
@@ -145,12 +148,29 @@ class DriftCache:
                 pass
 
 
-def recovered_file(manifest: Path, index: int) -> Path | None:
-    folder = Path(manifest).parent / f'match_{index:03d}' / 'simulator'
+def recovered_entry(manifest: Path | str, index: int) -> tuple[Path, int] | None:
+    """試合の *_recovered.json と、その更新時刻（st_mtime_ns）。無ければ None。
+
+    os.scandir で1回だけ走査する。Windows ではディレクトリ走査の結果に更新時刻が
+    入っているので、ファイルごとの stat が要らない（全 6,500 試合を見る集計で、
+    listdir + stat の半分以下の時間になる）。選ぶファイルは recovered_file と同じ
+    （走査順で最初のもの）。
+    """
+    folder = os.path.join(os.path.dirname(os.fspath(manifest)), f'match_{index:03d}', 'simulator')
     try:
-        for item in folder.iterdir():
-            if item.name.endswith('_recovered.json'):
-                return item
+        with os.scandir(folder) as scan:
+            for item in scan:
+                if item.name.endswith('_recovered.json'):
+                    try:
+                        stamp = item.stat().st_mtime_ns
+                    except OSError:
+                        return None
+                    return Path(item.path), stamp
     except OSError:
         return None
     return None
+
+
+def recovered_file(manifest: Path, index: int) -> Path | None:
+    found = recovered_entry(manifest, index)
+    return found[0] if found else None

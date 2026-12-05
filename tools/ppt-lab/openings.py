@@ -227,12 +227,15 @@ class OpeningCache:
             self._data.setdefault('shapes', {})
         return self._data
 
-    def get(self, recovered: Path) -> dict:
-        """{'p1': {'key', 'flipped', 'extras'} | {'reason'}, 'p2': ...}"""
-        try:
-            stamp = recovered.stat().st_mtime_ns
-        except OSError:
-            return {}
+    def get(self, recovered: Path, stamp: int | None = None) -> dict:
+        """{'p1': {'key', 'flipped', 'extras'} | {'reason'}, 'p2': ...}
+
+        stamp は recovered の st_mtime_ns（走査で取ったもの。省けばここで stat する）。"""
+        if stamp is None:
+            try:
+                stamp = recovered.stat().st_mtime_ns
+            except OSError:
+                return {}
         name = str(recovered)
         with self._lock:
             hit = self._load()['files'].get(name)

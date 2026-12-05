@@ -27,16 +27,50 @@ from pathlib import Path
 
 
 def _dir_size(path: Path) -> int:
-    if not path.exists():
-        return 0
+    """フォルダの中のファイルの合計サイズ（サブフォルダも含む）。
+
+    os.scandir で走査する。Windows では走査の結果にサイズが入っているので、
+    ファイルごとの stat が要らない（名前画像 1万7千枚で rglob + stat の数分の一）。
+    """
     total = 0
-    for item in path.rglob('*'):
-        if item.is_file():
-            try:
-                total += item.stat().st_size
-            except OSError:
-                pass
+    pending = [os.fspath(path)]
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as scan:
+                for entry in scan:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file():
+                            total += entry.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
     return total
+
+
+def analysis_cache_files(batches: Path) -> list[Path]:
+    """解析キャッシュ（<バッチ>/analysis-cache.v1.json）の一覧。
+
+    解析（run-ppt-stream-analysis.ps1）はバッチの出力フォルダの直下にだけ書く。
+    以前は batches 全体を rglob していたが、試合ごとのフォルダまで 4万6千ファイルを
+    たどるので 1 回 3〜7 秒かかっていた（データ管理タブを開くたび）。
+    """
+    if not batches.is_dir():
+        return []
+    found = []
+    try:
+        with os.scandir(batches) as scan:
+            for entry in scan:
+                if entry.is_dir():
+                    candidate = os.path.join(entry.path, 'analysis-cache.v1.json')
+                    if os.path.isfile(candidate):
+                        found.append(Path(candidate))
+    except OSError:
+        return found
+    return found
 
 
 def data_info() -> dict:
@@ -44,7 +78,8 @@ def data_info() -> dict:
     data_dir = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'PPTLab'
     db = data_dir / 'pptlab.sqlite3'
     batches = ROOT_RUNTIME / 'data' / 'batches'
-    caches = list(batches.rglob('analysis-cache.v1.json')) if batches.exists() else []
+    caches = analysis_cache_files(batches)
+    videos = STORE.videos()
     return {
         'version': VERSION,
         'dataDir': str(data_dir),
@@ -53,8 +88,8 @@ def data_info() -> dict:
         'cropSize': _dir_size(CROP_DIR),
         'analysisCacheSize': sum(item.stat().st_size for item in caches if item.is_file()),
         'analysisCacheCount': len(caches),
-        'videos': len(STORE.videos()),
-        'matches': sum(int(item.get('matchCount') or 0) for item in STORE.videos()),
+        'videos': len(videos),
+        'matches': sum(int(item.get('matchCount') or 0) for item in videos),
     }
 
 SETTINGS_SCHEMA = [
@@ -150,13 +185,14 @@ STARTED_AT = time.time()
 sys.path.insert(0, str(APP_ROOT))
 from store import Store  # noqa: E402
 from playerstats import MoveTimes, mix_baseline, player_stats  # noqa: E402
-from boarddrift import DriftCache, recovered_file  # noqa: E402
+from boarddrift import DriftCache, recovered_entry, recovered_file  # noqa: E402
 from openings import OpeningCache, key_of as opening_key_of, PIECES as OPENING_PIECES  # noqa: E402
 import models_registry  # noqa: E402
 from jobs import JobManager, ensure_ram_disk, ram_disk_info  # noqa: E402
 from jobs import batch_folder_name, find_ram_disk, local_proxy_path  # noqa: E402
-from namereview import NameReview, read_player_names, apply_names  # noqa: E402
-from namereview import SAME_IMAGE_THRESHOLD, _correlation, crop_vector, require_imaging  # noqa: E402
+from namereview import NameReview, read_player_names, read_winners, apply_names  # noqa: E402
+from namereview import SAME_IMAGE_THRESHOLD, _correlation, crop_pixels, crop_vector, require_imaging  # noqa: E402
+from namereview import save_crop_pixels, use_crop_pixel_file  # noqa: E402
 
 # 解析モデル（models\<id>\manifest.json）の置き場所。
 MODELS_DIR = models_registry.MODELS_DIR
@@ -813,7 +849,7 @@ def group_guesses(groups: list[dict], matches: list[dict]) -> list[dict]:
     return result
 
 
-def video_players(manifest: str, video_id: str = '') -> list[str]:
+def video_players(manifest: str, video_id: str = '', name_signature: str | None = None) -> list[str]:
     """登場プレイヤー名。名前を確認済みならその名前を使い、OCR の揺れは畳む。
 
     名前画像（解析直後に切り出した <指紋>.png）が残っていれば、それを第一キーに
@@ -830,7 +866,9 @@ def video_players(manifest: str, video_id: str = '') -> list[str]:
     # 作り直すのは解析結果が変わったときと、名前を保存・変更したとき（forget_video_players）だけ。
     # 1本の名前を登録するたびに全動画を作り直すと、保存のたびに数秒〜数十秒固まる。
     # 名前の記憶の版も入れる（改名・統合したら作り直す）
-    signature = 'image-groups-v3|' + _name_signature()
+    # name_signature: 一覧のように全動画を続けて見るときは、呼ぶ側で 1 回だけ求めて渡す
+    # （動画ごとに DB を開くと、裏の集計が動いている間は 1 回ごとに待たされる）
+    signature = 'image-groups-v3|' + (_name_signature() if name_signature is None else name_signature)
     cached = _PLAYER_CACHE.get(manifest)
     if cached and cached[0] == (stamp, signature):
         return cached[1]
@@ -1083,6 +1121,10 @@ def warm_match_summaries() -> None:
         for key in [key for key in cache if key not in alive]:
             cache.pop(key, None)
     _save_match_summary()
+    # 作り直しの途中では書き出しを間引いているので、最後にまとめて残す
+    save_crop_pixels()
+    if REVIEW is not None:
+        REVIEW.save_groups()
 
 
 _WARM_LOCK = threading.Lock()
@@ -1116,21 +1158,51 @@ def video_openings(manifest_text: str) -> dict[int, dict]:
     """動画の試合ごとの開幕 {試合番号: {'p1': {...}, 'p2': {...}}}。"""
     if OPENINGS is None or not manifest_text:
         return {}
-    manifest = Path(manifest_text)
-    try:
-        root = json.loads(manifest.read_text(encoding='utf-8-sig'))
-    except (OSError, json.JSONDecodeError):
+    indexes = manifest_match_indexes(manifest_text)
+    if indexes is None:
         return {}
     result = {}
+    for index in indexes:
+        # 試合ごとの recovered.json は外のツール（apply_latest_engine など）が manifest を
+        # 変えずに書き換えることがあるので、毎回走査して更新時刻で確かめる（1回の走査で済ませる）
+        found = recovered_entry(manifest_text, index)
+        if found is not None:
+            result[index] = OPENINGS.get(found[0], found[1])
+    return result
+
+
+_MANIFEST_INDEXES: dict[str, tuple] = {}
+_MANIFEST_INDEXES_LOCK = threading.Lock()
+
+
+def manifest_match_indexes(manifest_text: str) -> list[int] | None:
+    """manifest（batch-results.json）に並んでいる試合番号。読めなければ None。
+
+    manifest は 1 本 数百KB あり、全動画の集計のたびに読み直すと 1 回 0.5 秒以上かかる。
+    更新時刻と大きさが同じあいだは前回の結果を使う（書き換えられたら読み直す）。
+    """
+    try:
+        info = os.stat(manifest_text)
+    except OSError:
+        return None
+    stamp = (info.st_mtime_ns, info.st_size)
+    with _MANIFEST_INDEXES_LOCK:
+        cached = _MANIFEST_INDEXES.get(manifest_text)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    try:
+        root = json.loads(Path(manifest_text).read_text(encoding='utf-8-sig'))
+    except (OSError, json.JSONDecodeError):
+        return None
+    indexes = []
     for item in root.get('matches') or []:
         try:
-            index = int(item.get('index') or 0)
+            indexes.append(int(item.get('index') or 0))
         except (TypeError, ValueError):
             continue
-        recovered = recovered_file(manifest, index)
-        if recovered is not None:
-            result[index] = OPENINGS.get(recovered)
-    return result
+    with _MANIFEST_INDEXES_LOCK:
+        _MANIFEST_INDEXES[manifest_text] = (stamp, indexes)
+    return indexes
 
 
 def add_openings(data: dict, manifest: Path) -> dict:
@@ -1234,8 +1306,11 @@ def openings_overview() -> dict:
                 group['count'] += 1
                 extras = info.get('extras') or []
                 if extras:
-                    signature = json.dumps(extras, separators=(',', ':'))
-                    kind = group['extraKinds'].setdefault(signature, {'extras': extras, 'count': 0})
+                    # 名前の版（signature）とは別の変数にする。以前は同じ名前で上書きしていたため、
+                    # 次の動画からまとめ（video_match_summary）が毎回「古い」と判定され、
+                    # 全動画の名前画像の照合をやり直していた（テンプレ画面が数分かかっていた）
+                    extras_key = json.dumps(extras, separators=(',', ':'))
+                    kind = group['extraKinds'].setdefault(extras_key, {'extras': extras, 'count': 0})
                     kind['count'] += 1
                 if info.get('flipped'):
                     group['flipped'] += 1
@@ -1512,8 +1587,10 @@ def _collect_sides(period: str = 'all', only: str | None = None) -> tuple[dict[s
         rows = video_match_summary(video, signature, save=False)
         if rows is None:
             continue
-        openings_by_match = video_openings(str(video.get('manifest') or ''))
         changed = changed or before is not _load_match_summary().get(str(video['id']))
+        if only is not None and not any(only in (row[1], row[2]) for row in rows):
+            continue                  # この人が出ていない動画は、開幕を調べなくてよい
+        openings_by_match = video_openings(str(video.get('manifest') or ''))
         for index, p1, p2, winner, autosave in rows:
             names = {'p1': p1, 'p2': p2}
             for side, other in (('p1', 'p2'), ('p2', 'p1')):
@@ -1560,8 +1637,9 @@ def attack_baseline(wait: bool = False) -> dict | None:
         # 基準に入れるのは、タグ一覧に出ているプレイヤー（名前確認で名前が付いた人）だけ。
         # 名前が付いていない組は統計では OCR の文字のまま数えられ、別人が1人に混ざるため
         tagged: set[str] = set()
+        signature = _name_signature()
         for video in STORE.videos():
-            tagged.update(video_players(str(video.get('manifest') or ''), str(video['id'])))
+            tagged.update(video_players(str(video.get('manifest') or ''), str(video['id']), signature))
         per_player = {name: player_stats(name, sides, move_times)['apm']
                       for name, sides in by_name.items() if name in tagged}
         _BASELINE.update({'key': key, 'value': mix_baseline(per_player)})
@@ -1672,9 +1750,9 @@ def match_analysis_info(manifest: Path) -> dict[int, dict]:
         decision = item.get('start_decision') or {}
         drift = {}
         if DRIFT is not None:
-            recovered = recovered_file(manifest, index)
-            if recovered is not None:
-                drift = DRIFT.get(recovered)
+            found = recovered_entry(manifest, index)
+            if found is not None:
+                drift = DRIFT.get(found[0], found[1])
         info[index] = {
             'status': str(item.get('status') or ''),
             'opening': str(decision.get('final_rule') or '') == 'forced-empty-opening-export',
@@ -2036,8 +2114,9 @@ class Handler(BaseHTTPRequestHandler):
             videos = STORE.videos()
             settings = STORE.settings()
             auto_tags = bool(settings.get('autoTags', True))
+            signature = _name_signature()
             for video in videos:
-                players = video_players(video.get('manifest', ''), str(video.get('id') or ''))
+                players = video_players(video.get('manifest', ''), str(video.get('id') or ''), signature)
                 video['players'] = players
             if not settings.get('playerTagsSplit'):
                 # 1回だけ: 以前 tag_links に入れていたプレイヤー名（と OCR の旧名）を外す
@@ -2045,10 +2124,11 @@ class Handler(BaseHTTPRequestHandler):
                                          + sorted(manifest_player_names(video.get('manifest', '')))
                                          for video in videos})
                 STORE.set_setting('playerTagsSplit', True)
+            tags_by_target = STORE.tags_by_target()
             for video in videos:
                 # tags = 通常のタグ（黄色・緑）だけ。プレイヤータグ（青）は autoTags、配信者タグ（赤）は channel で別に渡す。
                 # 同じ名前でも別のタグとして扱う（例: プレイヤー「いんたい」と配信者「いんたい」）
-                video['tags'] = [name for name in STORE.tags_for(video['id']) if name != '動画解析']
+                video['tags'] = [name for name in tags_by_target.get(str(video['id']), []) if name != '動画解析']
                 video['autoTags'] = [name for name in video['players'] if name] if auto_tags else []
                 job = JOBS.latest_for_video(video['id']) if JOBS else None
                 if job:
@@ -2569,7 +2649,7 @@ class Handler(BaseHTTPRequestHandler):
                             pass
             elif kind == 'analysis':
                 batches = ROOT_RUNTIME / 'data' / 'batches'
-                for item in list(batches.rglob('analysis-cache.v1.json')) if batches.exists() else []:
+                for item in analysis_cache_files(batches):
                     try:
                         freed += item.stat().st_size
                         item.unlink()
@@ -2725,13 +2805,14 @@ def make_visual_name_recall(crop_dir: Path, store, threshold: float = 0.985):
             with os.scandir(crop_dir) as scan:
                 for entry in scan:
                     if entry.name.lower().endswith('.png') and entry.is_file():
-                        entries.append((entry.path, entry.stat().st_mtime_ns))
+                        info = entry.stat()
+                        entries.append((entry.path, info.st_mtime_ns, info.st_size))
         except OSError:
             entries = []
         entries.sort()
-        files = [Path(path) for path, _mtime in entries]
+        files = [Path(path) for path, _mtime, _size in entries]
         stamp = (str(crop_dir), len(files),
-                 max((mtime for _path, mtime in entries), default=0))
+                 max((mtime for _path, mtime, _size in entries), default=0))
         with lock:
             state['checked'] = time.monotonic()
             if state['stamp'] == stamp:
@@ -2746,25 +2827,26 @@ def make_visual_name_recall(crop_dir: Path, store, threshold: float = 0.985):
                 return state
             rows = []
             fingerprints = []
-            for path in files:
-                try:
-                    with Image.open(path) as image:
-                        thumb = image.convert('L').resize(
-                            (THUMB_WIDTH, THUMB_HEIGHT), Image.LANCZOS)
-                        pixels = np.asarray(thumb, dtype=np.float32).reshape(-1)
-                except (OSError, ValueError):
+            # 画素は namereview.crop_pixels が更新時刻・大きさごとに覚えている。
+            # 名前画像が 1 枚増えるたびに全 1万7千枚を開き直すと 30 秒以上かかり、その間
+            # 名前の照合（名前確認画面・一覧）が止まっていた。開くのは新しい画像だけにする。
+            for path, mtime, size in entries:
+                raw = crop_pixels(path, (mtime, size))
+                if raw is None:
                     continue
+                pixels = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
                 deviation = float(pixels.std())
                 if deviation < 1.0:  # _normalize と同じ判定（平坦な画像は捨てる）
                     continue
                 rows.append((pixels - pixels.mean()) / deviation)
-                fingerprints.append(path.stem)
+                fingerprints.append(Path(path).stem)
             named = store.names_for_fingerprints(fingerprints) if rows else {}
             keep = [i for i, fingerprint in enumerate(fingerprints) if named.get(fingerprint)]
             if not keep:
                 return state
             state['matrix'] = np.stack([rows[i] for i in keep])
             state['names'] = tuple(named[fingerprints[i]] for i in keep)
+            save_crop_pixels()
             return state
 
     def recall(vector) -> str | None:
@@ -2798,17 +2880,13 @@ _DIAG_LOCK = threading.Lock()
 
 
 def _diag_winners(video: dict, manifest: Path) -> dict[int, str]:
+    # 勝敗だけ読む（以前は REVIEW.light で全試合の autosave の名前まで読んでいて、
+    # 起動直後の診断で 6,500 ファイルを開いていた）
     try:
-        light = REVIEW.light(str(video['id']), manifest) if REVIEW is not None else {}
+        winners = read_winners(manifest)
     except Exception:  # noqa: BLE001 - 勝敗が取れなくても診断は出す
-        light = {}
-    out = {}
-    for row in light.get('matches') or []:
-        try:
-            out[int(row.get('index') or 0)] = str(row.get('winner') or '')
-        except (TypeError, ValueError):
-            continue
-    return out
+        winners = {}
+    return {index: str(item.get('winner') or '') for index, item in winners.items()}
 
 
 def diagnose_video(video: dict) -> list[dict]:
@@ -2888,9 +2966,12 @@ def main() -> int:
     def gated(recall):
         return lambda *args, **kwargs: recall(*args, **kwargs) if AUTO_APPLY_NAMES[0] else None
 
+    # 名前画像の画素（照合用）の保存分を読む。無い・古いものはその画像だけ開き直す
+    use_crop_pixel_file(args.data / 'cache' / 'crop-pixels.bin', CROP_DIR)
     REVIEW = NameReview(args.data / 'cache', find_ffmpeg(), gated(STORE.recall_name),
                         gated(STORE.recall_name_by_text),
-                        gated(make_visual_name_recall(CROP_DIR, STORE)), crop_dir=CROP_DIR)
+                        gated(make_visual_name_recall(CROP_DIR, STORE)), crop_dir=CROP_DIR,
+                        recall_many=gated(STORE.names_for_fingerprints))
     # プレイヤー集計用のまとめを裏で作っておく（起動直後の最初の集計を待たせない）
     schedule_summary_warm(delay=1.0)
     global OPENINGS
