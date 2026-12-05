@@ -805,6 +805,16 @@ try {
         $env:TR_NVDEC_QUEUE_FRAME_STRIDE = '1'
         $env:TR_OPENING_PIECE_FLEXIBLE = '1'
         $env:TR_OPENING_RESOLVE = '1'
+        # 区間読み取りモデル v6（v92i エンジンと組み合わせて検証済み、2026-12-05）。
+        # ファイルが無ければ使わない（エンジンは読み取り無しで動く）。
+        $phaseReader = Join-Path $PSScriptRoot 'video-recovery-runtime\models\phase_reader_v6.onnx'
+        if (Test-Path -LiteralPath $phaseReader) {
+            $env:TR_PHASE_READER_MODEL = $phaseReader
+            $env:TR_PHASE_READER_WEIGHT = '1'
+        } else {
+            Remove-Item Env:TR_PHASE_READER_MODEL -ErrorAction SilentlyContinue
+            Remove-Item Env:TR_PHASE_READER_WEIGHT -ErrorAction SilentlyContinue
+        }
         & $batch $source --detect $output $sceneModel $boardModel $settings 2>&1 |
             ForEach-Object {
                 $line = [string]$_
