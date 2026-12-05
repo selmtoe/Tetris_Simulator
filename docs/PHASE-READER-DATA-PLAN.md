@@ -83,3 +83,10 @@
 - 1,378 秒。火力が合わない試合 6 → 5（r8NZ #4 が直った、新しく壊れた試合なし）。
 - 手が変わった 23 試合（映像不良で揺れる試合を除く）は、すべて「版によって手が変わる・壊れる」で選ばれた試合。どの版でも変わらない試合から無作為に選んだ見張り 30 試合は 1 つも変わらなかった。
 - v6 は不安定な試合だけを動かし、安定した試合は壊していない。本番に入れる候補（入れるかは本人が決める）。
+
+### 2026-12-05 本番に導入（本人の指示）
+- 本番は v81 exe（読み取りなし）だった。focus 120 試合の火力が合わない試合: v81 8 / v92i（読み取りなし）4 / v92i＋v6 5。v92i＋v6 は v81 より 21% 速い。
+- 導入: `bin/TetrisVideoRecovery_stream.exe` を v92i-hold-lowmem（3407823d16a9）に入れ替え（v81 は frozen/engines/d841732db6c1_* に保存済み）、`video-recovery-runtime/models/phase_reader_v6.onnx` を追加、`tools/run-ppt-stream-analysis.ps1` がこのファイルがあれば `TR_PHASE_READER_MODEL`/`TR_PHASE_READER_WEIGHT=1` を渡す。
+- 試験クリップを本番と同じラッパーで解析し、v6 の読み込みと試合の完了を確認。
+- 残り: zebCVQwyhdk #16 は v6 を入れると火力が合わなくなる（読み取りなしの v92i では正常）。原因はまだ調べていない。
+- 戻すとき: models/phase_reader_v6.onnx を消せば読み取りなし、exe は frozen/engines/d841732db6c1_tetrace-v1.0-ppt-v81.exe を bin に戻す。
