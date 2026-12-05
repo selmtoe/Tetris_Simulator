@@ -124,3 +124,20 @@
 - zeb#16 / r8NZ#4 break in focus mode with or without the reader; my standalone v93 runs matched
   (reader and no reader identical) because both were in focus mode.
 - Rule: always compare a focus run with a focus control of the same exe, never with the full-run baseline.
+
+### Second correction: why zeb#16 / r8NZ#4 "broke" (2026-12-06)
+
+- The segments are NOT the cause: zeb#16 and r8NZ#4 segments in focus-v92i-noreader are byte-identical to
+  labhalf-v92i-hm9 (only classification_runs items are stripped, which the engine does not use).
+- The real difference is the env. labhalf-v92i-hm9 ran with 10 extra flags (FRAME_STATE_MODEL/VOTE,
+  BEAM_HOLD(+UNCLEAR), QUEUE_HOLD_MODEL, SEED_LAST_BEFORE_ADVANCE, QUEUE_SLOT_RELIABILITY, CLEAR_GAP_REJECT,
+  SHORT_PHASE_HEAD_*). Every focus run (and production, run-ppt-stream-analysis.ps1) runs without them.
+  The log shows it too: order_temporal_vote samples=16 in hm9 vs samples=8 in focus.
+- zeb#16 attack-bad by run: rd-v4-b True, rd-v5-b True (thin env), every focus run True; v89b-head45,
+  v91b, v91j, v91j-hm, abl-nobh, abl-noqs2, v92i-hm9 False; abl-nofs (hm9 without frame-state) True.
+  So zeb#16 is already broken in the thin/production env and needs the frame-state model to be right.
+- r8NZ#4 flips with almost any change (rd-v4-b ok, rd-v5-b bad, v91j bad, v91j-hm ok, abl-nobh bad,
+  focus-rd-v6 ok, focus v7/no reader bad): an unstable match, not a regression of one change.
+- Nothing "broke": the focus runs were compared with a baseline that used a different env.
+  Fix for the future: a focus control must use the same exe AND the same env; regress.py should refuse
+  (or warn on) a baseline whose recorded env differs.
