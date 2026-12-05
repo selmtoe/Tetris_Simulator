@@ -2316,14 +2316,12 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
         }
 
         if (dumpScores) {
-            std::fprintf(stderr, "[rscore] step %zu t=%.3f reader=%d prevPiece=%c
-", step, item.timeSeconds,
+            std::fprintf(stderr, "[rscore] step %zu t=%.3f reader=%d prevPiece=%c\n", step, item.timeSeconds,
                          useReader ? 1 : 0, cellChar(previous.piece));
             std::vector<std::pair<std::string, ScoreDumpEntry>> rows(scoreDump.begin(), scoreDump.end());
             std::sort(rows.begin(), rows.end(), [](const auto& l, const auto& r) { return l.second.total > r.second.total; });
             for (const auto& [key, e] : rows) {
-                std::fprintf(stderr, "   %-14s total %10.2f = parent %10.2f + reader %8.2f + obs %8.2f  (x%d y%d r%d rise%d)
-",
+                std::fprintf(stderr, "   %-14s total %10.2f = parent %10.2f + reader %8.2f + obs %8.2f  (x%d y%d r%d rise%d)\n",
                              key.c_str(), e.total, e.parent, e.reader, e.observation, e.x, e.y, e.rotation, e.rise);
             }
         }
