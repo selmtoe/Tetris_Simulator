@@ -10,7 +10,7 @@ usage: py -3.11 train_reader_v4.py <out.pt> <train npz...> [--val <npz...>] [--e
        py -3.11 train_reader_v4.py --eval <model.pt> <npz...>
 ONNX: export_reader_v4.py（入力に pos が増える）
 """
-import argparse, math, random, sys, time
+import argparse, math, os, random, sys, time
 from pathlib import Path
 import numpy as np
 import torch
@@ -38,6 +38,17 @@ class PhaseReaderT(nn.Module):
             nn.init.zeros_(blk[2].weight); nn.init.zeros_(blk[2].bias)
         self.out = nn.Conv2d(width, 9, 1)
         self.register_buffer('rows', torch.linspace(0, 1, 20).view(1, 1, 20, 1).expand(1, 1, 20, 10).clone())
+        # v7: piece_gate=0 ignores the active/HOLD inputs. The engine asks the reader once per
+        # HOLD-order hypothesis with that hypothesis' pieces; a reader that uses them returns a
+        # different board for each hypothesis, so the evidence judging a hypothesis depended on
+        # it (zebCVQwyhdk #16 P2: the true order J, I-tetris got a worse board and lost).
+        # TR_READER_NO_PIECES=1 at construction trains such a model; the gate is saved with it.
+        self.register_buffer('piece_gate', torch.zeros(1) if os.environ.get('TR_READER_NO_PIECES') == '1' else torch.ones(1))
+
+    def load_state_dict(self, state_dict, strict=True):
+        state = dict(state_dict)
+        state.setdefault('piece_gate', torch.ones(1))   # models before v7 used the pieces
+        return super().load_state_dict(state, strict)
 
     def forward(self, logits, active, hold, short, pos):
         """logits (N,K,200,9) / active, hold (N,7) / short (N,1) / pos (N,K) 区間内の位置 0..1"""
@@ -48,8 +59,8 @@ class PhaseReaderT(nn.Module):
                  p.mean(1).permute(0, 2, 1).reshape(n, 9, 20, 10),
                  p.max(1).values.permute(0, 2, 1).reshape(n, 9, 20, 10),
                  p.min(1).values.permute(0, 2, 1).reshape(n, 9, 20, 10),
-                 active.view(n, 7, 1, 1).expand(n, 7, 20, 10),
-                 hold.view(n, 7, 1, 1).expand(n, 7, 20, 10),
+                 (active * self.piece_gate).view(n, 7, 1, 1).expand(n, 7, 20, 10),
+                 (hold * self.piece_gate).view(n, 7, 1, 1).expand(n, 7, 20, 10),
                  short.view(n, 1, 1, 1).expand(n, 1, 20, 10),
                  self.rows.expand(n, 1, 20, 10),
                  pos.view(n, K, 1, 1).expand(n, K, 20, 10)]
