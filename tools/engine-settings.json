@@ -1,0 +1,25 @@
+{
+  "_doc": [
+    "The one set of engine settings that change analysis results.",
+    "Read by tools/run-ppt-stream-analysis.ps1 (PPT Lab / production) and tools/regress.py (tests).",
+    "Machine settings (workers, RAM/VRAM budgets) stay in each tool; only result-changing TR_ settings go here.",
+    "A value starting with models/ is a file in tools/video-recovery-runtime/models/.",
+    "Copies of every model are in frozen/models/. Change this file only after a full labhalf run."
+  ],
+  "version": "s1-v92i-hm9",
+  "env": {
+    "TR_NVDEC_QUEUE_FRAME_STRIDE": "1",
+    "TR_OPENING_PIECE_FLEXIBLE": "1",
+    "TR_OPENING_RESOLVE": "1",
+    "TR_SHORT_PHASE_HEAD_FRACTION": "0.45",
+    "TR_SHORT_PHASE_HEAD_WHOLE": "1",
+    "TR_CLEAR_GAP_REJECT": "1",
+    "TR_FRAME_STATE_MODEL": "models/frame_state.bin",
+    "TR_FRAME_STATE_VOTE": "1",
+    "TR_BEAM_HOLD": "2",
+    "TR_BEAM_HOLD_UNCLEAR": "1",
+    "TR_SEED_LAST_BEFORE_ADVANCE": "1",
+    "TR_QUEUE_SLOT_RELIABILITY": "1",
+    "TR_QUEUE_HOLD_MODEL": "models/next_hold_v9_s03sh3p5e12.onnx"
+  }
+}

@@ -15,8 +15,11 @@ Guarantees (HANDOFF.md section 3):
   * the exe being replaced is archived in frozen/engines/ before deploying
   * snapshot_engine.py runs after every deploy
   * main56 (all 56 matches, --detect) always runs; outputs go to a fresh dir
-  * every TR_* variable is removed from the engine's environment except
-    TR_NVDEC_QUEUE_FRAME_STRIDE=1 and the ones passed with --env
+  * every TR_* variable is removed from the engine's environment; the engine gets
+    the shared result settings in tools/engine-settings.json (same file PPT Lab uses;
+    --settings none for the old bare set), the machine settings below, then --env
+  * the baseline's recorded result settings are compared with this run's; a
+    difference is printed loudly and stored in the record (settingsMismatch)
   * the replay validator runs on every trace; any error fails the run and, if
     this run deployed a new exe, the previous exe is restored
   * traces are compared with the golden baseline (same suite, same mode)
@@ -127,7 +130,43 @@ def expand_suites(names, cfg):
     return out
 
 
-def engine_env(extra):
+SETTINGS = ROOT / "tools" / "engine-settings.json"
+RUNTIME_DIR = ROOT / "tools" / "video-recovery-runtime"
+# machine/resource settings: never change results, never compared between runs
+MACHINE_KEYS = {"TR_BATCH_WORKERS", "TR_BATCH_RAM_RESERVE_MB", "TR_BOARD_WORKERS", "TR_BATCH_WORKER_RAM_MB",
+                "TR_BATCH_WORKER_VRAM_MB", "TR_BATCH_VRAM_RESERVE_MB", "TR_BATCH_RELEASE_DELAY_SECONDS",
+                "TR_BATCH_CPU_MODE"}
+
+
+def load_settings(path):
+    """tools/engine-settings.json -> (version, {TR_: value}) with models/ paths made absolute."""
+    if path in (None, "", "none"):
+        return "none", {}
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    env = {}
+    for k, v in doc["env"].items():
+        v = str(v)
+        if v.startswith("models/"):
+            f = RUNTIME_DIR / v
+            if not f.is_file():
+                raise SystemExit(f"refused: settings file {path} needs {f} (copies are in frozen/models/)")
+            v = str(f).replace("\\", "/")
+        env[k] = v
+    return doc.get("version", "?"), env
+
+
+def result_env(tr_env):
+    """The settings that change results, with model paths reduced to file names
+    (R:/x.onnx and tools/.../models/x.onnx are the same model when the bytes match)."""
+    out = {}
+    for k, v in tr_env.items():
+        if k in MACHINE_KEYS:
+            continue
+        out[k] = Path(v).name if ("/" in v or "\\" in v) else v
+    return out
+
+
+def engine_env(extra, settings=str(SETTINGS)):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("TR_")}
     env["TR_NVDEC_QUEUE_FRAME_STRIDE"] = "1"
     # 2026-11-12: 3 workers overflow the 8 GB GPU (~2.5-3 GB each) and run 4-6x slower;
@@ -141,12 +180,45 @@ def engine_env(extra):
     env["TR_BATCH_RAM_RESERVE_MB"] = "512"
     env["TR_OPENING_PIECE_FLEXIBLE"] = "1"
     env["TR_OPENING_RESOLVE"] = "1"
+    # 2026-12-06: result settings come from one file shared with PPT Lab, so a test
+    # can no longer run with different settings from production by accident.
+    version, shared = load_settings(settings)
+    env.update(shared)
     for kv in extra:
         k, _, v = kv.partition("=")
         if not k.startswith("TR_"):
             raise SystemExit(f"--env expects TR_NAME=value, got {kv!r}")
-        env[k] = v
-    return env, {k: v for k, v in env.items() if k.startswith("TR_")}
+        if v == "":
+            env.pop(k, None)  # --env TR_X= removes a shared setting
+        else:
+            env[k] = v
+    return env, {k: v for k, v in env.items() if k.startswith("TR_")}, version
+
+
+def baseline_env(baseline):
+    """Result settings recorded for `baseline` in REGRESSION-LOG.jsonl (last record wins)."""
+    found = None
+    log = ROOT / "frozen" / "REGRESSION-LOG.jsonl"
+    if not baseline or not log.is_file():
+        return None
+    names = {baseline, f"labhalf-{baseline}"}
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("label") in names:
+            found = r.get("env") or {}
+    return found
+
+
+def settings_mismatch(baseline, tr_env):
+    base = baseline_env(baseline)
+    if base is None:
+        return None
+    a, b = result_env(base), result_env(tr_env)
+    diff = {k: [a.get(k), b.get(k)] for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)}
+    return diff
 
 
 # ---------------------------------------------------------------- steps
@@ -355,14 +427,24 @@ def cmd_run(args):
     missing += [str(f) for n in suites for f in runtime_files(cfg, n).values() if not f.is_file()]
     if missing:
         raise SystemExit("refused: missing inputs: " + ", ".join(missing))
-    env, tr_env = engine_env(args.env)
-    say(f"label={label} baseline={baseline} suites={','.join(suites)} env={tr_env}")
+    env, tr_env, settings_version = engine_env(args.env, args.settings)
+    say(f"label={label} baseline={baseline} suites={','.join(suites)} settings={settings_version} env={tr_env}")
+    mismatch = settings_mismatch(baseline, tr_env)
+    if mismatch:
+        say("!" * 72)
+        say(f"WARNING: baseline {baseline!r} ran with different result settings; differences in the")
+        say("compare may come from these, not from your change  (key: baseline -> this run)")
+        for k, (a, b) in mismatch.items():
+            say(f"    {k}: {a} -> {b}")
+        say("!" * 72)
     if args.dry_run:
         return 0
 
     record = {"savedAt": now(), "label": label, "note": args.note, "baseline": baseline,
               "git": git("rev-parse", "HEAD"), "gitDirty": git("status", "--porcelain") != "",
-              "env": tr_env, "suites": [], "deployed": False}
+              "env": tr_env, "settings": settings_version, "suites": [], "deployed": False}
+    if mismatch:
+        record["settingsMismatch"] = mismatch
     WORK.joinpath(label).mkdir(parents=True)
     if args.next_model:
         apply_next_model(cfg, label, args.next_model)
@@ -553,7 +635,11 @@ def main(argv=None):
     r.add_argument("--skip-build", action="store_true")
     r.add_argument("--exe", help="with --skip-build: test this exe instead of building")
     r.add_argument("--no-deploy", action="store_true", help="run from a temp name; bin exe untouched, no snapshot")
-    r.add_argument("--env", action="append", default=[], metavar="TR_NAME=value")
+    r.add_argument("--env", action="append", default=[], metavar="TR_NAME=value",
+                   help="override one setting; TR_NAME= (empty) removes a shared setting")
+    r.add_argument("--settings", default=str(SETTINGS),
+                   help="result settings file (default tools/engine-settings.json, shared with PPT Lab); "
+                        "'none' = the old bare set")
     r.add_argument("--scene-model", help="test this scene-classifier onnx for main56 (suites with their own scene model keep it)")
     r.add_argument("--scene-all", action="store_true", help="with --scene-model: use it for every suite, not only main56")
     r.add_argument("--next-model", help="test this NEXT/HOLD onnx without touching models/: a copy of "
