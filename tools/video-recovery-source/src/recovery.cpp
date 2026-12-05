@@ -5182,8 +5182,26 @@ public:
         // v88 (reader v4): each frame's position inside the phase window (0 = start, 1 = end of
         // the used part, the same rule as the training data). Only for models with a "pos" input.
         std::vector<float> position(m * K, 0.0f);
+        // v93: pick the K frames only inside the phase window, the rule the reader was trained
+        // with (build_phase_data.py: start .. start + duration - 0.85 s for long phases). Picking
+        // them over the whole phase fed a long phase's tail -- this piece already locked, its
+        // clear flash, the next spawn -- as "position 1" frames the model never saw, and it read
+        // that board as the previous lock (zebCVQwyhdk #16 P2: J then I-tetris became I then J).
+        // TR_READER_WINDOW_FRAMES=0 restores the old whole-phase picking.
+        static const bool windowFrames = [] {
+            const char* v = std::getenv("TR_READER_WINDOW_FRAMES");
+            return !(v && std::string(v) == "0");
+        }();
         for (std::size_t j = 0; j < m; ++j) {
-            const auto& list = *samples[used[j]];
+            const auto& all = *samples[used[j]];
+            std::vector<BoardObservation> inside;
+            if (windowFrames && windows && used[j] < windows->size()) {
+                const double to = (*windows)[used[j]].second;
+                for (const BoardObservation& sample : all)
+                    if (sample.timeSeconds <= to + 1e-4) inside.push_back(sample);
+                if (inside.empty()) inside.push_back(all.front());
+            }
+            const auto& list = inside.empty() ? all : inside;
             for (int k = 0; k < K; ++k) {
                 const std::size_t pick = list.size() == 1 ? 0 : static_cast<std::size_t>(
                     std::lround(static_cast<double>(k) * (list.size() - 1) / (K - 1)));
@@ -5752,10 +5770,44 @@ std::vector<TimelineStep> buildRawTimeline(const std::vector<QueuePhase>& phases
             windows[i] = {from, from + std::max(usable, 1.0 / 30)};
         }
         reader->readMany(requests, actives, holds, read, ok, &windows);
+        // TR_READER_DUMP=a,b (debug): the reader's most likely board for phases overlapping [a, b]
+        // seconds, with its sampling window and the frames it could pick from.
+        double dumpFrom = -1, dumpTo = -1;
+        if (const char* dump = std::getenv("TR_READER_DUMP"))
+            if (std::sscanf(dump, "%lf,%lf", &dumpFrom, &dumpTo) != 2) dumpFrom = dumpTo = -1;
         for (std::size_t i = 0; i < result.size(); ++i) {
             if (!ok[i]) continue;
             result[i].readerProbabilities = read[i];
             result[i].hasReaderEvidence = true;
+            if (dumpTo >= 0 && phases[i].end >= dumpFrom && phases[i].start <= dumpTo) {
+                std::string text;
+                for (int y = 0; y < VisibleRows; ++y) {
+                    std::string row;
+                    bool any = false;
+                    for (int x = 0; x < BoardWidth; ++x) {
+                        const int cell = y * BoardWidth + x;
+                        Cell best = Cell::Empty;
+                        float bestP = -1;
+                        for (Cell c : {Cell::Empty, Cell::Garbage, Cell::S, Cell::Z, Cell::L, Cell::J, Cell::O, Cell::I, Cell::T}) {
+                            const float p = read[i][probabilityIndex(cell, c)];
+                            if (p > bestP) { bestP = p; best = c; }
+                        }
+                        row += best == Cell::Empty ? '.' : best == Cell::Garbage ? 'G' : cellChar(best);
+                        any = any || best != Cell::Empty;
+                    }
+                    if (any || !text.empty()) text += row + "|";
+                }
+                std::string frames;
+                if (i < samples.size())
+                    for (const BoardObservation& s : samples[i]) {
+                        char item[24];
+                        std::snprintf(item, sizeof item, " %.3f", s.timeSeconds);
+                        frames += item;
+                    }
+                std::fprintf(stderr, "[reader] %.3f-%.3f window %.3f-%.3f active=%c hold=%c frames:%s\n         %s\n",
+                             phases[i].start, phases[i].end, windows[i].first, windows[i].second,
+                             cellChar(phases[i].active), cellChar(phases[i].hold), frames.c_str(), text.c_str());
+            }
         }
     }
 #endif
