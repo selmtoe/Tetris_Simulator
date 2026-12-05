@@ -101,3 +101,15 @@
   the reader score still prefers the wrong HOLD order even when both orders see the same reader board.
   Next: dump per-candidate reader scores for both orders at 32.9-34.5 s with v7.
 - Conclusion for now: no reader is best; v7 is not deployed.
+
+### zebCVQwyhdk#16 with v93 + v7 (2026-12-05)
+
+- Ran zeb (both focus matches) with v93-rscore (v93 reader window + TR_READER_SCORE_DUMP; frozen
+  243d05e6dd1e) with v7 and without the reader: every P1/P2 page and board is identical. zeb#16 is fixed.
+- So zeb#16 needed both fixes: v7 (no hypothesis active/HOLD input; v93+v6 still broke it) and v93
+  (only frames inside the trained window; v92i+v7 still broke it). With v92i, later passes fed the
+  reader 8-19 frames spanning the whole phase, including frames after the lock and the line-clear
+  flash, so it read a post-clear board and penalised the true line-clearing candidate's pre-clear fullBoard.
+- TR_BEAM_HOLD is off in the focus env, so the beam never compares HOLD options here (all dumped
+  candidates are op -1); the reader acts through placement choice inside the decoder's order.
+- Focus run focus-v93-rd-v7 started to measure the combination.
