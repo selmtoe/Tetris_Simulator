@@ -113,3 +113,14 @@
 - TR_BEAM_HOLD is off in the focus env, so the beam never compares HOLD options here (all dumped
   candidates are op -1); the reader acts through placement choice inside the decoder's order.
 - Focus run focus-v93-rd-v7 started to measure the combination.
+
+### Correction: the reader does not make focus results worse (2026-12-05)
+
+- focus-v92i-noreader (v92i exe, no reader, focus suite) vs v92i-hm9: attack-bad 6, new r8NZlHTZ0-Q#4 and
+  zebCVQwyhdk#16, 24 matches changed. Same exe/env as the baseline, so these come from the focus suite
+  itself (its segments were seeded from labhalf-rd-v5-b), not from the reader.
+- Earlier "no reader = 4" was the full-run baseline, compared against focus runs. Same-condition numbers
+  (focus suite, attack-bad): no reader 6, v7 (v92i) 6, v7 (v93) 6, v6 5.
+- zeb#16 / r8NZ#4 break in focus mode with or without the reader; my standalone v93 runs matched
+  (reader and no reader identical) because both were in focus mode.
+- Rule: always compare a focus run with a focus control of the same exe, never with the full-run baseline.
