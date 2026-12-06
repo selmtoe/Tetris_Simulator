@@ -69,6 +69,7 @@ pub mod rec {
     impl Bot for Recorder {
         fn name(&self) -> String { self.inner.name() }
         fn reset(&mut self) { self.inner.reset(); }
+        fn seed_game(&mut self, s: u64) { self.inner.seed_game(s); }
         fn choose(&mut self, v: &View) -> Option<Move> {
             let me = v.me;
             let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());

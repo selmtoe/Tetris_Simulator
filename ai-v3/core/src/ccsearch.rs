@@ -506,6 +506,7 @@ pub fn root_from_view(v: &View) -> SB {
 
 impl Bot for CcStyleBot {
     fn name(&self) -> String { self.label.clone() }
+    fn seed_game(&mut self, seed: u64) { self.seed = seed; }
     fn choose(&mut self, v: &View) -> Option<Move> {
         self.seed = self.seed.wrapping_add(1);
         let mut w = self.w.clone();

@@ -112,6 +112,8 @@ pub trait Bot: Send {
     /// Choose a move for me.current (hold allowed). Return None to give up (no legal move).
     fn choose(&mut self, v: &View) -> Option<Move>;
     fn reset(&mut self) {}
+    /// Per-game seed so that repeated runs give the same games (side = 0 or 1).
+    fn seed_game(&mut self, _seed: u64) {}
 }
 
 #[derive(Clone, Debug, Default)]
@@ -151,7 +153,7 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
 pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult {
     let mut ps = [PlayerState::new(cfg.seed, cfg.preview), PlayerState::new(cfg.seed, cfg.preview)];
     let mut rng = Rng::new(cfg.seed ^ 0xABCDEF);
-    for b in bots.iter_mut() { b.reset(); }
+    for (i, b) in bots.iter_mut().enumerate() { b.reset(); b.seed_game(cfg.seed.wrapping_mul(2654435761).wrapping_add(i as u64 * 7919)); }
     // Each player's planned lock: (lock time, move, rise time if clearing)
     let mut planned: [Option<(u32, Move)>; 2] = [None, None];
     let mut rise_at: [Option<u32>; 2] = [None, None];
