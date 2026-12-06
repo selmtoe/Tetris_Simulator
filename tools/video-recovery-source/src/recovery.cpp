@@ -7899,6 +7899,34 @@ bool healthierTrajectory(const TrajectoryHealth& trial,
     return trial.minimum > baseline.minimum + .000001;
 }
 
+// v97: a repair ladder trial re-solves the whole player, but it is triggered by
+// the first suspicious phase. The phases before it were healthy in the fast
+// pass (that is what made the later phase the first anomaly). A trial that fits
+// those earlier observations worse is trading good evidence for the broken
+// tail: aHzy #21 P1 (clip 50.6 s) the neural-ranker trial turned a vertical Z
+// seen for 1.2 s into a horizontal one 8 s before a video cut (clip 58.4 s),
+// because that branch fitted the unreconstructable post-cut boards slightly
+// better; the T-Spin Double built on the Z became a plain Double. Count matched
+// visible cells over the healthy prefix and reject trials that lose any.
+// TR_REPAIR_PREFIX_GUARD=0 disables it.
+bool repairDegradesHealthyPrefix(const std::vector<TimelineStep>& initial,
+                                 const std::vector<TimelineStep>& trial,
+                                 std::size_t anomalyPhase) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("TR_REPAIR_PREFIX_GUARD");
+        return !(v && std::string(v) == "0");
+    }();
+    if (!enabled || trial.size() != initial.size()) return false;
+    const std::size_t end = std::min(anomalyPhase, initial.size());
+    long initialMatched = 0, trialMatched = 0;
+    for (std::size_t phase = 0; phase < end; ++phase) {
+        if (initial[phase].action == "end") continue;
+        initialMatched += std::lround(visibleBoardMatchRatio(initial[phase]) * BoardWidth * VisibleRows);
+        trialMatched += std::lround(visibleBoardMatchRatio(trial[phase]) * BoardWidth * VisibleRows);
+    }
+    return trialMatched < initialMatched;
+}
+
 // v59: true when `piece` was clearly read as NEXT[0] during the half second
 // before the turn that starts at `turnStartSeconds` (the mino left NEXT[0]
 // when it spawned). Used to stop the board-driven identity repair from
@@ -8580,6 +8608,17 @@ bool repairSuspiciousTrajectoryForPlayer(const Settings& baseSettings,
     TrajectoryHealth bestHealth;
     std::string cause;
 
+    // v97: a trial that fits the healthy phases before the anomaly worse can
+    // never be adopted (see repairDegradesHealthyPrefix).
+    const auto guardPrefix = [&](const std::vector<TimelineStep>& trial,
+                                 TrajectoryHealth& health, const char* name) {
+        if (!repairDegradesHealthyPrefix(solved, trial, anomaly.phase)) return false;
+        health.unresolved = std::numeric_limits<int>::max();
+        std::cerr << "repair_prefix_guard=1 player=" << anomaly.player
+                  << " phase=" << anomaly.phase << " trial=" << name << '
+';
+        return true;
+    };
     // Returns false when the optional ceiling stopped the ladder. `best` is not
     // a usable timeline in that case, so the caller must keep the fast pass.
     const bool ladderCompleted = [&]() -> bool {
@@ -8588,6 +8627,7 @@ bool repairSuspiciousTrajectoryForPlayer(const Settings& baseSettings,
     bestHealth = trajectoryHealth(best);
     if (best.size() != raw.size()) bestHealth.unresolved =
         std::numeric_limits<int>::max();
+    guardPrefix(best, bestHealth, "widened");
     cause = trajectoryDifferenceCause(solved, best);
 
     // A false rise can still leave a superficially legal trajectory whose
@@ -8617,6 +8657,7 @@ bool repairSuspiciousTrajectoryForPlayer(const Settings& baseSettings,
         TrajectoryHealth garbageHealth = trajectoryHealth(garbageTrial);
         if (garbageTrial.size() != raw.size()) garbageHealth.unresolved =
             std::numeric_limits<int>::max();
+        guardPrefix(garbageTrial, garbageHealth, "garbage");
         if (healthierTrajectory(garbageHealth, bestHealth)) {
             best = std::move(garbageTrial);
             bestHealth = garbageHealth;
@@ -8639,6 +8680,7 @@ bool repairSuspiciousTrajectoryForPlayer(const Settings& baseSettings,
             TrajectoryHealth altHealth = trajectoryHealth(altTrial);
             if (altTrial.size() != raw.size()) altHealth.unresolved =
                 std::numeric_limits<int>::max();
+            guardPrefix(altTrial, altHealth, "garbage-holes");
             if (healthierTrajectory(altHealth, bestHealth)) {
                 best = std::move(altTrial);
                 bestHealth = altHealth;
@@ -8673,6 +8715,7 @@ bool repairSuspiciousTrajectoryForPlayer(const Settings& baseSettings,
         if (learnedLinearTrial.size() != raw.size()) {
             learnedLinearHealth.unresolved = std::numeric_limits<int>::max();
         }
+        guardPrefix(learnedLinearTrial, learnedLinearHealth, "learned-linear");
         if (std::getenv("TR_FALLBACK_DIAGNOSTICS")) {
             std::cerr << std::setprecision(12)
                       << "fallback_trial=learned-linear"
@@ -8715,8 +8758,9 @@ bool repairSuspiciousTrajectoryForPlayer(const Settings& baseSettings,
         TrajectoryHealth neuralHealth = trajectoryHealth(neuralTrial);
         if (neuralTrial.size() != raw.size()) neuralHealth.unresolved =
             std::numeric_limits<int>::max();
+        const bool neuralPrefixDegraded = guardPrefix(neuralTrial, neuralHealth, "neural");
         const bool neuralHealthier = healthierTrajectory(neuralHealth, bestHealth);
-        const bool neuralVisibleTie = neuralTieBreaksVisibleAmbiguity(
+        const bool neuralVisibleTie = !neuralPrefixDegraded && neuralTieBreaksVisibleAmbiguity(
             neuralTrial, neuralHealth, best, bestHealth);
         if (std::getenv("TR_FALLBACK_DIAGNOSTICS")) {
             std::cerr << std::setprecision(12)
