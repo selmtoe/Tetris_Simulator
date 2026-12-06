@@ -63,7 +63,11 @@ function makeAi(aiModel = 'cold-clear') {
     assert(!risen.player.isAiThinking && !risen.player.aiSearchInitialized, 'Garbage rise retained stale AI state.');
     assert(risen.player.aiRequestStartedAtMs.size === 0, 'Garbage rise retained stale request timing.');
     assert(risen.messages.some(message => message.type === 'reset'), 'Garbage rise did not reset the Cold Clear worker.');
-    assert(risen.player.board.slice(-2).every(row => row[4] === null && row.filter(Boolean).length === 9), 'Garbage rows were not applied as expected.');
+    // One rise is one block: with garbageRandomness 0 both rows share one hole column
+    // (each separate rise starts in a fresh random column, as in PPT2).
+    const risenRows = risen.player.board.slice(-2);
+    assert(risenRows.every(row => row.filter(Boolean).length === 9), 'Garbage rows were not applied as expected.');
+    assert(risenRows[0].indexOf(null) === risenRows[1].indexOf(null), 'Garbage rows of one rise did not share a hole column.');
 
     const gaRisen = makeAi('ga-v1');
     gaRisen.player.pendingGarbage = 2;
