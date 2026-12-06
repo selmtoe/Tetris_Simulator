@@ -472,6 +472,20 @@ static std::vector<QueueCnnPrediction> inferHoldSlots(const OnnxQueueModel& mode
         }
         capacity = wanted;
     }
+    // v96: a device-to-device cudaMemcpy/cudaMemcpy2D does not block the host, and
+    // ONNX Runtime's CUDA EP reads the buffer on its own non-blocking stream, so the
+    // model could run on the previous gather (another batch, or the other worker's
+    // frames) while this copy was still queued behind other GPU work. That gave
+    // confident HOLD readings of a piece that was not there (6UGC #4 P1 32.14-32.71 s:
+    // L read as I in the 2-worker run, correct when re-run). Copy on our own stream
+    // and wait for it before the model runs.
+    static cudaStream_t gatherStream = nullptr;
+    if (!gatherStream &&
+        cudaStreamCreateWithFlags(&gatherStream, cudaStreamNonBlocking) != cudaSuccess) {
+        gatherStream = nullptr;
+        error = "HOLD gather stream creation failed";
+        return {};
+    }
     // The usual case (every 6th slot) is one strided 2-D copy.
     std::size_t stride = slots.size() > 1 && slots[1] > slots[0] ? slots[1] - slots[0] : 0;
     for (std::size_t k = 2; k < slots.size() && stride; ++k) {
@@ -479,14 +493,15 @@ static std::vector<QueueCnnPrediction> inferHoldSlots(const OnnxQueueModel& mode
     }
     cudaError_t status = cudaSuccess;
     if (stride > 0) {
-        status = cudaMemcpy2D(buffer, bytes, deviceImages + slots[0] * values, stride * bytes,
-                              bytes, slots.size(), cudaMemcpyDeviceToDevice);
+        status = cudaMemcpy2DAsync(buffer, bytes, deviceImages + slots[0] * values, stride * bytes,
+                                   bytes, slots.size(), cudaMemcpyDeviceToDevice, gatherStream);
     } else {
         for (std::size_t k = 0; k < slots.size() && status == cudaSuccess; ++k) {
-            status = cudaMemcpy(buffer + k * values, deviceImages + slots[k] * values, bytes,
-                                cudaMemcpyDeviceToDevice);
+            status = cudaMemcpyAsync(buffer + k * values, deviceImages + slots[k] * values, bytes,
+                                     cudaMemcpyDeviceToDevice, gatherStream);
         }
     }
+    if (status == cudaSuccess) status = cudaStreamSynchronize(gatherStream);
     if (status != cudaSuccess) {
         error = std::string("HOLD gather failed: ") + cudaGetErrorString(status);
         return {};
