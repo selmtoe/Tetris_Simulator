@@ -56,6 +56,7 @@ pub struct PlayerState {
     pub received: u32,
     pub cleared: u32,
     pub attack_total: u32,
+    pub prev_ren: i32, pub max_ren: i32, pub tspins: u32, pub tetrises: u32, pub ren_hist: [u32; 16],
     pub last_pieces_ms: Vec<u32>, // time per piece (recent)
     pub seen: Vec<Piece>,    // every piece drawn so far, in order (public information)
     bag: Bag,
@@ -69,7 +70,7 @@ impl PlayerState {
         let mut seen = vec![current];
         seen.extend_from_slice(&queue);
         PlayerState { board: Board::default(), current, queue, hold: None, b2b: false, ren: -1, pending: 0,
-                      incoming: Vec::new(), ready_at: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0,
+                      incoming: Vec::new(), ready_at: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0, prev_ren: -1, max_ren: -1, tspins: 0, tetrises: 0, ren_hist: [0; 16],
                       last_pieces_ms: Vec::new(), seen, bag }
     }
     pub fn total_incoming(&self) -> u32 { self.pending + self.incoming.iter().map(|g| g.lines).sum::<u32>() }
@@ -114,7 +115,7 @@ pub trait Bot: Send {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces: [u32; 2], pub sent: [u32; 2], pub received: [u32; 2] }
+pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces: [u32; 2], pub sent: [u32; 2], pub received: [u32; 2], pub attack: [u32; 2], pub max_ren: [i32; 2], pub tspins: [u32; 2], pub tetrises: [u32; 2], pub ren_hist: [[u32; 16]; 2] }
 
 pub struct MatchConfig { pub preview: usize, pub time_cap_ms: u32, pub seed: u64 }
 impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: 180_000, seed: 1 } } }
@@ -136,6 +137,11 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
     st.pieces += 1;
     st.cleared += lines;
     st.attack_total += info.attack;
+    if lines > 0 { st.max_ren = st.max_ren.max(st.ren); }
+    if lines > 0 && pl.spin == crate::piece::Spin::Full { st.tspins += 1; }
+    if lines == 4 { st.tetrises += 1; }
+    if lines == 0 && st.prev_ren >= 0 { st.ren_hist[(st.prev_ren as usize).min(15)] += 1; }
+    st.prev_ren = st.ren;
     st.last_pieces_ms.push(mv.time_ms + if lines > 0 { LINE_CLEAR_MS } else { 0 });
     if st.last_pieces_ms.len() > 8 { st.last_pieces_ms.remove(0); }
     st.advance_piece();
@@ -204,5 +210,6 @@ pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult
     let t_end = (0..2).map(|i| planned[i].map(|p| p.0).unwrap_or(ps[i].ready_at)).min().unwrap_or(0);
     let winner = match (ps[0].alive, ps[1].alive) { (true, false) => Some(0), (false, true) => Some(1), _ => None };
     MatchResult { winner, time_ms: t_end.min(cfg.time_cap_ms), pieces: [ps[0].pieces, ps[1].pieces],
-                  sent: [ps[0].sent, ps[1].sent], received: [ps[0].received, ps[1].received] }
+                  sent: [ps[0].sent, ps[1].sent], received: [ps[0].received, ps[1].received], attack: [ps[0].attack_total, ps[1].attack_total],
+                  max_ren: [ps[0].max_ren, ps[1].max_ren], tspins: [ps[0].tspins, ps[1].tspins], tetrises: [ps[0].tetrises, ps[1].tetrises], ren_hist: [ps[0].ren_hist, ps[1].ren_hist] }
 }

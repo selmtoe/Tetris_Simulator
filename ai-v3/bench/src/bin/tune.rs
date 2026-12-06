@@ -89,7 +89,7 @@ fn main() {
     for it in start..start + iters {
         let k = it as f64 + 1.0;
         let ck = 0.12 / k.powf(0.101);          // relative perturbation
-        let ak = 0.6 / (k + 10.0).powf(0.602);  // relative step
+        let ak = 0.03 / (k + 10.0).powf(0.602); // relative step (per-iteration change ~ 4% of scale at most)
         let delta: Vec<f64> = (0..theta.len()).map(|_| if rng.below(2) == 0 { -1.0 } else { 1.0 }).collect();
         let tp: Vec<f64> = theta.iter().zip(&delta).zip(&scale).map(|((t, d), s)| t + ck * s * d).collect();
         let tm: Vec<f64> = theta.iter().zip(&delta).zip(&scale).map(|((t, d), s)| t - ck * s * d).collect();

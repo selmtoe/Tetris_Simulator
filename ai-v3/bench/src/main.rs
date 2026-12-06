@@ -32,7 +32,7 @@ fn main() {
             match r.winner { Some(w) if w == a_idx => s.0 += 1, Some(_) => s.1 += 1, None => s.2 += 1 }
             s.3 += r.time_ms as u64; s.4 += r.pieces[a_idx] as u64 + r.pieces[1 - a_idx] as u64;
             s.5 += r.sent[a_idx] as u64; s.6 += r.sent[1 - a_idx] as u64;
-            eprintln!("g{g} seed{seed} winner={:?} (A={}) t={}ms pieces={:?} sent={:?}", r.winner, a_idx, r.time_ms, r.pieces, r.sent);
+            eprintln!("g{g} seed{seed} winner={:?} (A={}) t={}ms pieces={:?} sent={:?} attack={:?} maxren={:?} tspin={:?} tetris={:?} renA={:?}", r.winner, a_idx, r.time_ms, r.pieces, r.sent, r.attack, r.max_ren, r.tspins, r.tetrises, &r.ren_hist[a_idx][..10]);
         }));
     }
     for h in hs { h.join().unwrap(); }
