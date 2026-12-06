@@ -1,0 +1,157 @@
+//! Board: 10 x 40, row bitmasks, y = 0 is the bottom row.
+use crate::piece::{Piece, Spin, CELLS};
+
+pub const W: i32 = 10;
+pub const H: i32 = 40;
+pub const FULL: u16 = (1 << 10) - 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Board { pub rows: [u16; 40] }
+
+impl Default for Board { fn default() -> Self { Board { rows: [0; 40] } } }
+
+impl std::fmt::Debug for Board {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let top = self.height_max().max(1) as usize;
+        for y in (0..top).rev() {
+            let s: String = (0..10).map(|x| if self.rows[y] >> x & 1 == 1 { '#' } else { '.' }).collect();
+            writeln!(f, "{s}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Placement { pub piece: Piece, pub rot: u8, pub x: i8, pub y: i8, pub spin: Spin }
+
+impl Board {
+    #[inline]
+    pub fn occupied(&self, x: i32, y: i32) -> bool {
+        if x < 0 || x >= W || y < 0 { return true; }
+        if y >= H { return false; }
+        self.rows[y as usize] >> x & 1 == 1
+    }
+
+    #[inline]
+    pub fn fits(&self, p: Piece, rot: u8, x: i32, y: i32) -> bool {
+        for &(dx, dy) in CELLS.get(p, rot) {
+            if self.occupied(x + dx as i32, y + dy as i32) { return false; }
+        }
+        true
+    }
+
+    /// Lowest y reachable by dropping straight down from (x, y).
+    #[inline]
+    pub fn drop_y(&self, p: Piece, rot: u8, x: i32, mut y: i32) -> i32 {
+        while self.fits(p, rot, x, y - 1) { y -= 1; }
+        y
+    }
+
+    pub fn height(&self, x: i32) -> i32 {
+        for y in (0..H).rev() { if self.rows[y as usize] >> x & 1 == 1 { return y + 1; } }
+        0
+    }
+    pub fn heights(&self) -> [i32; 10] {
+        let mut h = [0; 10];
+        for x in 0..10 { h[x] = self.height(x as i32); }
+        h
+    }
+    pub fn height_max(&self) -> i32 {
+        for y in (0..H).rev() { if self.rows[y as usize] != 0 { return y + 1; } }
+        0
+    }
+    pub fn is_empty(&self) -> bool { self.rows.iter().all(|&r| r == 0) }
+
+    /// T-spin check using the simulator's rule: last input was a rotation, >= 3 of the 4
+    /// diagonal corners of the centre filled; full if both front corners are filled or the
+    /// rotation used the 5th kick, otherwise mini.
+    pub fn spin_status(&self, p: Piece, rot: u8, x: i32, y: i32, last_rot: bool, kick5: bool) -> Spin {
+        if p != Piece::T || !last_rot { return Spin::None; }
+        let c = [(-1, 1), (1, 1), (-1, -1), (1, -1)]; // y up: TL, TR, BL, BR
+        let filled: Vec<bool> = c.iter().map(|&(dx, dy)| self.occupied(x + dx, y + dy)).collect();
+        let n = filled.iter().filter(|&&b| b).count();
+        if n < 3 { return Spin::None; }
+        // front corners: the side the T points to.
+        let front = match rot { 0 => [0, 1], 1 => [1, 3], 2 => [2, 3], _ => [0, 2] };
+        if (filled[front[0]] && filled[front[1]]) || kick5 { Spin::Full } else { Spin::Mini }
+    }
+
+    /// Place cells and clear lines. Returns the number of cleared lines.
+    pub fn place(&mut self, p: Piece, rot: u8, x: i32, y: i32) -> u32 {
+        for &(dx, dy) in CELLS.get(p, rot) {
+            let (cx, cy) = (x + dx as i32, y + dy as i32);
+            if (0..H).contains(&cy) { self.rows[cy as usize] |= 1 << cx; }
+        }
+        self.clear_lines()
+    }
+
+    pub fn clear_lines(&mut self) -> u32 {
+        let mut w = 0usize;
+        let mut n = 0;
+        for r in 0..40 {
+            let row = self.rows[r];
+            if row == FULL { n += 1; continue; }
+            self.rows[w] = row;
+            w += 1;
+        }
+        for r in w..40 { self.rows[r] = 0; }
+        n
+    }
+
+    /// Push `n` garbage rows with the given hole columns (holes[0] is the top new row).
+    /// Returns false if a block was pushed out of the top (death by rise).
+    pub fn rise(&mut self, holes: &[u8]) -> bool {
+        let n = holes.len();
+        if n == 0 { return true; }
+        let mut alive = true;
+        for k in 0..n { if self.rows[39 - k.min(39)] != 0 { alive = false; } }
+        if n >= 40 { alive = false; }
+        let n = n.min(40);
+        for r in (n..40).rev() { self.rows[r] = self.rows[r - n]; }
+        for k in 0..n {
+            // row n-1-k from the bottom gets holes[k]
+            self.rows[n - 1 - k] = FULL & !(1 << holes[k]);
+        }
+        alive
+    }
+
+    pub fn from_strings(rows_top_down: &[&str]) -> Board {
+        let mut b = Board::default();
+        let n = rows_top_down.len();
+        for (i, s) in rows_top_down.iter().enumerate() {
+            let y = n - 1 - i;
+            for (x, ch) in s.chars().enumerate() {
+                if ch != '.' && ch != '_' && ch != ' ' { b.rows[y] |= 1 << x; }
+            }
+        }
+        b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clear_and_rise() {
+        let mut b = Board::from_strings(&["##########", "#########."]);
+        assert_eq!(b.clear_lines(), 1);
+        assert_eq!(b.rows[0], FULL & !(1 << 9));
+        assert!(b.rise(&[3, 3]));
+        assert_eq!(b.rows[0], FULL & !(1 << 3));
+        assert_eq!(b.rows[2], FULL & !(1 << 9));
+    }
+    #[test]
+    fn tsd_detected() {
+        // classic TSD slot
+        let b = Board::from_strings(&[
+            "##........",
+            "#...######",
+            "##.#######",
+        ]);
+        // T pointing down (rot 2) with centre at x=2, y=1
+        assert!(b.fits(Piece::T, 2, 2, 1));
+        assert_eq!(b.spin_status(Piece::T, 2, 2, 1, true, false), Spin::Full);
+        let mut c = b;
+        assert_eq!(c.place(Piece::T, 2, 2, 1), 2);
+    }
+}

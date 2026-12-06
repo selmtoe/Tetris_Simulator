@@ -1,0 +1,8 @@
+//! v3core: own Tetris battle AI core. Written from scratch (no Cold Clear code).
+pub mod piece;
+pub mod board;
+pub mod movegen;
+pub mod rules;
+pub mod game;
+pub mod eval;
+pub mod search;

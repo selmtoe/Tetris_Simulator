@@ -1,0 +1,10 @@
+[package]
+name = "ccbridge"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Benchmark-only bridge to the Cold Clear reference (not distributed)"
+
+[dependencies]
+v3core = { path = "../core" }
+simulator-cold-clear-wasm = { path = "../../simulator/cold-clear-wasm" }

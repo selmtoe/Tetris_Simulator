@@ -1,0 +1,202 @@
+//! Event-driven two-player match simulator (spec §0 rules, simplified time: think time 0,
+//! inputs 50 ms, soft drop 50 ms per row, line clear 750 ms, garbage confirms after 1000 ms).
+use crate::board::Board;
+use crate::movegen::{self, Move};
+use crate::piece::{Piece, ALL_PIECES};
+use crate::rules::{self, ClearInfo, GARBAGE_GRACE_MS, LINE_CLEAR_MS};
+
+#[derive(Clone)]
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Rng { Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0xD1B54A32D192ED03) }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+    pub fn below(&mut self, n: u32) -> u32 { (self.next_u64() % n as u64) as u32 }
+    pub fn chance(&mut self, p: f64) -> bool { (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64 <= p - 1e-12 && p > 0.0 }
+}
+
+/// 7-bag piece stream.
+#[derive(Clone)]
+pub struct Bag { rng: Rng, buf: Vec<Piece> }
+impl Bag {
+    pub fn new(seed: u64) -> Bag { Bag { rng: Rng::new(seed), buf: Vec::new() } }
+    pub fn next(&mut self) -> Piece {
+        if self.buf.is_empty() {
+            let mut b = ALL_PIECES.to_vec();
+            for i in (1..7).rev() { let j = self.rng.below(i as u32 + 1) as usize; b.swap(i, j); }
+            b.reverse();
+            self.buf = b;
+        }
+        self.buf.pop().unwrap()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Incoming { pub lines: u32, pub confirm_at: u32 }
+
+#[derive(Clone)]
+pub struct PlayerState {
+    pub board: Board,
+    pub current: Piece,
+    pub queue: Vec<Piece>,   // visible preview (front = next)
+    pub hold: Option<Piece>,
+    pub b2b: bool,
+    pub ren: i32,
+    pub pending: u32,        // confirmed garbage (rises at the next lock)
+    pub incoming: Vec<Incoming>, // unconfirmed, oldest first
+    pub ready_at: u32,       // time the current piece becomes controllable
+    pub alive: bool,
+    pub pieces: u32,
+    pub sent: u32,
+    pub received: u32,
+    pub cleared: u32,
+    pub last_pieces_ms: Vec<u32>, // time per piece (recent)
+    bag: Bag,
+}
+
+impl PlayerState {
+    pub fn new(seed: u64, preview: usize) -> PlayerState {
+        let mut bag = Bag::new(seed);
+        let current = bag.next();
+        let queue = (0..preview).map(|_| bag.next()).collect();
+        PlayerState { board: Board::default(), current, queue, hold: None, b2b: false, ren: -1, pending: 0,
+                      incoming: Vec::new(), ready_at: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0,
+                      last_pieces_ms: Vec::new(), bag }
+    }
+    pub fn total_incoming(&self) -> u32 { self.pending + self.incoming.iter().map(|g| g.lines).sum::<u32>() }
+    fn confirm(&mut self, t: u32) {
+        let mut add = 0;
+        self.incoming.retain(|g| if g.confirm_at <= t { add += g.lines; false } else { true });
+        self.pending += add;
+    }
+    /// Cancel with attack a; returns what remains to send.
+    fn cancel(&mut self, mut a: u32) -> u32 {
+        let c = self.pending.min(a); self.pending -= c; a -= c;
+        for g in self.incoming.iter_mut() { if a == 0 { break; } let c = g.lines.min(a); g.lines -= c; a -= c; }
+        self.incoming.retain(|g| g.lines > 0);
+        a
+    }
+    fn rise(&mut self, rng: &mut Rng) {
+        let n = self.pending;
+        if n == 0 { return; }
+        let mut holes = Vec::with_capacity(n as usize);
+        let mut h = rng.below(10) as u8;
+        for k in 0..n { if k > 0 && rng.chance(rules::HOLE_CHANGE) { h = rng.below(10) as u8; } holes.push(h); }
+        self.received += n;
+        self.pending = 0;
+        if !self.board.rise(&holes) { self.alive = false; }
+    }
+    fn advance_piece(&mut self) {
+        self.current = self.queue.remove(0);
+        let p = self.bag.next();
+        self.queue.push(p);
+    }
+}
+
+/// What a bot sees. Opponent state is fully visible (PPT shows both boards, holds and previews).
+pub struct View<'a> { pub me: &'a PlayerState, pub opp: &'a PlayerState, pub now: u32 }
+
+pub trait Bot: Send {
+    fn name(&self) -> String;
+    /// Choose a move for me.current (hold allowed). Return None to give up (no legal move).
+    fn choose(&mut self, v: &View) -> Option<Move>;
+    fn reset(&mut self) {}
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces: [u32; 2], pub sent: [u32; 2], pub received: [u32; 2] }
+
+pub struct MatchConfig { pub preview: usize, pub time_cap_ms: u32, pub seed: u64 }
+impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: 180_000, seed: 1 } } }
+
+/// Applies a chosen move to player `p` at time t. Returns (clear info, lock time).
+pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, u32) {
+    if mv.hold {
+        let cur = st.current;
+        match st.hold {
+            Some(h) => { st.current = h; st.hold = Some(cur); }
+            None => { st.hold = Some(cur); st.advance_piece(); }
+        }
+    }
+    debug_assert_eq!(st.current, mv.pl.piece);
+    let t_lock = t_start + mv.time_ms;
+    let pl = mv.pl;
+    let lines = st.board.place(pl.piece, pl.rot, pl.x as i32, pl.y as i32);
+    let info = rules::score_lock(lines, pl.spin, &st.board, &mut st.b2b, &mut st.ren);
+    st.pieces += 1;
+    st.cleared += lines;
+    st.last_pieces_ms.push(mv.time_ms + if lines > 0 { LINE_CLEAR_MS } else { 0 });
+    if st.last_pieces_ms.len() > 8 { st.last_pieces_ms.remove(0); }
+    st.advance_piece();
+    (info, t_lock)
+}
+
+pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult {
+    let mut ps = [PlayerState::new(cfg.seed, cfg.preview), PlayerState::new(cfg.seed, cfg.preview)];
+    let mut rng = Rng::new(cfg.seed ^ 0xABCDEF);
+    for b in bots.iter_mut() { b.reset(); }
+    // Each player's planned lock: (lock time, move, rise time if clearing)
+    let mut planned: [Option<(u32, Move)>; 2] = [None, None];
+    let mut rise_at: [Option<u32>; 2] = [None, None];
+    loop {
+        // plan moves for players who are ready and have nothing planned
+        for i in 0..2 {
+            if planned[i].is_none() && rise_at[i].is_none() && ps[i].alive {
+                let t = ps[i].ready_at;
+                if movegen::spawn(&ps[i].board, ps[i].current).is_none() { ps[i].alive = false; continue; }
+                let (a, b) = if i == 0 { let (x, y) = ps.split_at(1); (&x[0], &y[0]) } else { let (x, y) = ps.split_at(1); (&y[0], &x[0]) };
+                let mv = bots[i].choose(&View { me: a, opp: b, now: t });
+                match mv { Some(m) => planned[i] = Some((t + m.time_ms, m)), None => ps[i].alive = false }
+            }
+        }
+        if !ps[0].alive || !ps[1].alive { break; }
+        // next event: earliest lock or rise
+        let mut t_next = u32::MAX;
+        for i in 0..2 {
+            if let Some((t, _)) = planned[i] { t_next = t_next.min(t); }
+            if let Some(t) = rise_at[i] { t_next = t_next.min(t); }
+        }
+        if t_next >= cfg.time_cap_ms { break; }
+        // rises first (end of line-clear delay)
+        for i in 0..2 {
+            if rise_at[i] == Some(t_next) {
+                ps[i].confirm(t_next);
+                ps[i].rise(&mut rng);
+                rise_at[i] = None;
+                ps[i].ready_at = t_next;
+            }
+        }
+        // locks at t_next (same-time locks are batched: cancel first, then deliver)
+        let mut sends = [0u32; 2];
+        let mut locked = [false; 2];
+        for i in 0..2 {
+            if let Some((t, mv)) = planned[i] {
+                if t == t_next {
+                    let st = &mut ps[i];
+                    let t_start = t - mv.time_ms;
+                    let (info, _) = apply_move(st, &mv, t_start);
+                    st.confirm(t_next);
+                    if info.attack > 0 { sends[i] = st.cancel(info.attack); st.sent += sends[i]; }
+                    planned[i] = None;
+                    locked[i] = true;
+                    if info.lines > 0 { rise_at[i] = Some(t_next + LINE_CLEAR_MS); }
+                    else { st.rise(&mut rng); st.ready_at = t_next; }
+                }
+            }
+        }
+        for i in 0..2 {
+            if sends[i] > 0 { ps[1 - i].incoming.push(Incoming { lines: sends[i], confirm_at: t_next + GARBAGE_GRACE_MS }); }
+        }
+        let _ = locked;
+        if !ps[0].alive || !ps[1].alive { break; }
+    }
+    let t_end = (0..2).map(|i| planned[i].map(|p| p.0).unwrap_or(ps[i].ready_at)).min().unwrap_or(0);
+    let winner = match (ps[0].alive, ps[1].alive) { (true, false) => Some(0), (false, true) => Some(1), _ => None };
+    MatchResult { winner, time_ms: t_end.min(cfg.time_cap_ms), pieces: [ps[0].pieces, ps[1].pieces],
+                  sent: [ps[0].sent, ps[1].sent], received: [ps[0].received, ps[1].received] }
+}
