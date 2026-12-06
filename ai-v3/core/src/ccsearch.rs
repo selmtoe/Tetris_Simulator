@@ -272,7 +272,10 @@ impl Bot for CcStyleBot {
     fn name(&self) -> String { self.label.clone() }
     fn choose(&mut self, v: &View) -> Option<Move> {
         self.seed = self.seed.wrapping_add(1);
-        let mut s = CcSearch::new(root_from_view(v), self.w.clone(), self.seed);
+        let mut w = self.w.clone();
+        let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
+        w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
+        let mut s = CcSearch::new(root_from_view(v), w, self.seed);
         let mut fails = 0;
         while s.node_count() < self.nodes && fails < 50 { if !s.think_once() { fails += 1; } }
         let cands = s.candidates();

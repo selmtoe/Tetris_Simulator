@@ -14,6 +14,8 @@ pub struct StdW {
     pub combo_garbage: i32, pub move_time: i32, pub wasted_t: i32,
     // own additions (0 = off): stacking plan terms
     pub st_hf: i32, pub st_intrude: i32, pub st_seed3: i32,
+    // opponent pressure: extra reward per attack line when the opponent is in danger (0..1)
+    pub kill: i32, pub opp_danger: f32,
 }
 
 impl Default for StdW {
@@ -25,7 +27,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0 }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0 }
     }
 }
 
@@ -39,6 +41,7 @@ pub const COMBO_TABLE: [i32; 12] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5];
 pub fn reward(w: &StdW, lines: u32, spin: Spin, pc: bool, b2b_continued: bool, ren_after: i32, ticks: i32, piece: Piece, h_after: i32) -> i32 {
     let mut acc = 0;
     if pc { acc += w.perfect_clear; }
+    acc += (w.kill as f32 * w.opp_danger) as i32 * attack_hint(lines, spin, ren_after, pc);
     if !pc {
         if b2b_continued { acc += w.b2b_clear; }
         if lines > 0 && ren_after >= 0 { acc += w.combo_garbage * COMBO_TABLE[(ren_after as usize).min(11)]; }
@@ -252,4 +255,12 @@ pub fn static_value(w: &StdW, b0: &Board, b2b: bool, ts: u32) -> i32 {
         }
     }
     v
+}
+
+/// Rough attack of a clear, for the opponent-pressure term.
+fn attack_hint(lines: u32, spin: Spin, ren_after: i32, pc: bool) -> i32 {
+    if lines == 0 { return 0; }
+    if pc { return 10; }
+    let base = match spin { Spin::Full => [0, 2, 4, 6, 6][lines as usize], _ => [0, 0, 1, 2, 4][lines as usize] };
+    base + COMBO_TABLE[(ren_after.max(0) as usize).min(11)]
 }

@@ -11,9 +11,9 @@ use v3core::cceval::StdW;
 use v3core::ccsearch::CcStyleBot;
 use v3core::game::{run_match, Bot, MatchConfig, Rng};
 
-const NAMES: [&str; 24] = ["back_to_back", "bumpiness", "bumpiness_sq", "row_transitions", "height", "top_half", "top_quarter",
+const NAMES: [&str; 25] = ["back_to_back", "bumpiness", "bumpiness_sq", "row_transitions", "height", "top_half", "top_quarter",
     "jeopardy", "cavity_cells", "overhang_cells", "covered_cells", "tslot1", "tslot2", "tslot3", "well_depth",
-    "b2b_clear", "clear4", "tspin2", "tspin3", "combo_garbage", "wasted_t", "st_hf", "st_intrude", "st_seed3"];
+    "b2b_clear", "clear4", "tspin2", "tspin3", "combo_garbage", "wasted_t", "st_hf", "st_intrude", "st_seed3", "kill"];
 
 fn to_w(t: &[f64]) -> StdW {
     let mut w = StdW::default();
@@ -22,14 +22,14 @@ fn to_w(t: &[f64]) -> StdW {
     w.top_half = g(5); w.top_quarter = g(6); w.jeopardy = g(7); w.cavity_cells = g(8); w.overhang_cells = g(9);
     w.covered_cells = g(10); w.tslot[1] = g(11); w.tslot[2] = g(12); w.tslot[3] = g(13); w.well_depth = g(14);
     w.b2b_clear = g(15); w.clear[4] = g(16); w.tspin[2] = g(17); w.tspin[3] = g(18); w.combo_garbage = g(19);
-    w.wasted_t = g(20); w.st_hf = g(21); w.st_intrude = g(22); w.st_seed3 = g(23);
+    w.wasted_t = g(20); w.st_hf = g(21); w.st_intrude = g(22); w.st_seed3 = g(23); w.kill = g(24);
     w
 }
 fn default_theta() -> Vec<f64> {
     let w = StdW::default();
     vec![w.back_to_back, w.bumpiness, w.bumpiness_sq, w.row_transitions, w.height, w.top_half, w.top_quarter, w.jeopardy,
          w.cavity_cells, w.overhang_cells, w.covered_cells, w.tslot[1], w.tslot[2], w.tslot[3], w.well_depth, w.b2b_clear,
-         w.clear[4], w.tspin[2], w.tspin[3], w.combo_garbage, w.wasted_t, 30, -20, 40].into_iter().map(|v| v as f64).collect()
+         w.clear[4], w.tspin[2], w.tspin[3], w.combo_garbage, w.wasted_t, 30, -20, 40, 40].into_iter().map(|v| v as f64).collect()
 }
 
 struct Job { a: StdW, b: Option<StdW>, cc: bool, seed: u64, swap: bool }

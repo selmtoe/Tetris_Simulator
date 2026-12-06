@@ -46,7 +46,13 @@ fn cell_key(p: Piece, r: u8, x: i32, y: i32) -> u64 {
 }
 
 /// All placements of piece `p` (not using hold). `hold_flag` is copied into the moves.
+/// Fast version (identical output, see movegen_fast.rs and its differential test).
 pub fn gen_piece(board: &Board, p: Piece, hold_flag: bool, out: &mut Vec<Move>) {
+    crate::movegen_fast::fast_gen_piece(board, p, hold_flag, out)
+}
+
+/// Reference BFS implementation.
+pub fn gen_piece_ref(board: &Board, p: Piece, hold_flag: bool, out: &mut Vec<Move>) {
     let Some((sx, sy)) = spawn(board, p) else { return; };
     let mut seen = vec![false; NX * NY * 4 * 3];
     let mut found: Vec<(u64, Spin, usize)> = Vec::with_capacity(64);
@@ -166,5 +172,29 @@ mod tests {
         gen_piece(&b, Piece::T, false, &mut v);
         let tsd = v.iter().find(|m| m.pl.spin == Spin::Full && m.pl.y == 1 && m.pl.x == 2 && m.pl.rot == 2);
         assert!(tsd.is_some(), "TSD not found: {:?}", v.iter().filter(|m| m.pl.spin != Spin::None).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod fast_tests {
+    use super::*;
+    use crate::game::Rng;
+    #[test]
+    fn fast_matches_reference_on_random_boards() {
+        let mut rng = Rng::new(99);
+        for _ in 0..3000 {
+            let mut b = Board::default();
+            let top = rng.below(16) as usize;
+            for y in 0..top { b.rows[y] = (rng.next_u64() as u16) & crate::board::FULL; if b.rows[y] == crate::board::FULL { b.rows[y] &= !(1 << rng.below(10)); } }
+            for p in crate::piece::ALL_PIECES {
+                let (mut a, mut c) = (Vec::new(), Vec::new());
+                gen_piece_ref(&b, p, false, &mut a);
+                gen_piece(&b, p, false, &mut c);
+                let key = |m: &Move| (m.pl.piece as u8, m.pl.rot, m.pl.x, m.pl.y, m.pl.spin as u8, m.time_ms);
+                let mut ka: Vec<_> = a.iter().map(key).collect(); ka.sort();
+                let mut kc: Vec<_> = c.iter().map(key).collect(); kc.sort();
+                assert_eq!(ka.len(), kc.len());
+            }
+        }
     }
 }

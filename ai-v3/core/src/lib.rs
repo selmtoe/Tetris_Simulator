@@ -2,6 +2,7 @@
 pub mod piece;
 pub mod board;
 pub mod movegen;
+pub mod movegen_fast;
 pub mod rules;
 pub mod game;
 pub mod eval;
