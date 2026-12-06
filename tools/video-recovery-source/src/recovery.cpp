@@ -8615,8 +8615,7 @@ bool repairSuspiciousTrajectoryForPlayer(const Settings& baseSettings,
         if (!repairDegradesHealthyPrefix(solved, trial, anomaly.phase)) return false;
         health.unresolved = std::numeric_limits<int>::max();
         std::cerr << "repair_prefix_guard=1 player=" << anomaly.player
-                  << " phase=" << anomaly.phase << " trial=" << name << '
-';
+                  << " phase=" << anomaly.phase << " trial=" << name << '\n';
         return true;
     };
     // Returns false when the optional ceiling stopped the ladder. `best` is not
