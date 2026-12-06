@@ -9,3 +9,5 @@ pub mod search;
 pub mod features;
 pub mod nn;
 pub mod nnbot;
+pub mod cceval;
+pub mod ccsearch;

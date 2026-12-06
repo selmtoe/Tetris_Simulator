@@ -57,6 +57,7 @@ pub struct PlayerState {
     pub cleared: u32,
     pub attack_total: u32,
     pub last_pieces_ms: Vec<u32>, // time per piece (recent)
+    pub seen: Vec<Piece>,    // every piece drawn so far, in order (public information)
     bag: Bag,
 }
 
@@ -64,10 +65,12 @@ impl PlayerState {
     pub fn new(seed: u64, preview: usize) -> PlayerState {
         let mut bag = Bag::new(seed);
         let current = bag.next();
-        let queue = (0..preview).map(|_| bag.next()).collect();
+        let queue: Vec<Piece> = (0..preview).map(|_| bag.next()).collect();
+        let mut seen = vec![current];
+        seen.extend_from_slice(&queue);
         PlayerState { board: Board::default(), current, queue, hold: None, b2b: false, ren: -1, pending: 0,
                       incoming: Vec::new(), ready_at: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0,
-                      last_pieces_ms: Vec::new(), bag }
+                      last_pieces_ms: Vec::new(), seen, bag }
     }
     pub fn total_incoming(&self) -> u32 { self.pending + self.incoming.iter().map(|g| g.lines).sum::<u32>() }
     fn confirm(&mut self, t: u32) {
@@ -96,6 +99,7 @@ impl PlayerState {
         self.current = self.queue.remove(0);
         let p = self.bag.next();
         self.queue.push(p);
+        self.seen.push(p);
     }
 }
 

@@ -1,7 +1,7 @@
 //! Beam search whose leaves are scored by accumulated reward + a learned value (MLP).
 //! Cheap static eval pre-filters children; the MLP scores only the survivors.
 use crate::board::Board;
-use crate::eval::{eval_board, Weights};
+use crate::eval::{eval_stack, Weights};
 use crate::features::{features, side_summary, SideSummary, NF};
 use crate::game::{Bot, Rng, View};
 use crate::movegen::{gen_moves, Move};
@@ -85,7 +85,7 @@ impl NnBot {
                         c.inc = c.inc.saturating_sub(pending);
                     }
                     if c.first == u16::MAX { c.first = firsts.len() as u16; firsts.push(*m); }
-                    c.cheap = c.acc + eval_board(&c.board, &self.w, c.inc);
+                    c.cheap = c.acc + eval_stack(&c.board, &self.w, c.inc);
                     if c.board.height_max() > 20 { c.cheap -= 1000.0; c.acc -= 1000.0; }
                     if !seen.insert(hash_n(&c)) { continue; }
                     next.push(c);
