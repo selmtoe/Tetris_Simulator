@@ -2,6 +2,7 @@
 
 #include "common.hpp"
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -63,9 +64,22 @@ public:
                                                     std::string& error) const;
 
 private:
+    // One ORT Run on `batch` images. The public calls split the batch when a
+    // low-memory session cannot fit it (see lowMemory_ / maxChunk_).
+    std::vector<QueueCnnPrediction> inferOnce(const float* images, std::size_t batch,
+                                              std::string& error) const;
+    std::vector<QueueCnnPrediction> inferCudaDeviceOnce(float* deviceImages, std::size_t batch,
+                                                        std::string& error) const;
+
     Ort::Env env_;
     std::unique_ptr<Ort::Session> session_;
     Ort::MemoryInfo memoryInfo_;
+    // The low-memory session has a 256 MB arena (gpu_mem_limit). A whole queue
+    // batch (thousands of 48x48 slots) does not fit, and every failed Run used
+    // to drop the HOLD predictions silently (66k BFCArena errors in one
+    // 802-match run). On failure the batch is halved and the working size kept.
+    bool lowMemory_ = false;
+    mutable std::atomic<std::size_t> maxChunk_{0};   // 0 = no limit known yet
     std::string inputName_;
     std::string pieceOutputName_;
     std::string unclearOutputName_;

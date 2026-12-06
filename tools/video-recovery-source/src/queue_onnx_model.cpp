@@ -100,7 +100,8 @@ std::vector<QueueCnnPrediction> decodeQueueOutputs(const Ort::Value& pieceOutput
 OnnxQueueModel::OnnxQueueModel(const std::filesystem::path& modelPath, std::string& error,
                                bool lowMemory)
     : env_(ORT_LOGGING_LEVEL_ERROR, "tetris-next-hold-cnn"),
-      memoryInfo_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)) {
+      memoryInfo_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)),
+      lowMemory_(lowMemory) {
     try {
         Ort::SessionOptions options;
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
@@ -192,26 +193,80 @@ std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel() {
 
 OnnxQueueModel::~OnnxQueueModel() = default;
 
+namespace {
+constexpr std::size_t QueueValuesPerImage = 3 * 48 * 48;
+
+// Runs `once` over the batch in chunks. A low-memory session that fails a Run
+// (its 256 MB arena cannot hold the batch) halves the chunk and retries the same
+// images, and keeps the working size for later calls. Any other session, or a
+// failure on a single image, returns the error as before.
+template <class Once>
+std::vector<QueueCnnPrediction> inferInChunks(std::size_t batch, bool lowMemory,
+                                              std::atomic<std::size_t>& maxChunk,
+                                              std::string& error, Once once) {
+    std::vector<QueueCnnPrediction> all;
+    all.reserve(batch);
+    std::size_t start = 0;
+    while (start < batch) {
+        const std::size_t limit = maxChunk.load();
+        std::size_t count = batch - start;
+        if (lowMemory && limit && count > limit) count = limit;
+        std::string chunkError;
+        auto part = once(start, count, chunkError);
+        if (!chunkError.empty()) {
+            if (lowMemory && count > 1 &&
+                chunkError.find("inference failed") != std::string::npos) {
+                const std::size_t smaller = std::max<std::size_t>(1, count / 2);
+                maxChunk.store(smaller);
+                static std::atomic<int> reported{0};
+                if (reported.fetch_add(1) < 4) {
+                    std::cerr << "queue_hold_model_split batch=" << count << " -> " << smaller << '\n';
+                }
+                continue;
+            }
+            error = chunkError;
+            return {};
+        }
+        if (part.size() != count) {
+            error = "Queue ONNX returned the wrong number of predictions";
+            return {};
+        }
+        all.insert(all.end(), part.begin(), part.end());
+        start += count;
+    }
+    return all;
+}
+} // namespace
+
 std::vector<QueueCnnPrediction> OnnxQueueModel::infer(const std::vector<float>& images,
                                                        std::size_t batch,
                                                        std::string& error) const {
-    constexpr std::size_t ValuesPerImage = 3 * 48 * 48;
-    std::vector<QueueCnnPrediction> result;
     if (!session_) {
         error = "Queue ONNX model is not initialized";
-        return result;
+        return {};
     }
-    if (batch == 0 || images.size() != batch * ValuesPerImage) {
+    if (batch == 0 || images.size() != batch * QueueValuesPerImage) {
         error = "Queue ONNX input does not match batch*3*48*48";
-        return result;
+        return {};
     }
+    return inferInChunks(batch, lowMemory_, maxChunk_, error,
+        [&](std::size_t start, std::size_t count, std::string& chunkError) {
+            return inferOnce(images.data() + start * QueueValuesPerImage, count, chunkError);
+        });
+}
+
+std::vector<QueueCnnPrediction> OnnxQueueModel::inferOnce(const float* images,
+                                                           std::size_t batch,
+                                                           std::string& error) const {
+    constexpr std::size_t ValuesPerImage = QueueValuesPerImage;
+    std::vector<QueueCnnPrediction> result;
 
     try {
         std::array<std::int64_t, 4> shape{
             static_cast<std::int64_t>(batch), 3, 48, 48
         };
         Ort::Value input = Ort::Value::CreateTensor<float>(
-            memoryInfo_, const_cast<float*>(images.data()), images.size(), shape.data(), shape.size());
+            memoryInfo_, const_cast<float*>(images), batch * ValuesPerImage, shape.data(), shape.size());
         const char* inputNames[]{inputName_.c_str()};
         const char* outputNames[]{pieceOutputName_.c_str(), unclearOutputName_.c_str()};
         auto outputs = session_->Run(Ort::RunOptions{nullptr}, inputNames, &input, 1, outputNames, 2);
@@ -225,7 +280,23 @@ std::vector<QueueCnnPrediction> OnnxQueueModel::infer(const std::vector<float>& 
 
 std::vector<QueueCnnPrediction> OnnxQueueModel::inferCudaDevice(
     float* deviceImages, std::size_t batch, std::string& error) const {
-    constexpr std::size_t ValuesPerImage = 3 * 48 * 48;
+    if (!session_) {
+        error = "Queue ONNX model is not initialized";
+        return {};
+    }
+    if (!deviceImages || batch == 0) {
+        error = "Queue CUDA input is empty";
+        return {};
+    }
+    return inferInChunks(batch, lowMemory_, maxChunk_, error,
+        [&](std::size_t start, std::size_t count, std::string& chunkError) {
+            return inferCudaDeviceOnce(deviceImages + start * QueueValuesPerImage, count, chunkError);
+        });
+}
+
+std::vector<QueueCnnPrediction> OnnxQueueModel::inferCudaDeviceOnce(
+    float* deviceImages, std::size_t batch, std::string& error) const {
+    constexpr std::size_t ValuesPerImage = QueueValuesPerImage;
     if (!session_) {
         error = "Queue ONNX model is not initialized";
         return {};
