@@ -191,9 +191,7 @@ std::shared_ptr<OnnxQueueModel> sharedQueueHoldModel() {
     return model;
 }
 
-OnnxQueueModel::~OnnxQueueModel() {
-    if (gatherDevice_) cudaFree(gatherDevice_);
-}
+OnnxQueueModel::~OnnxQueueModel() = default;
 
 namespace {
 constexpr std::size_t QueueValuesPerImage = 3 * 48 * 48;
@@ -294,56 +292,6 @@ std::vector<QueueCnnPrediction> OnnxQueueModel::inferCudaDevice(
         [&](std::size_t start, std::size_t count, std::string& chunkError) {
             return inferCudaDeviceOnce(deviceImages + start * QueueValuesPerImage, count, chunkError);
         });
-}
-
-std::vector<QueueCnnPrediction> OnnxQueueModel::inferCudaDeviceSelected(
-    float* deviceImages, std::size_t batch, const std::vector<std::size_t>& indices,
-    std::string& error) const {
-    if (!deviceImages || indices.empty()) {
-        error = "Queue CUDA input is empty";
-        return {};
-    }
-    for (const std::size_t index : indices) {
-        if (index >= batch) {
-            error = "Queue CUDA selected slot is outside the batch";
-            return {};
-        }
-    }
-    constexpr std::size_t bytes = QueueValuesPerImage * sizeof(float);
-    if (gatherCapacity_ < indices.size()) {
-        if (gatherDevice_) cudaFree(gatherDevice_);
-        gatherDevice_ = nullptr;
-        gatherCapacity_ = 0;
-        cachedCudaBinding_.reset();
-        const std::size_t capacity = std::max<std::size_t>(indices.size(), 64);
-        if (cudaMalloc(reinterpret_cast<void**>(&gatherDevice_), capacity * bytes) != cudaSuccess) {
-            gatherDevice_ = nullptr;
-            error = "Queue CUDA gather buffer allocation failed";
-            return {};
-        }
-        gatherCapacity_ = capacity;
-    }
-    // The usual case (every 6th slot) is one strided 2-D copy.
-    std::size_t stride = indices.size() > 1 ? indices[1] - indices[0] : 0;
-    for (std::size_t k = 2; k < indices.size() && stride; ++k) {
-        if (indices[k] - indices[k - 1] != stride) stride = 0;
-    }
-    cudaError_t status = cudaSuccess;
-    if (stride > 0 && indices[1] > indices[0]) {
-        status = cudaMemcpy2D(gatherDevice_, bytes, deviceImages + indices[0] * QueueValuesPerImage,
-                              stride * bytes, bytes, indices.size(), cudaMemcpyDeviceToDevice);
-    } else {
-        for (std::size_t k = 0; k < indices.size() && status == cudaSuccess; ++k) {
-            status = cudaMemcpy(gatherDevice_ + k * QueueValuesPerImage,
-                                deviceImages + indices[k] * QueueValuesPerImage, bytes,
-                                cudaMemcpyDeviceToDevice);
-        }
-    }
-    if (status != cudaSuccess) {
-        error = std::string("Queue CUDA gather failed: ") + cudaGetErrorString(status);
-        return {};
-    }
-    return inferCudaDevice(gatherDevice_, indices.size(), error);
 }
 
 std::vector<QueueCnnPrediction> OnnxQueueModel::inferCudaDeviceOnce(

@@ -436,6 +436,64 @@ bool allocateCopy(T*& destination, const std::vector<T>& source,
 
 } // namespace
 
+
+// TR_QUEUE_HOLD_MODEL replaces only the HOLD slot (slot 0 of each 6-slot
+// player group). Gather those slots into one device buffer and run the model
+// on them alone: running the whole batch was 6x the work (and needed the
+// 256 MB arena splits). Callers hold sharedQueueHoldModelMutex(), which also
+// guards the buffer. result[k] belongs to slots[k].
+static std::vector<QueueCnnPrediction> inferHoldSlots(const OnnxQueueModel& model, float* deviceImages,
+                                               std::size_t batch,
+                                               const std::vector<std::size_t>& slots,
+                                               std::string& error) {
+    constexpr std::size_t values = 3 * 48 * 48;
+    constexpr std::size_t bytes = values * sizeof(float);
+    static float* buffer = nullptr;
+    static std::size_t capacity = 0;
+    if (!deviceImages || slots.empty()) {
+        error = "HOLD slots are empty";
+        return {};
+    }
+    for (const std::size_t slot : slots) {
+        if (slot >= batch) {
+            error = "HOLD slot is outside the batch";
+            return {};
+        }
+    }
+    if (capacity < slots.size()) {
+        if (buffer) cudaFree(buffer);
+        buffer = nullptr;
+        capacity = 0;
+        const std::size_t wanted = std::max<std::size_t>(slots.size(), 256);
+        if (cudaMalloc(reinterpret_cast<void**>(&buffer), wanted * bytes) != cudaSuccess) {
+            buffer = nullptr;
+            error = "HOLD gather buffer allocation failed";
+            return {};
+        }
+        capacity = wanted;
+    }
+    // The usual case (every 6th slot) is one strided 2-D copy.
+    std::size_t stride = slots.size() > 1 && slots[1] > slots[0] ? slots[1] - slots[0] : 0;
+    for (std::size_t k = 2; k < slots.size() && stride; ++k) {
+        if (slots[k] - slots[k - 1] != stride) stride = 0;
+    }
+    cudaError_t status = cudaSuccess;
+    if (stride > 0) {
+        status = cudaMemcpy2D(buffer, bytes, deviceImages + slots[0] * values, stride * bytes,
+                              bytes, slots.size(), cudaMemcpyDeviceToDevice);
+    } else {
+        for (std::size_t k = 0; k < slots.size() && status == cudaSuccess; ++k) {
+            status = cudaMemcpy(buffer + k * values, deviceImages + slots[k] * values, bytes,
+                                cudaMemcpyDeviceToDevice);
+        }
+    }
+    if (status != cudaSuccess) {
+        error = std::string("HOLD gather failed: ") + cudaGetErrorString(status);
+        return {};
+    }
+    return model.inferCudaDevice(buffer, slots.size(), error);
+}
+
 struct NvdecCudaPreprocessor::Impl {
     struct PipelineResult {
         D3D11QueueBatchResult batch;
@@ -1202,7 +1260,7 @@ bool NvdecCudaPreprocessor::flushQueue(
                         std::lock_guard<std::mutex> holdLock(sharedQueueHoldModelMutex());
                         std::vector<std::size_t> holdSlots;
                         for (std::size_t i = 0; i < batch; i += 6) holdSlots.push_back(i);
-                        const auto hold = pipelineImpl->holdModel->inferCudaDeviceSelected(
+                        const auto hold = inferHoldSlots(*pipelineImpl->holdModel,
                             pipelineImpl->queuePipelineTensor, batch, holdSlots, holdError);
                         if (holdError.empty() && hold.size() == holdSlots.size()) {
                             for (std::size_t k = 0; k < holdSlots.size(); ++k) {
@@ -1290,7 +1348,7 @@ bool NvdecCudaPreprocessor::flushQueue(
                 if (full % 6 == 0) holdSlots.push_back(k);
             }
             if (!holdSlots.empty()) {
-                const auto hold = impl_->holdModel->inferCudaDeviceSelected(
+                const auto hold = inferHoldSlots(*impl_->holdModel,
                     inferenceTensor, inferenceBatch, holdSlots, holdError);
                 if (holdError.empty() && hold.size() == holdSlots.size()) {
                     for (std::size_t k = 0; k < holdSlots.size(); ++k) {
