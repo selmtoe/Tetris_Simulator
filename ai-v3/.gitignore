@@ -3,3 +3,9 @@ ds-*/target/
 *.bin
 data/
 target-dev/
+run/
+runs_*.out
+/run.log
+ds-*/target/
+ds-*/run.log
+*.exe
