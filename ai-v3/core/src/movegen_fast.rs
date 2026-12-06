@@ -28,6 +28,7 @@ const NX: usize = 14; // x in -2..12, same layout as the reference visited array
 const NY: usize = 44; // y in -2..42
 const NSTATE: usize = NX * NY * 4 * 3;
 const SEEN_WORDS: usize = (NSTATE + 63) / 64;
+const EXP_WORDS: usize = (NX * NY * 4 + 63) / 64;
 
 // ---------------------------------------------------------------------------
 // Precomputed piece geometry
@@ -208,26 +209,6 @@ impl Ctx {
         true
     }
 
-    /// Lowest reachable y.  For every cell the first occupied row below it
-    /// gives a lower bound `r - dy + 1`; the floor gives `-min_dy`.
-    #[inline(always)]
-    fn drop_y(&self, sh: &Shape, x: i32, y: i32) -> i32 {
-        let mut best = -sh.min_dy;
-        for &(dx, dy) in sh.cells.iter() {
-            let c = (x + dx) as usize;
-            let a = y + dy;
-            let below = self.col[c] & ((1u64 << (a + 1)) - 1);
-            if below != 0 {
-                let r = 63 - below.leading_zeros() as i32;
-                let cand = r - dy + 1;
-                if cand > best {
-                    best = cand;
-                }
-            }
-        }
-        best
-    }
-
     #[inline(always)]
     fn occupied(&self, x: i32, y: i32) -> bool {
         if x < 0 || x >= W || y < 0 {
@@ -260,6 +241,49 @@ impl Ctx {
         } else {
             Spin::Mini
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-piece blocked bitboards: bit (y + 4) of blk[r][x] is set iff the piece in
+// rotation r with centre (x, y) overlaps a block or the floor.  Rows >= 40 are empty.
+// ---------------------------------------------------------------------------
+
+struct Blk { b: [[u64; 10]; 4], xmin: [i32; 4], xmax: [i32; 4] }
+
+impl Blk {
+    #[inline]
+    fn new(ctx: &Ctx, shapes: &[Shape; 4], nrot: usize) -> Blk {
+        let mut colext = [0u64; 10];
+        for c in 0..10 { colext[c] = (ctx.col[c] << 8) | 0xFF; }
+        let mut b = [[0u64; 10]; 4];
+        let mut xmin = [0; 4];
+        let mut xmax = [0; 4];
+        for r in 0..nrot {
+            let sh = &shapes[r];
+            xmin[r] = sh.xmin; xmax[r] = sh.xmax;
+            for x in sh.xmin..=sh.xmax {
+                let mut m = 0u64;
+                for &(dx, dy) in sh.cells.iter() { m |= colext[(x + dx) as usize] >> (dy + 4) as u32; }
+                b[r][x as usize] = m;
+            }
+        }
+        Blk { b, xmin, xmax }
+    }
+
+    /// Same result as `Ctx::fits(&shapes[r], x, y)`.
+    #[inline(always)]
+    fn fits(&self, r: usize, x: i32, y: i32) -> bool {
+        if x < self.xmin[r] || x > self.xmax[r] || y < -4 { return false; }
+        if y >= 56 { return true; }
+        (self.b[r][x as usize] >> (y + 4) as u32) & 1 == 0
+    }
+
+    /// Same result as `Ctx::drop_y` for a fitting state.
+    #[inline(always)]
+    fn drop_y(&self, r: usize, x: i32, y: i32) -> i32 {
+        let below = self.b[r][x as usize] & ((1u64 << (y + 4) as u32) - 1);
+        (63 - below.leading_zeros() as i32) - 4 + 1
     }
 }
 
@@ -375,6 +399,8 @@ impl Dedup {
 
 struct Work {
     seen: [u64; SEEN_WORDS],
+    /// (x, y, rot) whose successors were already generated (by a state of any kind)
+    expanded: [u64; EXP_WORDS],
     q: Vec<u32>,
     q2: Vec<u32>,
     dedup: Dedup,
@@ -386,6 +412,7 @@ impl Work {
     fn new() -> Work {
         Work {
             seen: [0; SEEN_WORDS],
+            expanded: [0; EXP_WORDS],
             q: Vec::with_capacity(512),
             q2: Vec::with_capacity(128),
             dedup: Dedup::new(),
@@ -396,6 +423,7 @@ impl Work {
     #[inline]
     fn reset(&mut self) {
         self.seen.fill(0);
+        self.expanded.fill(0);
         self.q.clear();
         self.q2.clear();
         self.dedup.clear();
@@ -487,6 +515,85 @@ fn emit_move(
     dedup.insert(key, mv, out, base);
 }
 
+// ---------------------------------------------------------------------------
+// Phase-1 replay.  Phase 1 (moves and rotations from spawn, no soft drop) only reads
+// board rows >= `rowmin`; when those rows are empty its visiting order is the one of the
+// empty board.  Soft-dropped (phase-2) states stay at y <= top + 5 (a resting centre is
+// at most top + 2; a kick other than the first needs a collision, so y <= top + 2 before
+// it and +2 after; first kicks keep y + offset_y(rot) constant, offsets differ by <= 1),
+// so with top + 5 < miny they never meet a phase-1 (x, y, rot) and their visited bits
+// are independent of phase 1.  Then phase 1 = replay of the recorded states, with the
+// board only used for each state's drop/emission and the soft-drop pushes.
+// ---------------------------------------------------------------------------
+
+struct P1Trace {
+    sy: i32,
+    /// (x, y, rot, kind, inputs) in BFS pop order
+    states: Vec<(i8, i8, u8, u8, u8)>,
+    seen: [u64; SEEN_WORDS],
+    expanded: [u64; EXP_WORDS],
+    rowmin: i32,
+    miny: i32,
+}
+
+static P1: OnceLock<Vec<P1Trace>> = OnceLock::new();
+
+fn p1_traces() -> &'static [P1Trace] {
+    P1.get_or_init(|| ALL_PIECES.iter().map(|&p| build_p1_trace(p)).collect())
+}
+
+/// Phase 1 of `gen_piece_ctx` on the empty board, recording states and the lowest row read.
+fn build_p1_trace(p: Piece) -> P1Trace {
+    let tbl = tables();
+    let pidx = p as usize;
+    let shapes = &tbl.shapes[pidx];
+    let ctx = Ctx::new(&Board::default());
+    let mut rowmin = i32::MAX;
+    let mut test = |sh: &Shape, x: i32, y: i32| -> bool {
+        if x >= sh.xmin && x <= sh.xmax && y >= -sh.min_dy { rowmin = rowmin.min(y + sh.min_dy); }
+        ctx.fits(sh, x, y)
+    };
+    let (sx, sy) = if test(&shapes[0], 4, 19) { (4, 19) } else { (4, 20) };
+    let mut seen = [0u64; SEEN_WORDS];
+    let mut expanded = [0u64; EXP_WORDS];
+    let mut q: Vec<u32> = Vec::new();
+    let i = state_idx(sx, sy, 0, 0);
+    seen[i >> 6] |= 1u64 << (i & 63);
+    q.push(pack(sx, sy, 0, 0, 0, false, false));
+    let mut states = Vec::new();
+    let mut head = 0;
+    while head < q.len() {
+        let s = q[head];
+        head += 1;
+        let (x, y, r, k, inputs, dropped, _) = unpack(s);
+        states.push((x as i8, y as i8, r, k, inputs));
+        let ei = state_idx(x, y, r, 0) / 3;
+        if expanded[ei >> 6] >> (ei & 63) & 1 == 1 { continue; }
+        expanded[ei >> 6] |= 1u64 << (ei & 63);
+        let ni = inputs.saturating_add(1);
+        let sh = &shapes[r as usize];
+        if test(sh, x - 1, y) { try_push(&mut seen, &mut q, x - 1, y, r, 0, ni, dropped, false); }
+        if test(sh, x + 1, y) { try_push(&mut seen, &mut q, x + 1, y, r, 0, ni, dropped, false); }
+        if p != Piece::O {
+            for di in 0..2usize {
+                let to = (r + if di == 0 { 1 } else { 3 }) % 4;
+                let n = tbl.kick_n[pidx][r as usize][di] as usize;
+                for ki in 0..n {
+                    let (kx, ky) = tbl.kicks[pidx][r as usize][di][ki];
+                    let (nx, ny) = (x + kx as i32, y + ky as i32);
+                    if test(&shapes[to as usize], nx, ny) {
+                        let kind = if ki == 4 { 2 } else { 1 };
+                        try_push(&mut seen, &mut q, nx, ny, to, kind, ni, dropped, false);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let miny = states.iter().map(|s| s.1 as i32).min().unwrap_or(i32::MIN);
+    P1Trace { sy, states, seen, expanded, rowmin, miny }
+}
+
 fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &mut Work) {
     let tbl = tables();
     let pidx = p as usize;
@@ -502,15 +609,33 @@ fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &
     };
 
     w.reset();
+    let blk = Blk::new(ctx, shapes, if p == Piece::O { 1 } else { 4 });
     let base = out.len();
     let hold_in = hold_flag as u8;
 
-    let i = state_idx(sx, sy, 0, 0);
-    w.seen[i >> 6] |= 1u64 << (i & 63);
-    w.q.push(pack(sx, sy, 0, 0, 0, false, false));
+    let tr = &p1_traces()[pidx];
+    let top = ctx.col.iter().map(|&c| 64 - c.leading_zeros() as i32).max().unwrap();
+    let first_phase = if sy == tr.sy && top <= tr.rowmin && top + 5 < tr.miny {
+        w.seen = tr.seen;
+        w.expanded = tr.expanded;
+        for &(x, y, r, k, inputs) in tr.states.iter() {
+            let (x, y) = (x as i32, y as i32);
+            let fy = blk.drop_y(r as usize, x, y);
+            emit_move(ctx, p, &shapes[r as usize], x, y, fy, r, k, inputs, false, sy, hold_in, hold_flag, out, &mut w.dedup, base);
+            if fy != y {
+                try_push(&mut w.seen, &mut w.q2, x, fy, r, 0, inputs.saturating_add(1), true, true);
+            }
+        }
+        1u8
+    } else {
+        let i = state_idx(sx, sy, 0, 0);
+        w.seen[i >> 6] |= 1u64 << (i & 63);
+        w.q.push(pack(sx, sy, 0, 0, 0, false, false));
+        0u8
+    };
 
     let mut head = 0usize;
-    for phase in 0..2u8 {
+    for phase in first_phase..2u8 {
         if phase == 1 {
             w.q.clear();
             w.q.extend_from_slice(&w.q2);
@@ -533,7 +658,7 @@ fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &
                 if cached != -1000 && y <= sy && y >= cached {
                     cached
                 } else {
-                    let f = ctx.drop_y(sh, x, y);
+                    let f = blk.drop_y(r as usize, x, y);
                     if y == sy {
                         w.spawn_land[ci] = f;
                     }
@@ -560,13 +685,19 @@ fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &
                 base,
             );
 
+            // Successors depend only on (x, y, rot): if a state with another last-input
+            // kind already generated them, every push below would hit `seen` and do nothing.
+            let ei = state_idx(x, y, r, 0) / 3;
+            if w.expanded[ei >> 6] >> (ei & 63) & 1 == 1 { continue; }
+            w.expanded[ei >> 6] |= 1u64 << (ei & 63);
+
             let ni = inputs.saturating_add(1);
 
             // left / right
-            if ctx.fits(sh, x - 1, y) {
+            if blk.fits(r as usize, x - 1, y) {
                 try_push(&mut w.seen, &mut w.q, x - 1, y, r, 0, ni, dropped, false);
             }
-            if ctx.fits(sh, x + 1, y) {
+            if blk.fits(r as usize, x + 1, y) {
                 try_push(&mut w.seen, &mut w.q, x + 1, y, r, 0, ni, dropped, false);
             }
 
@@ -579,7 +710,7 @@ fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &
                         let (kx, ky) = tbl.kicks[pidx][r as usize][di][ki];
                         let nx = x + kx as i32;
                         let ny = y + ky as i32;
-                        if ctx.fits(&shapes[to as usize], nx, ny) {
+                        if blk.fits(to as usize, nx, ny) {
                             let kind = if ki == 4 { 2 } else { 1 };
                             try_push(&mut w.seen, &mut w.q, nx, ny, to, kind, ni, dropped, false);
                             break;
@@ -637,4 +768,3 @@ pub fn fast_gen_moves(
         }
     });
 }
-

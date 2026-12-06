@@ -52,12 +52,32 @@ impl Board {
         0
     }
     pub fn heights(&self) -> [i32; 10] {
+        // scan rows top-down, resolving each column at its highest filled cell
         let mut h = [0; 10];
-        for x in 0..10 { h[x] = self.height(x as i32); }
+        let mut rem: u16 = FULL;
+        let mut y = H as usize;
+        while y > 0 && rem != 0 {
+            y -= 1;
+            let mut r = self.rows[y] & rem;
+            if r == 0 { continue; }
+            rem &= !r;
+            while r != 0 {
+                let x = r.trailing_zeros() as usize;
+                h[x] = y as i32 + 1;
+                r &= r - 1;
+            }
+        }
         h
     }
     pub fn height_max(&self) -> i32 {
         for y in (0..H).rev() { if self.rows[y as usize] != 0 { return y + 1; } }
+        0
+    }
+    /// `height_max` when every row at index >= `start` is known to be empty.
+    #[inline]
+    pub fn height_max_from(&self, start: i32) -> i32 {
+        let mut y = start.clamp(0, H) as usize;
+        while y > 0 { if self.rows[y - 1] != 0 { return y as i32; } y -= 1; }
         0
     }
     pub fn is_empty(&self) -> bool { self.rows.iter().all(|&r| r == 0) }
@@ -78,10 +98,32 @@ impl Board {
 
     /// Place cells and clear lines. Returns the number of cleared lines.
     pub fn place(&mut self, p: Piece, rot: u8, x: i32, y: i32) -> u32 {
+        let mut any_full = false;
         for &(dx, dy) in CELLS.get(p, rot) {
             let (cx, cy) = (x + dx as i32, y + dy as i32);
-            if (0..H).contains(&cy) { self.rows[cy as usize] |= 1 << cx; }
+            if (0..H).contains(&cy) {
+                self.rows[cy as usize] |= 1 << cx;
+                any_full |= self.rows[cy as usize] == FULL;
+            }
         }
+        // only rows touched by the piece can have become full; other full rows
+        // (none in legal play) are still handled by the general path
+        if !any_full && !self.rows.contains(&FULL) { return 0; }
+        self.clear_lines()
+    }
+
+    /// `place` for a board without full rows: only rows touched by the piece can clear.
+    #[inline]
+    pub fn place_clean(&mut self, p: Piece, rot: u8, x: i32, y: i32) -> u32 {
+        let mut any_full = false;
+        for &(dx, dy) in CELLS.get(p, rot) {
+            let (cx, cy) = (x + dx as i32, y + dy as i32);
+            if (0..H).contains(&cy) {
+                self.rows[cy as usize] |= 1 << cx;
+                any_full |= self.rows[cy as usize] == FULL;
+            }
+        }
+        if !any_full { return 0; }
         self.clear_lines()
     }
 

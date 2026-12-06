@@ -33,8 +33,43 @@ impl Default for StdW {
 
 pub const COMBO_TABLE: [i32; 12] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5];
 
-#[inline] fn occ(b: &Board, x: i32, y: i32) -> bool { b.occupied(x, y) }
-#[inline] fn emp(b: &Board, x: i32, y: i32) -> bool { !b.occupied(x, y) }
+/// Same as `Board::occupied`: walls and floor are occupied, rows >= 40 empty.
+#[inline(always)] fn occ(b: &Board, x: i32, y: i32) -> bool {
+    if (y as u32) < 40 && (x as u32) < 10 { return b.rows[y as usize] >> x & 1 == 1; }
+    b.occupied(x, y)
+}
+#[inline(always)] fn emp(b: &Board, x: i32, y: i32) -> bool { !occ(b, x, y) }
+
+/// Column `j` (0..5) of a 5-bit index spread to bit 6*j: per-column 6-bit counters.
+const fn spread_tbl(shift: u32) -> [u64; 32] {
+    let mut t = [0u64; 32];
+    let mut i = 0;
+    while i < 32 {
+        let mut j = 0;
+        while j < 5 { if i >> j & 1 == 1 { t[i] |= 1u64 << (6 * (j + shift)); } j += 1; }
+        i += 1;
+    }
+    t
+}
+const SPREAD_LO: [u64; 32] = spread_tbl(0);
+const SPREAD_HI: [u64; 32] = spread_tbl(5);
+
+/// Column heights (same as `Board::heights`) when every row >= `top` is empty in columns 0..9.
+/// h[x] = number of rows y < top whose cumulative OR from the top has bit x.
+#[inline]
+fn heights_top(b: &Board, top: i32) -> [i32; 10] {
+    let mut acc: u16 = 0;
+    let mut sum: u64 = 0;
+    let mut y = top.clamp(0, 40) as usize;
+    while y > 0 {
+        y -= 1;
+        acc |= b.rows[y] & FULL;
+        sum += SPREAD_LO[(acc & 31) as usize] | SPREAD_HI[(acc >> 5) as usize];
+    }
+    let mut h = [0i32; 10];
+    for x in 0..10 { h[x] = (sum >> (6 * x) & 63) as i32; }
+    h
+}
 
 /// Reward of one placement. `lines`, `spin`, `pc`, `b2b_continued` (this clear got the B2B bonus),
 /// `ren_after` (sim ren after the lock; >= 0 if a clear), move ticks, piece, max height after lock.
@@ -60,14 +95,14 @@ pub fn reward(w: &StdW, lines: u32, spin: Spin, pc: bool, b2b_continued: bool, r
     acc
 }
 
-fn heights(b: &Board) -> [i32; 10] { b.heights() }
-
+/// Each detector loop first tests a height condition implied by the first `occ` test of
+/// its chain (an in-board cell at y >= h[x] is empty), so it only skips failing columns.
 /// T-slot detectors (§8.4.1). Return (rot, x, y) of a T placement with centre (x, y).
 fn sky_left(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     for c in 0..8 {
         let (h1, h2) = (h[c], h[c + 1]);
         let c = c as i32;
-        if h2 < h1 && occ(b, c + 2, h1 + 1) && emp(b, c + 2, h1) && occ(b, c + 2, h1 - 1) { return Some((2, c + 1, h1)); }
+        if h2 < h1 && h[c as usize + 2] >= h1 + 2 && occ(b, c + 2, h1 + 1) && emp(b, c + 2, h1) && occ(b, c + 2, h1 - 1) { return Some((2, c + 1, h1)); }
     }
     None
 }
@@ -75,7 +110,7 @@ fn sky_right(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     for c in 0..8 {
         let (h1, h2) = (h[c + 1], h[c + 2]);
         let c = c as i32;
-        if h1 < h2 && occ(b, c, h2 + 1) && emp(b, c, h2) && occ(b, c, h2 - 1) { return Some((2, c + 1, h2)); }
+        if h1 < h2 && h[c as usize] >= h2 + 2 && occ(b, c, h2 + 1) && emp(b, c, h2) && occ(b, c, h2 - 1) { return Some((2, c + 1, h2)); }
     }
     None
 }
@@ -83,7 +118,7 @@ fn tst_left(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     for c in 0..8 {
         let (h1, h2) = (h[c], h[c + 1]);
         let c = c as i32;
-        if h1 <= h2 && occ(b, c - 1, h2) == occ(b, c - 1, h2 + 1)
+        if h1 <= h2 && h[c as usize + 2] >= h2 + 2 && occ(b, c - 1, h2) == occ(b, c - 1, h2 + 1)
             && occ(b, c + 2, h2 + 1) && emp(b, c + 2, h2) && emp(b, c + 2, h2 - 1)
             && emp(b, c + 1, h2 - 2) && emp(b, c + 2, h2 - 2) && emp(b, c + 2, h2 - 3) {
             return Some((3, c + 2, h2 - 2));
@@ -95,7 +130,7 @@ fn tst_right(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     for c in 0..8 {
         let (h1, h2) = (h[c + 1], h[c + 2]);
         let c = c as i32;
-        if h2 <= h1 && occ(b, c + 3, h1) == occ(b, c + 3, h1 + 1)
+        if h2 <= h1 && h[c as usize] >= h1 + 2 && occ(b, c + 3, h1) == occ(b, c + 3, h1 + 1)
             && occ(b, c, h1 + 1) && emp(b, c, h1) && emp(b, c, h1 - 1)
             && emp(b, c, h1 - 2) && emp(b, c + 1, h1 - 2) && emp(b, c, h1 - 3) {
             return Some((1, c, h1 - 2));
@@ -107,7 +142,7 @@ fn fin_left(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     for c in 0..7 {
         let (h1, h2) = (h[c], h[c + 1]);
         let c = c as i32;
-        if h1 <= h2 + 1
+        if h1 <= h2 + 1 && h[c as usize + 2] >= h2 + 3
             && occ(b, c + 2, h2 + 2) && occ(b, c + 3, h2 + 2)
             && emp(b, c + 2, h2 + 1) && emp(b, c + 3, h2 + 1)
             && emp(b, c + 2, h2) && emp(b, c + 3, h2) && occ(b, c + 4, h2)
@@ -122,7 +157,7 @@ fn fin_right(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     for c in 0..7 {
         let (h1, h2) = (h[c + 2], h[c + 3]);
         let c = c as i32;
-        if h2 <= h1 + 1 && occ(b, c - 1, h1) && occ(b, c - 1, h1 - 2)
+        if h2 <= h1 + 1 && h[c as usize] >= h1 + 3 && occ(b, c - 1, h1) && occ(b, c - 1, h1 - 2)
             && occ(b, c, h1 + 2) && occ(b, c + 1, h1 + 2)
             && emp(b, c, h1 + 1) && emp(b, c + 1, h1 + 1)
             && emp(b, c, h1) && emp(b, c + 1, h1)
@@ -171,24 +206,28 @@ fn find_slot(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
 
 /// Static value of a board after a lock. `ts` = number of T pieces assumed available (0..3).
 pub fn static_value(w: &StdW, b0: &Board, b2b: bool, ts: u32) -> i32 {
+    static_value_top(w, b0, b2b, ts, b0.height_max())
+}
+
+/// `static_value` for a board whose rows at index >= `top` are all empty.
+pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i32 {
     let mut v = 0;
-    let h0v = heights(b0);
+    let h0v = heights_top(b0, top);
     let h0 = *h0v.iter().max().unwrap();
     if b2b { v += w.back_to_back; }
     v += w.top_quarter * (h0 - 15).max(0);
     v += w.top_half * (h0 - 10).max(0);
     // T-slot simulation
     let mut b = *b0;
+    let mut h = h0v; // heights of the current `b`
     for _ in 0..ts {
-        let h = heights(&b);
         let Some((r, x, y)) = find_slot(&b, &h) else { break };
         if !b.fits(Piece::T, r, x, y) { break; }
         let mut c = b;
         let lines = c.place(Piece::T, r, x, y);
         v += w.tslot[(lines as usize).min(3)];
-        if lines >= 2 { b = c; } else { break; }
+        if lines >= 2 { b = c; h = heights_top(&b, 40); } else { break; }
     }
-    let h = heights(&b);
     let hmax = *h.iter().max().unwrap();
     v += w.height * hmax;
     // well
@@ -200,10 +239,10 @@ pub fn static_value(w: &StdW, b0: &Board, b2b: bool, ts: u32) -> i32 {
     let depth = depth.min(w.max_well_depth);
     v += w.well_depth * depth;
     if depth != 0 { v += w.well_column[well]; }
-    // row transitions
+    // row transitions (rows at or above hmax have no cells in columns 0..9 and give 2 each)
     if w.row_transitions != 0 {
-        let mut t = 0;
-        for y in 0..40 {
+        let mut t = 2 * (40 - hmax);
+        for y in 0..hmax as usize {
             let r = b.rows[y];
             t += (((r | (1 << 10)) ^ ((r << 1) | 1)) & 0x7FF).count_ones() as i32;
         }
@@ -220,30 +259,28 @@ pub fn static_value(w: &StdW, b0: &Board, b2b: bool, ts: u32) -> i32 {
         }
         v += w.bumpiness * bb.abs() + w.bumpiness_sq * bs.abs();
     }
-    // cavities / overhangs
+    // cavities / overhangs / covered cells: only empty cells below the column surface count
     {
         let (mut cav, mut ovh) = (0i32, 0i32);
+        let (mut cov, mut cov2) = (0i32, 0i32);
+        // at_h[k] = columns whose height is k; under = columns with height > y
+        let mut at_h = [0u16; 41];
+        for x in 0..10 { at_h[h[x] as usize] |= 1 << x; }
+        let mut under: u16 = FULL & !at_h[0];
         for y in 0..hmax {
-            for x in 0..10i32 {
-                if occ(&b, x, y) || y >= h[x as usize] { continue; }
+            if y > 0 { under &= !at_h[y as usize]; }
+            let mut holes = !b.rows[y as usize] & under;
+            while holes != 0 {
+                let x = holes.trailing_zeros() as i32;
+                holes &= holes - 1;
+                let hx = h[x as usize];
+                if y <= hx - 3 { let c = (hx - y - 1).min(6); cov += c; cov2 += c * c; }
                 if x > 1 && h[(x - 1) as usize] <= y - 1 && h[(x - 2) as usize] <= y { ovh += 1; continue; }
                 if x < 8 && h[(x + 1) as usize] <= y - 1 && h[(x + 2) as usize] <= y { ovh += 1; continue; }
                 cav += 1;
             }
         }
         v += w.cavity_cells * cav + w.cavity_cells_sq * cav * cav + w.overhang_cells * ovh + w.overhang_cells_sq * ovh * ovh;
-    }
-    // covered cells
-    {
-        let (mut cov, mut cov2) = (0i32, 0i32);
-        for x in 0..10i32 {
-            let hx = h[x as usize];
-            let mut y = hx - 3;
-            while y >= 0 {
-                if emp(&b, x, y) { let c = (hx - y - 1).min(6); cov += c; cov2 += c * c; }
-                y -= 1;
-            }
-        }
         v += w.covered_cells * cov + w.covered_cells_sq * cov2;
     }
     // own stacking terms

@@ -5,7 +5,7 @@
 //! - unknown next pieces: chance node averaged over the remaining bag
 //! - backup: max over placements (value and spike separately), average at chance nodes
 use crate::board::Board;
-use crate::cceval::{reward, static_value, StdW};
+use crate::cceval::{reward, static_value_top, StdW};
 use crate::game::{Bot, Rng, View};
 use crate::movegen::{gen_piece, Move};
 use crate::piece::{Piece, ALL_PIECES};
@@ -20,27 +20,156 @@ struct Edge { mv: Move, rv: i32, atk: i32, child: u32 }
 
 enum Kids { Known(Vec<Edge>), Spec(Vec<(Piece, Vec<Edge>)>) }
 
-struct Node { val: i32, spike: i32, death: bool, kids: Option<Kids>, parents: Vec<u32>, depth: u16 }
+/// Compact node: children lists and extra parents live in side arenas (`kids`, `xparents`).
+struct Node { val: i32, spike: i32, kids: u32, p_first: u32, p_extra: u32, depth: u16, death: bool }
+const NONE: u32 = u32::MAX;
+impl Node {
+    #[inline] fn new(val: i32, depth: u16) -> Node { Node { val, spike: 0, kids: NONE, p_first: NONE, p_extra: NONE, depth, death: false } }
+}
 
 pub struct NnCtx { pub mlp: std::sync::Arc<crate::nn::Mlp>, pub scale: f32, pub opp: crate::features::SideSummary, pub root_pending: u32 }
 
-pub struct CcSearch { nodes: Vec<Node>, maps: Vec<HashMap<u64, u32>>, root: SB, pub w: StdW, rng: Rng, pub nn: Option<NnCtx> }
+/// Identity hasher for keys that already are 64-bit hashes (the SipHash board key).
+#[derive(Default, Clone, Copy)]
+struct IdHasher(u64);
+impl std::hash::Hasher for IdHasher {
+    #[inline] fn finish(&self) -> u64 { self.0 }
+    #[inline] fn write(&mut self, bytes: &[u8]) { for &b in bytes { self.0 = self.0.rotate_left(8) ^ b as u64; } }
+    #[inline] fn write_u64(&mut self, v: u64) { self.0 = v; }
+}
+type IdBuild = std::hash::BuildHasherDefault<IdHasher>;
+type KeyMap = HashMap<u64, u32, IdBuild>;
+
+/// Maximum queue length handled by the internal fixed-size search board.
+const QN: usize = 32;
+
+/// Internal copyable search board (same content as `SB`, queue in a fixed array).
+#[derive(Clone, Copy)]
+struct S { board: Board, q: [Piece; QN], qlen: u8, hold: Option<Piece>, b2b: bool, ren: i32, bag: u8, inc: u32, clean: bool }
+
+impl S {
+    fn from_sb(sb: &SB) -> S {
+        assert!(sb.queue.len() < QN, "ccsearch: queue longer than {}", QN - 1);
+        let mut q = [Piece::I; QN];
+        q[..sb.queue.len()].copy_from_slice(&sb.queue);
+        S { board: sb.board, q, qlen: sb.queue.len() as u8, hold: sb.hold, b2b: sb.b2b, ren: sb.ren, bag: sb.bag, inc: sb.inc, clean: !sb.board.rows.contains(&crate::board::FULL) }
+    }
+    #[inline] fn queue(&self) -> &[Piece] { &self.q[..self.qlen as usize] }
+    #[inline] fn push(&mut self, p: Piece) { self.q[self.qlen as usize] = p; self.qlen += 1; }
+    #[inline] fn pop_front(&mut self) -> Piece {
+        // Vec::remove(0) semantics (panics on empty)
+        assert!(self.qlen > 0, "removal index (is 0) should be < len (is 0)");
+        let p = self.q[0];
+        let n = self.qlen as usize;
+        self.q.copy_within(1..n, 0);
+        self.qlen -= 1;
+        p
+    }
+}
+
+/// Reference transposition key (std DefaultHasher, as in the original `key`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn key_s_ref(s: &S) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.board.hash(&mut h);
+    s.hold.hash(&mut h);
+    s.queue().hash(&mut h); // same bytes as Vec<Piece>::hash
+    s.bag.hash(&mut h);
+    s.b2b.hash(&mut h);
+    s.ren.min(12).hash(&mut h);
+    h.finish()
+}
+
+#[inline(always)]
+fn sip_round(v: &mut [u64; 4]) {
+    v[0] = v[0].wrapping_add(v[1]); v[1] = v[1].rotate_left(13); v[1] ^= v[0]; v[0] = v[0].rotate_left(32);
+    v[2] = v[2].wrapping_add(v[3]); v[3] = v[3].rotate_left(16); v[3] ^= v[2];
+    v[0] = v[0].wrapping_add(v[3]); v[3] = v[3].rotate_left(21); v[3] ^= v[0];
+    v[2] = v[2].wrapping_add(v[1]); v[1] = v[1].rotate_left(17); v[1] ^= v[2]; v[2] = v[2].rotate_left(32);
+}
+
+/// Transposition key: SipHash-1-3 with zero keys (what `DefaultHasher::new()` computes)
+/// over the same byte stream the derived `Hash` impls feed it, built in one buffer.
+/// Checked against `key_s_ref` in the tests below.
+#[inline]
+fn key_s(s: &S) -> u64 {
+    let mut buf = [0u8; 8 + 80 + 8 + 1 + 8 + QN + 1 + 1 + 4 + 8];
+    let mut n = 0usize;
+    buf[0..8].copy_from_slice(&40usize.to_ne_bytes()); n += 8;
+    for &r in s.board.rows.iter() { buf[n..n + 2].copy_from_slice(&r.to_ne_bytes()); n += 2; }
+    match s.hold {
+        None => { buf[n..n + 8].copy_from_slice(&0isize.to_ne_bytes()); n += 8; }
+        Some(p) => { buf[n..n + 8].copy_from_slice(&1isize.to_ne_bytes()); n += 8; buf[n] = p as u8; n += 1; }
+    }
+    let ql = s.qlen as usize;
+    buf[n..n + 8].copy_from_slice(&ql.to_ne_bytes()); n += 8;
+    for i in 0..ql { buf[n + i] = s.q[i] as u8; }
+    n += ql;
+    buf[n] = s.bag; n += 1;
+    buf[n] = s.b2b as u8; n += 1;
+    buf[n..n + 4].copy_from_slice(&s.ren.min(12).to_ne_bytes()); n += 4;
+    let mut v = [0x736f6d6570736575u64, 0x646f72616e646f6d, 0x6c7967656e657261, 0x7465646279746573];
+    let words = n / 8;
+    for i in 0..words {
+        let m = u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap());
+        v[3] ^= m; sip_round(&mut v); v[0] ^= m;
+    }
+    let mut tail = 0u64;
+    for (j, &b) in buf[words * 8..n].iter().enumerate() { tail |= (b as u64) << (8 * j); }
+    let b = ((n as u64 & 0xff) << 56) | tail;
+    v[3] ^= b; sip_round(&mut v); v[0] ^= b;
+    v[2] ^= 0xff;
+    sip_round(&mut v); sip_round(&mut v); sip_round(&mut v);
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+#[inline]
+fn advance_s(sb: &mut S, mv: &Move) -> (u32, u32, bool, bool) {
+    let cur = sb.pop_front();
+    if mv.hold {
+        match sb.hold { Some(_) => { sb.hold = Some(cur); } None => { sb.hold = Some(cur); sb.pop_front(); } }
+    }
+    let p = mv.pl;
+    // a board produced by a placement never holds a full row, so only rows touched
+    // by the piece need checking (same result as Board::place)
+    let lines = if sb.clean { sb.board.place_clean(p.piece, p.rot, p.x as i32, p.y as i32) } else { sb.board.place(p.piece, p.rot, p.x as i32, p.y as i32) };
+    sb.clean = true;
+    let info = score_lock(lines, p.spin, &sb.board, &mut sb.b2b, &mut sb.ren);
+    sb.inc = sb.inc.saturating_sub(info.attack);
+    (lines, info.attack, info.b2b_bonus, info.pc)
+}
+
+struct Child { mv: Move, key: u64, sv: i32, rv: i32, atk: i32 }
+
+/// Per-expansion cache of non-hold move lists for one board (chance nodes reuse the
+/// same board for every possible next piece).
+struct GenCache { v: [Vec<Move>; 7], valid: u8 }
+impl GenCache {
+    fn new() -> GenCache { GenCache { v: Default::default(), valid: 0 } }
+    #[inline]
+    fn get(&mut self, board: &Board, p: Piece) -> &[Move] {
+        let i = p as usize;
+        if self.valid >> i & 1 == 0 {
+            self.v[i].clear();
+            gen_piece(board, p, false, &mut self.v[i]);
+            self.valid |= 1 << i;
+        }
+        &self.v[i]
+    }
+}
+
+pub struct CcSearch {
+    nodes: Vec<Node>, kids: Vec<Kids>, xparents: Vec<Vec<u32>>, maps: Vec<KeyMap>, root: SB, root_s: S, pub w: StdW, rng: Rng, pub nn: Option<NnCtx>,
+    // reusable scratch buffers
+    moves: Vec<Move>, gcache: GenCache, kids_buf: Vec<Child>, order: Vec<(std::cmp::Reverse<i32>, u32)>,
+    vals_buf: Vec<Option<(i32, i32)>>, sort_buf: Vec<(Option<(i32, i32)>, Edge)>,
+    cur_buf: Vec<u32>, next_buf: Vec<u32>, ws_buf: Vec<u64>,
+}
 
 fn bag_after_push(bag: u8, p: Piece) -> u8 {
     let full = if bag == 0 { 127u8 } else { bag };
     full & !(1 << p as u8)
-}
-
-fn key(sb: &SB) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    sb.board.hash(&mut h);
-    sb.hold.hash(&mut h);
-    sb.queue.hash(&mut h);
-    sb.bag.hash(&mut h);
-    sb.b2b.hash(&mut h);
-    sb.ren.min(12).hash(&mut h);
-    h.finish()
 }
 
 /// Apply a move to a search board. Returns (lines, attack, b2b_bonus, pc).
@@ -56,133 +185,200 @@ pub fn advance(sb: &mut SB, mv: &Move) -> (u32, u32, bool, bool) {
     (lines, info.attack, info.b2b_bonus, info.pc)
 }
 
+#[inline]
+fn cmp_val(va: &Option<(i32, i32)>, vb: &Option<(i32, i32)>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (va, vb) { (Some(x), Some(y)) => y.cmp(x), (Some(_), None) => Ordering::Less, (None, Some(_)) => Ordering::Greater, _ => Ordering::Equal }
+}
+
 impl CcSearch {
     pub fn new(root: SB, w: StdW, seed: u64) -> CcSearch {
-        let mut s = CcSearch { nodes: Vec::with_capacity(1 << 16), maps: vec![HashMap::new()], root, w, rng: Rng::new(seed), nn: None };
-        s.nodes.push(Node { val: 0, spike: 0, death: false, kids: None, parents: Vec::new(), depth: 0 });
+        let root_s = S::from_sb(&root);
+        let mut s = CcSearch { nodes: Vec::with_capacity(1 << 16), kids: Vec::new(), xparents: Vec::new(), maps: vec![KeyMap::default()], root, root_s, w, rng: Rng::new(seed), nn: None,
+            moves: Vec::with_capacity(160), gcache: GenCache::new(), kids_buf: Vec::with_capacity(160), order: Vec::with_capacity(160),
+            vals_buf: Vec::new(), sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new() };
+        s.nodes.push(Node::new(0, 0));
         s
     }
 
-    fn ts_count(sb: &SB) -> u32 {
+    #[inline]
+    fn ts_count(sb: &S) -> u32 {
         // next_bag (spec 8.4): the bag that owns queue[0], including the queued pieces of it
         let mut b: u8 = if sb.bag == 0 { 127 } else { sb.bag };
-        for &p in sb.queue.iter().rev() { if b == 127 { b = 0; } b |= 1 << p as u8; }
+        for &p in sb.queue().iter().rev() { if b == 127 { b = 0; } b |= 1 << p as u8; }
         (b >> Piece::T as u8 & 1) as u32 + (b.count_ones() <= 3) as u32 + (sb.hold == Some(Piece::T)) as u32
     }
 
     /// Children of a board whose queue[0] is the piece to play (and queue[1] known if hold empty).
-    fn make_children(&self, sb: &SB) -> Vec<(Move, SB, i32, i32, i32)> {
-        let mut out = Vec::new();
-        if sb.queue.is_empty() { return out; }
-        let cur = sb.queue[0];
-        if crate::movegen::spawn(&sb.board, cur).is_none() { return out; }
-        let mut moves = Vec::with_capacity(80);
-        gen_piece(&sb.board, cur, false, &mut moves);
-        let alt = match sb.hold { Some(h) => Some(h), None => sb.queue.get(1).copied() };
-        if let Some(a) = alt { if a != cur { gen_piece(&sb.board, a, true, &mut moves); } }
-        for m in &moves {
-            let mut c = sb.clone();
-            let (lines, attack, b2b_bonus, pc) = advance(&mut c, m);
+    /// Appends to `out` (cleared first).
+    fn make_children(&self, sb: &S, moves: &mut Vec<Move>, gc: &mut GenCache, out: &mut Vec<Child>) {
+        out.clear();
+        if sb.qlen == 0 { return; }
+        let cur = sb.q[0];
+        if crate::movegen::spawn(&sb.board, cur).is_none() { return; }
+        moves.clear();
+        moves.extend_from_slice(gc.get(&sb.board, cur));
+        let alt = match sb.hold { Some(h) => Some(h), None => sb.queue().get(1).copied() };
+        if let Some(a) = alt { if a != cur {
+            // The hold variant of a move list equals the plain one with one more input
+            // (+INPUT_MS) on every move: dedup comparisons shift by a constant, so the
+            // order and the kept moves are the same. Fall back if inputs could wrap.
+            let base = moves.len();
+            let plain = gc.get(&sb.board, a);
+            if plain.iter().all(|m| m.inputs <= 250) {
+                moves.extend(plain.iter().map(|m| Move { hold: true, inputs: m.inputs + 1, time_ms: m.time_ms + crate::movegen::INPUT_MS, ..*m }));
+            } else {
+                moves.truncate(base);
+                gen_piece(&sb.board, a, true, moves);
+            }
+        } }
+        let mut h0: Option<[i32; 10]> = None;
+        let parent_top = sb.board.height_max();
+        for m in moves.iter() {
+            let mut c = *sb;
+            let (lines, attack, b2b_bonus, pc) = advance_s(&mut c, m);
             // useless mini t-spin filter: a zero-line mini while floating above a low stack
             if lines == 0 && m.pl.spin == crate::piece::Spin::Mini {
-                let h0 = sb.board.heights();
+                let h0 = *h0.get_or_insert_with(|| sb.board.heights());
                 let above = crate::piece::CELLS.get(m.pl.piece, m.pl.rot).iter()
                     .all(|&(dx, dy)| m.pl.y as i32 + dy as i32 >= h0[(m.pl.x as i32 + dx as i32) as usize] as i32);
                 if above && h0.iter().all(|&h| (h as i32) < 18) { continue; }
             }
-            let hmax = c.board.height_max();
+            // rows above both the parent's top and the piece's top cell are empty
+            let ptop = m.pl.y as i32 + crate::piece::CELLS.get(m.pl.piece, m.pl.rot).iter().map(|c| c.1 as i32).max().unwrap() + 1;
+            let hmax = c.board.height_max_from(parent_top.max(ptop).min(40));
             if hmax > 22 { continue; }
             let ticks = m.inputs as i32 + 2 * m.soft_rows as i32;
             let rv = reward(&self.w, lines, m.pl.spin, pc, b2b_bonus, c.ren, ticks, m.pl.piece, hmax);
-            let mut sv = static_value(&self.w, &c.board, c.b2b, Self::ts_count(&c));
+            let mut sv = static_value_top(&self.w, &c.board, c.b2b, Self::ts_count(&c), hmax);
             if let Some(nn) = &self.nn {
                 let mut f = [0f32; crate::features::NF];
                 let pend = c.inc.min(nn.root_pending);
-                let next = if c.queue.len() > 1 { &c.queue[1..] } else { &[][..] };
+                let next = if c.qlen > 1 { &c.queue()[1..] } else { &[][..] };
                 crate::features::features(&c.board, c.b2b, c.ren, c.hold, pend, c.inc - pend, next, &nn.opp, &mut f);
                 let v = nn.mlp.forward(&f[..nn.mlp.input_dim()])[0];
                 sv += (nn.scale * v) as i32;
             }
-            out.push((*m, c, sv, rv, if lines > 0 { attack as i32 } else { -1 }));
+            out.push(Child { mv: *m, key: key_s(&c), sv, rv, atk: if lines > 0 { attack as i32 } else { -1 } });
         }
-        out
     }
 
-    fn install(&mut self, parent: u32, depth: u16, list: Vec<(Move, SB, i32, i32, i32)>) -> Vec<Edge> {
-        let mut list = list;
-        list.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)));
-        if self.maps.len() <= depth as usize { self.maps.push(HashMap::new()); }
+    /// Append `parent` to the node's parent list unless present (order preserved).
+    #[inline]
+    fn add_parent(&mut self, id: u32, parent: u32) {
+        let n = &mut self.nodes[id as usize];
+        if n.p_first == NONE { n.p_first = parent; return; }
+        if n.p_first == parent { return; }
+        if n.p_extra == NONE {
+            n.p_extra = self.xparents.len() as u32;
+            self.xparents.push(vec![parent]);
+            return;
+        }
+        let x = &mut self.xparents[n.p_extra as usize];
+        if !x.contains(&parent) { x.push(parent); }
+    }
+
+    fn install(&mut self, parent: u32, depth: u16, list: &[Child], order: &mut Vec<(std::cmp::Reverse<i32>, u32)>) -> Vec<Edge> {
+        // stable sort by (sv + rv) descending == unstable sort by (desc key, original index)
+        order.clear();
+        order.extend(list.iter().enumerate().map(|(i, c)| (std::cmp::Reverse(c.sv + c.rv), i as u32)));
+        order.sort_unstable();
+        if self.maps.len() <= depth as usize { self.maps.push(KeyMap::default()); }
         let mut edges = Vec::with_capacity(list.len());
-        for (mv, sb, sv, rv, atk) in list {
-            let k = key(&sb);
-            let id = match self.maps[depth as usize].get(&k) {
-                Some(&id) => id,
-                None => {
+        for &(_, i) in order.iter() {
+            let c = &list[i as usize];
+            let k = c.key;
+            let id = match self.maps[depth as usize].entry(k) {
+                std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+                std::collections::hash_map::Entry::Vacant(v) => {
                     let id = self.nodes.len() as u32;
-                    self.nodes.push(Node { val: sv, spike: 0, death: false, kids: None, parents: Vec::new(), depth });
-                    self.maps[depth as usize].insert(k, id);
+                    v.insert(id);
+                    self.nodes.push(Node::new(c.sv, depth));
                     id
                 }
             };
-            if !self.nodes[id as usize].parents.contains(&parent) { self.nodes[id as usize].parents.push(parent); }
-            edges.push(Edge { mv, rv, atk, child: id });
+            self.add_parent(id, parent);
+            edges.push(Edge { mv: c.mv, rv: c.rv, atk: c.atk, child: id });
         }
         edges
     }
 
-    fn expand(&mut self, id: u32, sb: &SB) {
+    fn expand(&mut self, id: u32, sb: &S) {
         let depth = self.nodes[id as usize].depth + 1;
-        let need_spec = sb.queue.is_empty() || (sb.hold.is_none() && sb.queue.len() < 2);
+        let need_spec = sb.qlen == 0 || (sb.hold.is_none() && sb.qlen < 2);
+        let mut moves = std::mem::take(&mut self.moves);
+        let mut list = std::mem::take(&mut self.kids_buf);
+        let mut order = std::mem::take(&mut self.order);
+        let mut gc = std::mem::replace(&mut self.gcache, GenCache { v: Default::default(), valid: 0 });
+        gc.valid = 0;
         let kids = if need_spec {
             let bag = if sb.bag == 0 { 127u8 } else { sb.bag };
-            let mut groups = Vec::new();
+            let mut groups = Vec::with_capacity(bag.count_ones() as usize);
             for p in ALL_PIECES {
                 if bag >> p as u8 & 1 == 0 { continue; }
-                let mut c = sb.clone();
-                c.queue.push(p);
+                let mut c = *sb;
+                c.push(p);
                 c.bag = bag_after_push(sb.bag, p);
-                let list = self.make_children(&c);
-                let e = self.install(id, depth, list);
+                self.make_children(&c, &mut moves, &mut gc, &mut list);
+                let e = self.install(id, depth, &list, &mut order);
                 groups.push((p, e));
             }
             Kids::Spec(groups)
         } else {
-            let list = self.make_children(sb);
-            Kids::Known(self.install(id, depth, list))
+            self.make_children(sb, &mut moves, &mut gc, &mut list);
+            Kids::Known(self.install(id, depth, &list, &mut order))
         };
-        self.nodes[id as usize].kids = Some(kids);
+        self.moves = moves; self.gcache = gc; self.kids_buf = list; self.order = order;
+        self.nodes[id as usize].kids = self.kids.len() as u32;
+        self.kids.push(kids);
         self.backup(id);
     }
 
+    #[inline]
     fn edge_val(&self, e: &Edge) -> Option<(i32, i32)> {
         let c = &self.nodes[e.child as usize];
         if c.death { return None; }
         Some((c.val + e.rv, c.spike + if e.atk >= 0 { e.atk } else { 0 }))
     }
 
-    fn process(&self, edges: &mut Vec<Edge>) -> Option<(i32, i32)> {
-        edges.sort_by(|a, b| {
-            let va = self.edge_val(a); let vb = self.edge_val(b);
-            match (va, vb) { (Some(x), Some(y)) => y.cmp(&x), (Some(_), None) => std::cmp::Ordering::Less, (None, Some(_)) => std::cmp::Ordering::Greater, _ => std::cmp::Ordering::Equal }
-        });
-        while let Some(last) = edges.last() { if self.edge_val(last).is_none() { edges.pop(); } else { break; } }
-        let mut best: Option<(i32, i32)> = None;
+    /// Stable sort of the edges by value (best first, dead last), drop dead edges, return the max.
+    fn process(&self, edges: &mut Vec<Edge>, sort_buf: &mut Vec<(Option<(i32, i32)>, Edge)>) -> Option<(i32, i32)> {
+        sort_buf.clear();
+        let mut sorted = true;
+        let mut prev: Option<Option<(i32, i32)>> = None;
         for e in edges.iter() {
-            let v = self.edge_val(e).unwrap();
+            let v = self.edge_val(e);
+            if let Some(p) = &prev { if cmp_val(p, &v) == std::cmp::Ordering::Greater { sorted = false; } }
+            prev = Some(v);
+            sort_buf.push((v, *e));
+        }
+        if !sorted {
+            sort_buf.sort_by(|a, b| cmp_val(&a.0, &b.0));
+            for (dst, src) in edges.iter_mut().zip(sort_buf.iter()) { *dst = src.1; }
+        }
+        let mut n = sort_buf.len();
+        while n > 0 && sort_buf[n - 1].0.is_none() { n -= 1; }
+        edges.truncate(n);
+        let mut best: Option<(i32, i32)> = None;
+        for (v, _) in sort_buf[..n].iter() {
+            let v = v.unwrap();
             best = Some(match best { None => v, Some(b) => (b.0.max(v.0), b.1.max(v.1)) });
         }
         best
     }
 
     fn recompute(&mut self, id: u32) -> bool {
-        let Some(kids) = self.nodes[id as usize].kids.take() else { return false };
+        let ki = self.nodes[id as usize].kids;
+        if ki == NONE { return false; }
+        let kids = std::mem::replace(&mut self.kids[ki as usize], Kids::Known(Vec::new()));
+        let mut sort_buf = std::mem::take(&mut self.sort_buf);
         let (newv, kids) = match kids {
-            Kids::Known(mut e) => { let v = self.process(&mut e); (v, Kids::Known(e)) }
+            Kids::Known(mut e) => { let v = self.process(&mut e, &mut sort_buf); (v, Kids::Known(e)) }
             Kids::Spec(mut gs) => {
                 let n = gs.len() as i32;
                 let (mut tot, mut deaths, mut worst): ((i32, i32), i32, Option<(i32, i32)>) = ((0, 0), 0, None);
                 for (_, e) in gs.iter_mut() {
-                    match self.process(e) {
+                    match self.process(e, &mut sort_buf) {
                         None => deaths += 1,
                         Some(v) => { tot = (tot.0 + v.0, tot.1 + v.1); if worst.map_or(true, |w| v < w) { worst = Some(v); } }
                     }
@@ -191,8 +387,9 @@ impl CcSearch {
                 (v, Kids::Spec(gs))
             }
         };
+        self.sort_buf = sort_buf;
+        self.kids[ki as usize] = kids;
         let node = &mut self.nodes[id as usize];
-        node.kids = Some(kids);
         let changed = match newv {
             None => { let c = !node.death; node.death = true; c }
             Some(v) => { let c = node.death || node.val != v.0 || node.spike != v.1; node.death = false; node.val = v.0; node.spike = v.1; c }
@@ -201,55 +398,73 @@ impl CcSearch {
     }
 
     fn backup(&mut self, start: u32) {
-        let mut cur = vec![start];
+        let mut cur = std::mem::take(&mut self.cur_buf);
+        let mut next = std::mem::take(&mut self.next_buf);
+        cur.clear();
+        cur.push(start);
         while !cur.is_empty() {
-            let mut next: Vec<u32> = Vec::new();
-            for &id in &cur {
+            next.clear();
+            for &id in cur.iter() {
                 if self.recompute(id) {
-                    for &p in &self.nodes[id as usize].parents.clone() { if !next.contains(&p) { next.push(p); } }
+                    let n = &self.nodes[id as usize];
+                    if n.p_first != NONE && !next.contains(&n.p_first) { next.push(n.p_first); }
+                    if n.p_extra != NONE {
+                        for &p in self.xparents[n.p_extra as usize].iter() { if !next.contains(&p) { next.push(p); } }
+                    }
                 }
             }
-            cur = next;
+            std::mem::swap(&mut cur, &mut next);
         }
+        self.cur_buf = cur;
+        self.next_buf = next;
     }
 
     /// One descent + expansion.
     pub fn think_once(&mut self) -> bool {
-        let mut sb = self.root.clone();
+        let mut sb = self.root_s;
         let mut id = 0u32;
-        loop {
+        let mut vals = std::mem::take(&mut self.vals_buf);
+        let mut ws = std::mem::take(&mut self.ws_buf);
+        let res = loop {
             let node = &self.nodes[id as usize];
-            if node.death { return false; }
-            let Some(kids) = &node.kids else { self.expand(id, &sb); return true; };
+            if node.death { break false; }
+            if node.kids == NONE { break true; }
+            let kids = &self.kids[node.kids as usize];
             let edges: &Vec<Edge> = match kids {
                 Kids::Known(e) => e,
                 Kids::Spec(gs) => {
-                    if gs.is_empty() { return false; }
+                    if gs.is_empty() { break false; }
                     let g = self.rng.below(gs.len() as u32) as usize;
                     let p = gs[g].0;
-                    sb.queue.push(p);
+                    sb.push(p);
                     sb.bag = bag_after_push(sb.bag, p);
                     &gs[g].1
                 }
             };
-            if edges.is_empty() { return false; }
+            if edges.is_empty() { break false; }
             // weights
-            let vals: Vec<Option<(i32, i32)>> = edges.iter().map(|e| self.edge_val(e)).collect();
+            vals.clear();
+            vals.extend(edges.iter().map(|e| self.edge_val(e)));
             let minv = vals.iter().rev().flatten().next().map(|v| v.0);
-            let Some(minv) = minv else { return false };
-            let ws: Vec<u64> = vals.iter().enumerate().map(|(i, v)| match v {
+            let Some(minv) = minv else { break false };
+            ws.clear();
+            ws.extend(vals.iter().enumerate().map(|(i, v)| match v {
                 None => 0,
                 Some(v) => { let d = (v.0 - minv) as i64 + 10; ((d * d) / (i as i64 * i as i64 + 1)) as u64 }
-            }).collect();
+            }));
             let tot: u64 = ws.iter().sum();
-            if tot == 0 { return false; }
+            if tot == 0 { break false; }
             let mut r = self.rng.next_u64() % tot;
             let mut k = 0;
             for (i, wv) in ws.iter().enumerate() { if r < *wv { k = i; break; } r -= wv; }
             let e = edges[k];
-            advance(&mut sb, &e.mv);
+            advance_s(&mut sb, &e.mv);
             id = e.child;
-        }
+        };
+        self.vals_buf = vals;
+        self.ws_buf = ws;
+        if res { self.expand(id, &sb); }
+        res
     }
 
     pub fn node_count(&self) -> usize { self.nodes.len() }
@@ -257,7 +472,8 @@ impl CcSearch {
     /// Candidates best-first: (move, value, spike, attack, board after).
     pub fn candidates(&self) -> Vec<(Move, i32, i32, i32, Board)> {
         let mut out = Vec::new();
-        if let Some(Kids::Known(edges)) = &self.nodes[0].kids {
+        let k0 = self.nodes[0].kids;
+        if let Some(Kids::Known(edges)) = if k0 == NONE { None } else { Some(&self.kids[k0 as usize]) } {
             for e in edges {
                 if let Some(v) = self.edge_val(e) {
                     let mut sb = self.root.clone();
@@ -314,5 +530,22 @@ impl Bot for CcStyleBot {
             if backup.map_or(true, |b| b.2 < c.2) { backup = Some(c); }
         }
         backup.map(|c| c.0)
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    #[test]
+    fn fast_key_matches_default_hasher() {
+        let mut rng = Rng::new(5);
+        for _ in 0..200_000 {
+            let mut st = S { board: Board::default(), q: [Piece::I; QN], qlen: rng.below(QN as u32) as u8, hold: None, b2b: rng.below(2) == 1,
+                             ren: rng.below(30) as i32 - 1, bag: rng.below(128) as u8, inc: 0, clean: true };
+            for y in 0..rng.below(20) as usize { st.board.rows[y] = rng.next_u64() as u16 & crate::board::FULL; }
+            for i in 0..QN { st.q[i] = ALL_PIECES[rng.below(7) as usize]; }
+            if rng.below(3) > 0 { st.hold = Some(ALL_PIECES[rng.below(7) as usize]); }
+            assert_eq!(key_s(&st), key_s_ref(&st));
+        }
     }
 }
