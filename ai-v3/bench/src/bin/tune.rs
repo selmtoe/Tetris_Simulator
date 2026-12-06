@@ -29,7 +29,7 @@ fn default_theta() -> Vec<f64> {
     let w = StdW::default();
     vec![w.back_to_back, w.bumpiness, w.bumpiness_sq, w.row_transitions, w.height, w.top_half, w.top_quarter, w.jeopardy,
          w.cavity_cells, w.overhang_cells, w.covered_cells, w.tslot[1], w.tslot[2], w.tslot[3], w.well_depth, w.b2b_clear,
-         w.clear[4], w.tspin[2], w.tspin[3], w.combo_garbage, w.wasted_t, 30, -20, 40, 40].into_iter().map(|v| v as f64).collect()
+         w.clear[4], w.tspin[2], w.tspin[3], w.combo_garbage, w.wasted_t, 0, 0, 0, 0].into_iter().map(|v| v as f64).collect()
 }
 
 struct Job { a: StdW, b: Option<StdW>, cc: bool, seed: u64, swap: bool }
@@ -83,7 +83,8 @@ fn main() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/tune.log")).unwrap();
     let mut rng = Rng::new(12345 + start as u64);
-    let scale: Vec<f64> = default_theta().iter().map(|v| v.abs().max(20.0)).collect();
+    let mut scale: Vec<f64> = default_theta().iter().map(|v| v.abs().max(20.0)).collect();
+    for i in 21..25 { scale[i] = 30.0; } // own terms start at 0
     let mut seed_base = 100_000u64 + start as u64 * 1000;
     if start == 0 { eval_cc(&theta, usize::MAX, threads, nodes, &mut log, &dir); }
     for it in start..start + iters {
