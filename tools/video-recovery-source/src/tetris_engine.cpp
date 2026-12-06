@@ -2206,9 +2206,19 @@ std::vector<TimelineStep> runSourceBeam(const std::vector<TimelineStep>& raw,
                 // otherwise (an empty HOLD filled for the first time, a queue repair) follow the
                 // queue decoder.
                 // Where the decoder had no clear HOLD evidence (v91i), keep the beam's own HOLD.
+                // v96b: once the beam swapped differently from the decoder, its own HOLD is
+                // kept until the two agree again (holdKnown is cleared then), even when the
+                // decoder's pieces for this phase no longer contain it: the decoder's HOLD
+                // piece does not exist in this history (main56 #26 P2 84.3 s: the beam held
+                // J where the decoder kept I, and the next phase swapped L with that J).
+                // TR_BEAM_OWN_HOLD_STRICT=1 restores the v91 membership test.
+                static const bool ownHoldStrict = [] {
+                    const char* v = std::getenv("TR_BEAM_OWN_HOLD_STRICT");
+                    return v && std::string(v) == "1";
+                }();
                 const bool ownHold = parent.holdKnown && isPiece(parent.holdBefore) &&
-                    (parent.holdBefore == previous.piece || parent.holdBefore == previous.hold ||
-                     previous.holdOrderAmbiguous);
+                    (!ownHoldStrict || parent.holdBefore == previous.piece ||
+                     parent.holdBefore == previous.hold || previous.holdOrderAmbiguous);
                 const Cell parentHold = ownHold ? parent.holdBefore : queueHoldBefore;
                 // After a swap the beam's HOLD differs from the queue decoder's until they agree
                 // again, so the following phases must keep using the beam's own HOLD.

@@ -281,6 +281,10 @@ struct QueueObservation {
     std::array<std::uint8_t, 5> nextPieceConfidence{{255, 255, 255, 255, 255}};
     std::uint8_t holdUnclearProbability = 0;
     std::array<std::uint8_t, 5> nextUnclearProbability{};
+    // v96b: the main queue model's clear reading of the HOLD crop when TR_QUEUE_HOLD_MODEL
+    // supplied `hold` (holdSecondClear is false when it was unclear or not run).
+    bool holdSecondClear = false;
+    Cell holdSecond = Cell::Empty;
 };
 
 // One raw queue recognition made at a concrete video scan time. These samples

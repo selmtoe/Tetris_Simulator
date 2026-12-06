@@ -830,6 +830,8 @@ QueueObservation stabilizeQueueCnnObservation(
     accepted.holdPieceConfidence = observation.holdPieceConfidence;
     accepted.nextPieceConfidence = observation.nextPieceConfidence;
     accepted.holdUnclearProbability = observation.holdUnclearProbability;
+    accepted.holdSecond = observation.holdSecond;
+    accepted.holdSecondClear = observation.holdSecondClear;
     accepted.nextUnclearProbability = observation.nextUnclearProbability;
 
     if (!trusted) trusted = accepted;
@@ -1081,6 +1083,13 @@ QueueObservation VisionAnalyzer::applyQueueCnn(
             result.holdPieceConfidence = byteProbability(prediction.pieceConfidence);
             result.holdUnclearProbability = byteProbability(prediction.unclearProbability);
             result.holdUnclear = unclear;
+            if (prediction.hasSecond) {
+                result.holdSecond = prediction.secondPiece;
+                result.holdSecondClear = isPiece(prediction.secondPiece) &&
+                    prediction.secondUnclearProbability < settings.queueCnnUnclearThreshold &&
+                    prediction.secondConfidence >= settings.queueCnnPieceConfidenceThreshold &&
+                    !darkUnclear;
+            }
             // Keep the CNN guess here for diagnostics. The caller replaces
             // an unclear frame with the previous trusted CNN state before it
             // reaches queue/HOLD correction; legacy colour is never mixed in.

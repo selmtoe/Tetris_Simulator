@@ -71,7 +71,7 @@ void applyHoldModel(const OnnxQueueModel& holdModel, const std::vector<float>& b
     const std::size_t count = holdImages.size() / values;
     const auto hold = holdModel.infer(holdImages, count, error);
     if (!error.empty() || hold.size() != count) return;
-    for (std::size_t k = 0; k < count; ++k) predictions[k * 6] = hold[k];
+    for (std::size_t k = 0; k < count; ++k) replaceWithHoldModel(predictions[k * 6], hold[k]);
 }
 
 bool samePieces(const std::vector<Cell>& a, const std::vector<Cell>& b) {
@@ -1872,6 +1872,35 @@ std::vector<QueuePhase> decodeLogicalQueuePhases(
                     unclear += sample.observation.holdUnclear ? 1 : 0;
                 }
                 if (total >= 5 && unclear * 2 >= total) phase.holdOrderAmbiguous = true;
+            }
+            // v96b: the two HOLD readers disagree. When the main queue model clearly reads
+            // a piece other than the HOLD value the decoder uses (TR_QUEUE_HOLD_MODEL), the
+            // HOLD evidence of that phase is not reliable either: a piece just swapped into
+            // HOLD is drawn dimmed until the next lock and the HOLD model can keep reading
+            // the piece that left (FwFg #53 P1 15.5-16.0 s, zebC #8 P1 14.7 s, main56 #26
+            // P2 84.0 s: held J read as the outgoing I, so I/J were locked in the wrong
+            // order). The swap may belong to this phase or, because the held piece is
+            // drawn in colour only after the next lock, to the phase before it.
+            // TR_BEAM_HOLD_DISPUTE=0 turns this off.
+            const char* dispute = std::getenv("TR_BEAM_HOLD_DISPUTE");
+            if (!(dispute && std::string(dispute) == "0")) {
+                for (std::size_t index = 0; index < phases.size(); ++index) {
+                    auto& phase = phases[index];
+                    if (phase.action != "place") continue;
+                    int disputed = 0;
+                    for (const auto& sample : samples) {
+                        if (sample.timeSeconds < phase.start || sample.timeSeconds >= phase.end) continue;
+                        const auto& o = sample.observation;
+                        disputed += o.holdSecondClear && o.holdSecond != o.hold ? 1 : 0;
+                    }
+                    if (disputed < 4) continue;
+                    phase.holdOrderAmbiguous = true;
+                    for (std::size_t back = index; back-- > 0;) {
+                        if (phases[back].action != "place") continue;
+                        phases[back].holdOrderAmbiguous = true;
+                        break;
+                    }
+                }
             }
         }
         return phases;

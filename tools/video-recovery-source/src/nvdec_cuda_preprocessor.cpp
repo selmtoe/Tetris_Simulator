@@ -1279,7 +1279,7 @@ bool NvdecCudaPreprocessor::flushQueue(
                             pipelineImpl->queuePipelineTensor, batch, holdSlots, holdError);
                         if (holdError.empty() && hold.size() == holdSlots.size()) {
                             for (std::size_t k = 0; k < holdSlots.size(); ++k) {
-                                completed.batch.predictions[holdSlots[k]] = hold[k];
+                                replaceWithHoldModel(completed.batch.predictions[holdSlots[k]], hold[k]);
                             }
                         }
                     }
@@ -1367,7 +1367,7 @@ bool NvdecCudaPreprocessor::flushQueue(
                     inferenceTensor, inferenceBatch, holdSlots, holdError);
                 if (holdError.empty() && hold.size() == holdSlots.size()) {
                     for (std::size_t k = 0; k < holdSlots.size(); ++k) {
-                        selectedPredictions[holdSlots[k]] = hold[k];
+                        replaceWithHoldModel(selectedPredictions[holdSlots[k]], hold[k]);
                     }
                 }
             }

@@ -16,7 +16,23 @@ struct QueueCnnPrediction {
     Cell piece = Cell::Empty;
     float pieceConfidence = 0;
     float unclearProbability = 0;
+    // v96b: on a HOLD slot read by TR_QUEUE_HOLD_MODEL, the main queue model's own
+    // reading of the same crop (a second, independent HOLD reader).
+    bool hasSecond = false;
+    Cell secondPiece = Cell::Empty;
+    float secondConfidence = 0;
+    float secondUnclearProbability = 0;
 };
+
+// Replace a HOLD-slot prediction by the HOLD model's and keep the main model's as the second reader.
+inline void replaceWithHoldModel(QueueCnnPrediction& slot, const QueueCnnPrediction& hold) {
+    const QueueCnnPrediction main = slot;
+    slot = hold;
+    slot.hasSecond = true;
+    slot.secondPiece = main.piece;
+    slot.secondConfidence = main.pieceConfidence;
+    slot.secondUnclearProbability = main.unclearProbability;
+}
 
 #if defined(__EMSCRIPTEN__) && defined(TR_BROWSER_FULL)
 class OnnxQueueModel {
