@@ -13,7 +13,7 @@ use crate::rules::score_lock;
 use std::collections::HashMap;
 
 #[derive(Clone)]
-pub struct SB { pub board: Board, pub queue: Vec<Piece>, pub hold: Option<Piece>, pub b2b: bool, pub ren: i32, pub bag: u8 }
+pub struct SB { pub board: Board, pub queue: Vec<Piece>, pub hold: Option<Piece>, pub b2b: bool, pub ren: i32, pub bag: u8, pub inc: u32 }
 
 #[derive(Clone, Copy)]
 struct Edge { mv: Move, rv: i32, atk: i32, child: u32 }
@@ -22,7 +22,9 @@ enum Kids { Known(Vec<Edge>), Spec(Vec<(Piece, Vec<Edge>)>) }
 
 struct Node { val: i32, spike: i32, death: bool, kids: Option<Kids>, parents: Vec<u32>, depth: u16 }
 
-pub struct CcSearch { nodes: Vec<Node>, maps: Vec<HashMap<u64, u32>>, root: SB, pub w: StdW, rng: Rng }
+pub struct NnCtx { pub mlp: std::sync::Arc<crate::nn::Mlp>, pub scale: f32, pub opp: crate::features::SideSummary, pub root_pending: u32 }
+
+pub struct CcSearch { nodes: Vec<Node>, maps: Vec<HashMap<u64, u32>>, root: SB, pub w: StdW, rng: Rng, pub nn: Option<NnCtx> }
 
 fn bag_after_push(bag: u8, p: Piece) -> u8 {
     let full = if bag == 0 { 127u8 } else { bag };
@@ -49,12 +51,13 @@ pub fn advance(sb: &mut SB, mv: &Move) -> (u32, u32, bool, bool) {
     let p = mv.pl;
     let lines = sb.board.place(p.piece, p.rot, p.x as i32, p.y as i32);
     let info = score_lock(lines, p.spin, &sb.board, &mut sb.b2b, &mut sb.ren);
+    sb.inc = sb.inc.saturating_sub(info.attack);
     (lines, info.attack, info.b2b_bonus, info.pc)
 }
 
 impl CcSearch {
     pub fn new(root: SB, w: StdW, seed: u64) -> CcSearch {
-        let mut s = CcSearch { nodes: Vec::with_capacity(1 << 16), maps: vec![HashMap::new()], root, w, rng: Rng::new(seed) };
+        let mut s = CcSearch { nodes: Vec::with_capacity(1 << 16), maps: vec![HashMap::new()], root, w, rng: Rng::new(seed), nn: None };
         s.nodes.push(Node { val: 0, spike: 0, death: false, kids: None, parents: Vec::new(), depth: 0 });
         s
     }
@@ -82,7 +85,15 @@ impl CcSearch {
             if hmax > 22 { continue; }
             let ticks = m.inputs as i32 + 2 * m.soft_rows as i32;
             let rv = reward(&self.w, lines, m.pl.spin, pc, b2b_bonus, c.ren, ticks, m.pl.piece, hmax);
-            let sv = static_value(&self.w, &c.board, c.b2b, Self::ts_count(&c));
+            let mut sv = static_value(&self.w, &c.board, c.b2b, Self::ts_count(&c));
+            if let Some(nn) = &self.nn {
+                let mut f = [0f32; crate::features::NF];
+                let pend = c.inc.min(nn.root_pending);
+                let next = if c.queue.len() > 1 { &c.queue[1..] } else { &[][..] };
+                crate::features::features(&c.board, c.b2b, c.ren, c.hold, pend, c.inc - pend, next, &nn.opp, &mut f);
+                let v = nn.mlp.forward(&f[..nn.mlp.input_dim()])[0];
+                sv += (nn.scale * v) as i32;
+            }
             out.push((*m, c, sv, rv, if lines > 0 { attack as i32 } else { -1 }));
         }
         out
@@ -250,9 +261,9 @@ impl CcSearch {
     }
 }
 
-pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label: String }
+pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label: String, pub mlp: Option<std::sync::Arc<crate::nn::Mlp>>, pub nn_scale: f32 }
 
-impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000) } } }
+impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0 } } }
 
 pub fn root_from_view(v: &View) -> SB {
     let me = v.me;
@@ -265,7 +276,7 @@ pub fn root_from_view(v: &View) -> SB {
         for p in &me.seen[me.seen.len() - k..] { m &= !(1 << *p as u8); }
         m
     };
-    SB { board: me.board, queue, hold: me.hold, b2b: me.b2b, ren: me.ren, bag }
+    SB { board: me.board, queue, hold: me.hold, b2b: me.b2b, ren: me.ren, bag, inc: me.total_incoming() }
 }
 
 impl Bot for CcStyleBot {
@@ -276,6 +287,10 @@ impl Bot for CcStyleBot {
         let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
         w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
         let mut s = CcSearch::new(root_from_view(v), w, self.seed);
+        if let Some(m) = &self.mlp {
+            let opp = crate::features::side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+            s.nn = Some(NnCtx { mlp: m.clone(), scale: self.nn_scale, opp, root_pending: v.me.pending });
+        }
         let mut fails = 0;
         while s.node_count() < self.nodes && fails < 50 { if !s.think_once() { fails += 1; } }
         let cands = s.candidates();

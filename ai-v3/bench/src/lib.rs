@@ -6,10 +6,17 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
         return Box::new(ccbridge::CcBot::new(k * 1000));
     }
     if let Some(r) = spec.strip_prefix("own") {
-        // ownK[#k=v;k=v] : own Cold-Clear-style DAG search with K thousand nodes
+        // ownK[@model[*scale]][#k=v;k=v] : own Cold-Clear-style DAG search with K thousand nodes
         let (r, wspec) = match r.split_once('#') { Some((a, t)) => (a, t.to_string()), None => (r, String::new()) };
+        let (r, model) = match r.split_once('@') { Some((a, m)) => (a, Some(m.to_string())), None => (r, None) };
         let k: usize = r.parse().unwrap_or(20);
         let mut b = v3core::ccsearch::CcStyleBot::new(k * 1000);
+        if let Some(m) = model {
+            let (path, scale) = match m.split_once('*') { Some((p, s)) => (p.to_string(), s.parse().unwrap_or(100.0)), None => (m, 100.0) };
+            b.mlp = Some(std::sync::Arc::new(v3core::nn::Mlp::load(&path).expect("model")));
+            b.nn_scale = scale;
+        }
+        if let Ok(t) = std::env::var("V3_THETA") { apply_theta(&mut b.w, &t); }
         for kv in wspec.split(';') {
             if let Some((k, v)) = kv.split_once('=') {
                 let v: i32 = v.parse().unwrap_or(0);
@@ -72,4 +79,17 @@ pub mod rec {
             self.inner.choose(v)
         }
     }
+}
+
+/// Load SPSA theta (same order as bench/src/bin/tune.rs) into StdW.
+pub fn apply_theta(w: &mut v3core::cceval::StdW, path: &str) {
+    let s = std::fs::read_to_string(path).unwrap_or_default();
+    let t: Vec<f64> = s.split(|c: char| c == '[' || c == ']' || c == ',').filter_map(|x| x.trim().parse().ok()).collect();
+    if t.len() < 25 { eprintln!("theta file too short"); return; }
+    let g = |i: usize| t[i].round() as i32;
+    w.back_to_back = g(0); w.bumpiness = g(1); w.bumpiness_sq = g(2); w.row_transitions = g(3); w.height = g(4);
+    w.top_half = g(5); w.top_quarter = g(6); w.jeopardy = g(7); w.cavity_cells = g(8); w.overhang_cells = g(9);
+    w.covered_cells = g(10); w.tslot[1] = g(11); w.tslot[2] = g(12); w.tslot[3] = g(13); w.well_depth = g(14);
+    w.b2b_clear = g(15); w.clear[4] = g(16); w.tspin[2] = g(17); w.tspin[3] = g(18); w.combo_garbage = g(19);
+    w.wasted_t = g(20); w.st_hf = g(21); w.st_intrude = g(22); w.st_seed3 = g(23); w.kill = g(24);
 }
