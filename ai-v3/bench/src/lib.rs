@@ -19,6 +19,7 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
         if let Ok(t) = std::env::var("V3_THETA") { apply_theta(&mut b.w, &t); }
         for kv in wspec.split(';') {
             if let Some((k, v)) = kv.split_once('=') {
+                if k == "theta" { apply_theta(&mut b.w, v); continue; }
                 let v: i32 = v.parse().unwrap_or(0);
                 match k { "st_hf" => b.w.st_hf = v, "st_intrude" => b.w.st_intrude = v, "st_seed3" => b.w.st_seed3 = v,
                           "combo" => b.w.combo_garbage = v, "top_half" => b.w.top_half = v, "height" => b.w.height = v,
