@@ -35,8 +35,9 @@ fn key(sb: &SB) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     sb.board.hash(&mut h);
-    let reserve = sb.hold.or(sb.queue.first().copied());
-    reserve.hash(&mut h);
+    sb.hold.hash(&mut h);
+    sb.queue.hash(&mut h);
+    sb.bag.hash(&mut h);
     sb.b2b.hash(&mut h);
     sb.ren.min(12).hash(&mut h);
     h.finish()
@@ -63,8 +64,10 @@ impl CcSearch {
     }
 
     fn ts_count(sb: &SB) -> u32 {
-        let bag = if sb.bag == 0 { 127 } else { sb.bag };
-        (bag >> Piece::T as u8 & 1) as u32 + (bag.count_ones() <= 3) as u32 + (sb.hold == Some(Piece::T)) as u32
+        // next_bag (spec 8.4): the bag that owns queue[0], including the queued pieces of it
+        let mut b: u8 = if sb.bag == 0 { 127 } else { sb.bag };
+        for &p in sb.queue.iter().rev() { if b == 127 { b = 0; } b |= 1 << p as u8; }
+        (b >> Piece::T as u8 & 1) as u32 + (b.count_ones() <= 3) as u32 + (sb.hold == Some(Piece::T)) as u32
     }
 
     /// Children of a board whose queue[0] is the piece to play (and queue[1] known if hold empty).
@@ -72,6 +75,7 @@ impl CcSearch {
         let mut out = Vec::new();
         if sb.queue.is_empty() { return out; }
         let cur = sb.queue[0];
+        if crate::movegen::spawn(&sb.board, cur).is_none() { return out; }
         let mut moves = Vec::with_capacity(80);
         gen_piece(&sb.board, cur, false, &mut moves);
         let alt = match sb.hold { Some(h) => Some(h), None => sb.queue.get(1).copied() };
@@ -80,7 +84,12 @@ impl CcSearch {
             let mut c = sb.clone();
             let (lines, attack, b2b_bonus, pc) = advance(&mut c, m);
             // useless mini t-spin filter: a zero-line mini while floating above a low stack
-            if lines == 0 && m.pl.spin == crate::piece::Spin::Mini { continue; }
+            if lines == 0 && m.pl.spin == crate::piece::Spin::Mini {
+                let h0 = sb.board.heights();
+                let above = crate::piece::CELLS.get(m.pl.piece, m.pl.rot).iter()
+                    .all(|&(dx, dy)| m.pl.y as i32 + dy as i32 >= h0[(m.pl.x as i32 + dx as i32) as usize] as i32);
+                if above && h0.iter().all(|&h| (h as i32) < 18) { continue; }
+            }
             let hmax = c.board.height_max();
             if hmax > 22 { continue; }
             let ticks = m.inputs as i32 + 2 * m.soft_rows as i32;
@@ -292,7 +301,7 @@ impl Bot for CcStyleBot {
             s.nn = Some(NnCtx { mlp: m.clone(), scale: self.nn_scale, opp, root_pending: v.me.pending });
         }
         let mut fails = 0;
-        while s.node_count() < self.nodes && fails < 50 { if !s.think_once() { fails += 1; } }
+        while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
         let cands = s.candidates();
         if cands.is_empty() { return None; }
         let incoming = v.me.total_incoming() as i32;
