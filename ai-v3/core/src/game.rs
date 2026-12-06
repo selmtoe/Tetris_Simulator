@@ -55,6 +55,7 @@ pub struct PlayerState {
     pub sent: u32,
     pub received: u32,
     pub cleared: u32,
+    pub attack_total: u32,
     pub last_pieces_ms: Vec<u32>, // time per piece (recent)
     bag: Bag,
 }
@@ -65,7 +66,7 @@ impl PlayerState {
         let current = bag.next();
         let queue = (0..preview).map(|_| bag.next()).collect();
         PlayerState { board: Board::default(), current, queue, hold: None, b2b: false, ren: -1, pending: 0,
-                      incoming: Vec::new(), ready_at: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0,
+                      incoming: Vec::new(), ready_at: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0,
                       last_pieces_ms: Vec::new(), bag }
     }
     pub fn total_incoming(&self) -> u32 { self.pending + self.incoming.iter().map(|g| g.lines).sum::<u32>() }
@@ -130,6 +131,7 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
     let info = rules::score_lock(lines, pl.spin, &st.board, &mut st.b2b, &mut st.ren);
     st.pieces += 1;
     st.cleared += lines;
+    st.attack_total += info.attack;
     st.last_pieces_ms.push(mv.time_ms + if lines > 0 { LINE_CLEAR_MS } else { 0 });
     if st.last_pieces_ms.len() > 8 { st.last_pieces_ms.remove(0); }
     st.advance_piece();

@@ -6,3 +6,6 @@ pub mod rules;
 pub mod game;
 pub mod eval;
 pub mod search;
+pub mod features;
+pub mod nn;
+pub mod nnbot;
