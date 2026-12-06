@@ -62,6 +62,14 @@ public:
     std::vector<QueueCnnPrediction> inferCudaDevice(float* deviceImages,
                                                     std::size_t batch,
                                                     std::string& error) const;
+    // Runs only the slots in `indices` (< batch) of a device batch, gathered
+    // into an owned device buffer first; result[k] belongs to indices[k].
+    // The HOLD model only needs slot 0 of each 6-slot player group: running
+    // the whole batch did 6x the work (and needed the 256 MB arena splits).
+    // Not thread-safe: callers hold sharedQueueHoldModelMutex().
+    std::vector<QueueCnnPrediction> inferCudaDeviceSelected(
+        float* deviceImages, std::size_t batch, const std::vector<std::size_t>& indices,
+        std::string& error) const;
 
 private:
     // One ORT Run on `batch` images. The public calls split the batch when a
@@ -80,6 +88,8 @@ private:
     // 802-match run). On failure the batch is halved and the working size kept.
     bool lowMemory_ = false;
     mutable std::atomic<std::size_t> maxChunk_{0};   // 0 = no limit known yet
+    mutable float* gatherDevice_ = nullptr;          // inferCudaDeviceSelected
+    mutable std::size_t gatherCapacity_ = 0;         // images
     std::string inputName_;
     std::string pieceOutputName_;
     std::string unclearOutputName_;

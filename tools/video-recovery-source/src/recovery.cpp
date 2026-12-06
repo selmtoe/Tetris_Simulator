@@ -55,6 +55,25 @@ namespace tr {
 
 namespace {
 
+// TR_QUEUE_HOLD_MODEL replaces only the HOLD slot (slot 0 of each 6-slot
+// player group). Run the model on those slots alone: the whole batch was 6x
+// the work. Leaves `predictions` unchanged when the model fails.
+void applyHoldModel(const OnnxQueueModel& holdModel, const std::vector<float>& batchImages,
+                    std::vector<QueueCnnPrediction>& predictions, std::string& error) {
+    constexpr std::size_t values = 3 * 48 * 48;
+    if (predictions.empty() || batchImages.size() != predictions.size() * values) return;
+    std::vector<float> holdImages;
+    holdImages.reserve((predictions.size() + 5) / 6 * values);
+    for (std::size_t i = 0; i < predictions.size(); i += 6) {
+        holdImages.insert(holdImages.end(), batchImages.begin() + i * values,
+                          batchImages.begin() + (i + 1) * values);
+    }
+    const std::size_t count = holdImages.size() / values;
+    const auto hold = holdModel.infer(holdImages, count, error);
+    if (!error.empty() || hold.size() != count) return;
+    for (std::size_t k = 0; k < count; ++k) predictions[k * 6] = hold[k];
+}
+
 bool samePieces(const std::vector<Cell>& a, const std::vector<Cell>& b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
 }
@@ -2915,13 +2934,7 @@ bool collectQueuePhases(const std::filesystem::path& input, const Settings& sett
         if (holdModel && predictions.size() == queueDarkRatios.size()) {
             std::string holdError;
             std::lock_guard<std::mutex> holdLock(sharedQueueHoldModelMutex());
-            const auto holdPredictions =
-                holdModel->infer(queueCnnBatch, queueDarkRatios.size(), holdError);
-            if (holdPredictions.size() == predictions.size()) {
-                for (std::size_t i = 0; i < predictions.size(); ++i) {
-                    if (i % 6 == 0) predictions[i] = holdPredictions[i];
-                }
-            }
+            applyHoldModel(*holdModel, queueCnnBatch, predictions, holdError);
         }
         std::vector<QueueCnnPrediction> labelPredictions;
         if (labelModel) {
@@ -3580,13 +3593,7 @@ bool collectQueuePhases(const std::filesystem::path& input, const Settings& sett
         if (holdModel && predictions.size() == queueDarkRatios.size()) {
             std::string holdError;
             std::lock_guard<std::mutex> holdLock(sharedQueueHoldModelMutex());
-            const auto holdPredictions =
-                holdModel->infer(queueCnnBatch, queueDarkRatios.size(), holdError);
-            if (holdPredictions.size() == predictions.size()) {
-                for (std::size_t i = 0; i < predictions.size(); ++i) {
-                    if (i % 6 == 0) predictions[i] = holdPredictions[i];
-                }
-            }
+            applyHoldModel(*holdModel, queueCnnBatch, predictions, holdError);
         }
         std::vector<QueueCnnPrediction> labelPredictions;
         if (labelModel && !predictions.empty()) {

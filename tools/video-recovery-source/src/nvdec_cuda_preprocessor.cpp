@@ -1200,11 +1200,13 @@ bool NvdecCudaPreprocessor::flushQueue(
                     if (completed.error.empty() && pipelineImpl->holdModel) {
                         std::string holdError;
                         std::lock_guard<std::mutex> holdLock(sharedQueueHoldModelMutex());
-                        const auto hold = pipelineImpl->holdModel->inferCudaDevice(
-                            pipelineImpl->queuePipelineTensor, batch, holdError);
-                        if (holdError.empty() && hold.size() == batch) {
-                            for (std::size_t i = 0; i < batch; ++i) {
-                                if (i % 6 == 0) completed.batch.predictions[i] = hold[i];
+                        std::vector<std::size_t> holdSlots;
+                        for (std::size_t i = 0; i < batch; i += 6) holdSlots.push_back(i);
+                        const auto hold = pipelineImpl->holdModel->inferCudaDeviceSelected(
+                            pipelineImpl->queuePipelineTensor, batch, holdSlots, holdError);
+                        if (holdError.empty() && hold.size() == holdSlots.size()) {
+                            for (std::size_t k = 0; k < holdSlots.size(); ++k) {
+                                completed.batch.predictions[holdSlots[k]] = hold[k];
                             }
                         }
                     }
@@ -1280,14 +1282,20 @@ bool NvdecCudaPreprocessor::flushQueue(
         if (error.empty() && impl_->holdModel && inferenceBatch) {
             std::string holdError;
             std::lock_guard<std::mutex> holdLock(sharedQueueHoldModelMutex());
-            const auto hold = impl_->holdModel->inferCudaDevice(
-                inferenceTensor, inferenceBatch, holdError);
-            if (holdError.empty() && hold.size() == inferenceBatch) {
-                for (std::size_t k = 0; k < inferenceBatch; ++k) {
-                    // In adaptive mode the compact batch holds only the
-                    // re-inferred slots; map back to the full slot index.
-                    const std::size_t full = impl_->adaptiveEnabled ? selectedSlots[k] : k;
-                    if (full % 6 == 0) selectedPredictions[k] = hold[k];
+            // In adaptive mode the compact batch holds only the re-inferred
+            // slots; map back to the full slot index to find the HOLD slots.
+            std::vector<std::size_t> holdSlots;
+            for (std::size_t k = 0; k < inferenceBatch; ++k) {
+                const std::size_t full = impl_->adaptiveEnabled ? selectedSlots[k] : k;
+                if (full % 6 == 0) holdSlots.push_back(k);
+            }
+            if (!holdSlots.empty()) {
+                const auto hold = impl_->holdModel->inferCudaDeviceSelected(
+                    inferenceTensor, inferenceBatch, holdSlots, holdError);
+                if (holdError.empty() && hold.size() == holdSlots.size()) {
+                    for (std::size_t k = 0; k < holdSlots.size(); ++k) {
+                        selectedPredictions[holdSlots[k]] = hold[k];
+                    }
                 }
             }
         }
