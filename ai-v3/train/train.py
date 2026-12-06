@@ -17,6 +17,11 @@ RECV = 0.5
 WIN = 20.0
 
 
+def set_consts(g, r, w):
+    global GAMMA, RECV, WIN
+    GAMMA, RECV, WIN = g, r, w
+
+
 def load(paths):
     X, Y, G = [], [], []
     for p in paths:
@@ -51,7 +56,11 @@ def main():
     ap.add_argument('--epochs', type=int, default=6)
     ap.add_argument('--hidden', default='128,64')
     ap.add_argument('--init', default=None)
+    ap.add_argument('--gamma', type=float, default=0.97)
+    ap.add_argument('--recv', type=float, default=0.5)
+    ap.add_argument('--win', type=float, default=20.0)
     a = ap.parse_args()
+    set_consts(a.gamma, a.recv, a.win)
     paths = sorted({q for p in a.data for q in glob.glob(p)})
     t0 = time.time()
     X, Y, G = load(paths)
