@@ -893,9 +893,10 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         if (this.pendingGarbage <= 0) return;
         let garbageRose = false;
         
-        if (this.lastGarbageHoleX === -1) {
-            this.lastGarbageHoleX = Math.floor(Math.random() * BOARD_WIDTH);
-        }
+        // PPT2: garbage that rises at one time is one block (each next row keeps the
+        // hole column with probability 1 - garbageRandomness); every separate rise
+        // starts in a fresh random column.
+        this.lastGarbageHoleX = Math.floor(Math.random() * BOARD_WIDTH);
         
         for (let i = 0; i < this.pendingGarbage; i++) {
             if (this.board[0].some(cell => cell !== null)) {
