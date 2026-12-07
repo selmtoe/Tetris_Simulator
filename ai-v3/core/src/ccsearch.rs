@@ -561,8 +561,11 @@ impl Bot for CcStyleBot {
             // forced stacker: moves that add a hole or put cells in the well above the seed go last
             let well = if self.w.st_well >= 0 { Some(self.w.st_well as i32) } else { None };
             let b0 = v.me.board;
-            let (h0, i0) = (crate::eval::board_features(&b0).holes, crate::features::plan_floor(&b0, 4, well).intrude);
-            let bad = |b: &Board| crate::eval::board_features(b).holes > h0 || crate::features::plan_floor(b, 4, well).intrude > i0;
+            let hf = std::env::var("V3_HOLEFLOOR").map_or(false, |x| x == "1");
+            let wl = well.unwrap_or(3);
+            let holes = |b: &Board| if hf { crate::features::side_holes_above_floor(b, wl) } else { crate::eval::board_features(b).holes };
+            let (h0, i0) = (holes(&b0), crate::features::plan_floor(&b0, 4, well).intrude);
+            let bad = |b: &Board| holes(b) > h0 || crate::features::plan_floor(b, 4, well).intrude > i0;
             cands.sort_by_key(|c| bad(&c.4));
             if self.w.st_ren != 0 {
                 // rerank the best clean moves by how long a REN started right after them would run

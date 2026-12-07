@@ -31,6 +31,8 @@ pub struct StdW {
     pub no_pc: bool,
     // stacker: per cell missing below the highest column on each side of the well
     pub st_deficit: i32,
+    // stacker: hole rules ignore holes below the well floor
+    pub st_holefloor: bool,
 }
 
 impl Default for StdW {
@@ -42,7 +44,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0 }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false }
     }
 }
 
@@ -324,7 +326,8 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
                     for x in 0..10 {
                         if well >> x & 1 == 1 { continue; }
                         let h = (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
-                        let hole = (0..h).any(|y| b0.rows[y as usize] >> x & 1 == 0);
+                        let lo = if w.st_holefloor { crate::features::well_floor(b0, p.s) } else { 0 };
+                        let hole = (lo..h).any(|y| b0.rows[y as usize] >> x & 1 == 0);
                         if hole && h > p.ftop { v += w.st_holecol * (h - p.ftop); }
                     }
                 }

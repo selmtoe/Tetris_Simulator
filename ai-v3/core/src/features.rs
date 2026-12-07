@@ -182,3 +182,24 @@ mod ren_slot_tests {
         assert_eq!((f1[43], f1[44]), (0.0, 0.0));
     }
 }
+
+/// Lowest row whose 4 well cells (columns well..well+4) are all empty (the REN floor).
+pub fn well_floor(b: &Board, well: i32) -> i32 {
+    let m: u16 = 0b1111 << well;
+    (0..40).find(|&y| b.rows[y] & m == 0).map_or(40, |y| y as i32)
+}
+
+/// Covered empty cells in the side columns (outside the well) at or above the well floor.
+/// Holes below the floor sit under the REN and never matter for fuel.
+pub fn side_holes_above_floor(b: &Board, well: i32) -> i32 {
+    let wf = well_floor(b, well) as usize;
+    let mut n = 0;
+    for x in 0..10 {
+        if x >= well && x < well + 4 { continue; }
+        let mut seen = false;
+        for y in (wf..40).rev() {
+            if b.rows[y] >> x & 1 != 0 { seen = true; } else if seen { n += 1; }
+        }
+    }
+    n
+}
