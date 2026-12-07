@@ -22,6 +22,26 @@ impl Mlp {
         Ok(Mlp { layers, uses_ren })
     }
     pub fn input_dim(&self) -> usize { self.layers[0].1 }
+    /// First output only, without heap allocation (same arithmetic as `forward`). Layers up to 256 wide.
+    pub fn forward1(&self, x: &[f32]) -> f32 {
+        let mut a = [0f32; 256];
+        let mut bb = [0f32; 256];
+        a[..x.len()].copy_from_slice(x);
+        let nl = self.layers.len();
+        let (mut cur, mut nxt) = (&mut a, &mut bb);
+        for (li, (o, i, w, b)) in self.layers.iter().enumerate() {
+            for r in 0..*o {
+                let row = &w[r * i..(r + 1) * i];
+                let mut acc = 0.0f32;
+                for k in 0..*i { acc += row[k] * cur[k]; }
+                let mut v = b[r] + acc;
+                if li + 1 < nl && v < 0.0 { v = 0.0; }
+                nxt[r] = v;
+            }
+            std::mem::swap(&mut cur, &mut nxt);
+        }
+        cur[0]
+    }
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
         let mut cur: Vec<f32> = x.to_vec();
         let nl = self.layers.len();

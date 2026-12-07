@@ -258,7 +258,7 @@ impl CcSearch {
                 // REN slots (43, 44) cost a rollout: only compute them for models that read them
                 let ren_cur = if nn.mlp.uses_ren { c.queue().first().copied() } else { None };
                 crate::features::features_full(&c.board, ren_cur, next, c.bag, c.b2b, c.ren, c.hold, pend, c.inc - pend, next, &nn.opp, &mut f);
-                let v = nn.mlp.forward(&f[..nn.mlp.input_dim()])[0];
+                let v = nn.mlp.forward1(&f[..nn.mlp.input_dim()]);
                 sv += (nn.scale * v) as i32;
             }
             out.push(Child { mv: *m, key: key_s(&c), sv, rv, atk: if lines > 0 { attack as i32 } else { -1 } });
