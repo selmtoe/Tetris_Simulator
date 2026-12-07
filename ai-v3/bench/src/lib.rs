@@ -230,11 +230,41 @@ pub mod switch {
                 else {
                     self.ren_wait += 1;
                     if std::env::var("V3_DUMP").is_ok() { eprintln!("  ren-mode n{} ren {} cur {:?} q {:?} hold {:?} pend {}", self.n, me.ren, me.current, &me.queue, me.hold, me.pending); }
+                    if std::env::var("V3_REXEC").map_or(true, |x| x != "0") {
+                        if let Some(m) = ren_exec(v) { return Some(m); }
+                    }
                     return self.renner.choose(v);
                 }
             }
             self.normal.choose(v)
         }
+    }
+
+    /// REN executor: among the clearing placements now, the one with the most expected further
+    /// clears (exact DFS over the visible window, then virtual-next rollouts), ties by attack.
+    /// None = no clearing placement.
+    pub fn ren_exec(v: &View) -> Option<Move> {
+        use v3core::ren::{RenSearch, ren_expect_with};
+        let me = v.me;
+        let samples: usize = std::env::var("V3_RSAMP").ok().and_then(|x| x.parse().ok()).unwrap_or(12);
+        let bag = v3core::ccsearch::root_from_view(v).bag;
+        let mut seq = vec![me.current]; seq.extend_from_slice(&me.queue);
+        let mut s = RenSearch::new();
+        let kids = s.root_children(&me.board, &seq, me.hold, me.b2b, me.ren);
+        if kids.is_empty() { return None; }
+        let mut rng = v3core::game::Rng::new(v.now as u64 ^ 0x9e37);
+        let mut best: Option<(f32, Move)> = None;
+        for c in &kids {
+            if v3core::rules::lock_out(&c.mv.pl) { continue; }
+            let rest = &seq[c.consumed as usize..];
+            let val = if rest.is_empty() { 0.0 } else {
+                s.clear();
+                let (cl, at) = ren_expect_with(&mut s, &c.board, rest[0], &rest[1..], c.hold, c.ren, c.b2b, bag, samples, &mut rng);
+                cl + 0.01 * (at + c.attack as f32)
+            };
+            if best.as_ref().map_or(true, |(b, _)| val > *b) { best = Some((val, c.mv)); }
+        }
+        best.map(|b| b.1)
     }
 
     /// Switch bot for `me` (an ownK... spec): stacks from decision `at` to `target` fuel rows, then RENs.

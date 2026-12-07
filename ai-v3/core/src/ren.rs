@@ -228,6 +228,13 @@ impl RenSearch {
         res
     }
 
+    /// All distinct clearing children of the root (public wrapper of `expand`).
+    pub fn root_children(&mut self, board: &Board, seq: &[Piece], hold: Option<Piece>, b2b: bool, ren: i32) -> Vec<Child> {
+        let mut kids = Vec::new();
+        self.expand(board, seq, hold, b2b, ren, &mut kids);
+        kids
+    }
+
     /// Exact window value (clears, attack) of `seq` + hold, as the DFS sees it.
     pub fn window_value(&mut self, board: &Board, seq: &[Piece], hold: Option<Piece>, b2b: bool, ren: i32) -> (u8, u16) {
         self.nodes = 0;
