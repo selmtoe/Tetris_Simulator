@@ -50,7 +50,7 @@ fn main() {
     let cap: u32 = a.get(5).and_then(|s| s.parse().ok()).unwrap_or(180_000);
     let out = Arc::new(Mutex::new(Vec::new()));
     let mut bots: [Box<dyn Bot>; 2] = [Box::new(Rec { inner: make_bot(&a[1]), out: out.clone() }), make_bot(&a[2])];
-    let r = run_match(&mut bots, &MatchConfig { seed, time_cap_ms: cap, ..Default::default() });
+    let r = run_match(&mut bots, &MatchConfig { seed, time_cap_ms: cap, start: bench::start_for(seed), ..Default::default() });
     let frames = out.lock().unwrap().join(",\n");
     let winner = match r.winner { Some(w) => w.to_string(), None => "null".into() };
     let json = format!("{{\"a\":\"{}\",\"b\":\"{}\",\"seed\":{},\"winner\":{},\"time\":{},\"sent\":[{},{}],\"frames\":[\n{}]}}\n",

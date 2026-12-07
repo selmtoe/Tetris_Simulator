@@ -97,3 +97,17 @@ pub fn apply_theta(w: &mut v3core::cceval::StdW, path: &str) {
     w.wasted_t = g(20); w.st_hf = g(21); w.st_intrude = g(22); w.st_seed3 = g(23); w.kill = g(24);
     if t.len() >= 26 { w.ren_root = g(25); }
 }
+
+/// Start boards from `V3_STARTS` (a starts.json with "boards": [[40 row ints], ...]); the game seed picks one.
+pub fn start_for(seed: u64) -> Option<v3core::board::Board> {
+    static B: std::sync::OnceLock<Vec<v3core::board::Board>> = std::sync::OnceLock::new();
+    let boards = B.get_or_init(|| {
+        let Ok(p) = std::env::var("V3_STARTS") else { return Vec::new() };
+        let s = std::fs::read_to_string(&p).expect("V3_STARTS file");
+        let body = &s[s.find("\"boards\"").expect("boards key")..];
+        let body = &body[..body.find("\"meta\"").unwrap_or(body.len())];
+        let nums: Vec<u16> = body.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect();
+        nums.chunks_exact(40).map(|c| { let mut b = v3core::board::Board::default(); b.rows.copy_from_slice(c); b }).collect()
+    });
+    if boards.is_empty() { None } else { Some(boards[(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) as usize % boards.len()]) }
+}

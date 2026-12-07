@@ -30,7 +30,7 @@ fn main() {
             let (sa, sb) = if swap { (bb.clone(), ba.clone()) } else { (ba.clone(), bb.clone()) };
             let mut bots: [Box<dyn Bot>; 2] = [Box::new(Recorder { inner: make_bot(&sa), rows: ra.clone() }),
                                                Box::new(Recorder { inner: make_bot(&sb), rows: rb.clone() })];
-            let r = run_match(&mut bots, &MatchConfig { seed, ..Default::default() });
+            let r = run_match(&mut bots, &MatchConfig { seed, start: bench::start_for(seed), ..Default::default() });
             let a_idx = if swap { 1 } else { 0 };
             {
                 let mut s = score.lock().unwrap();

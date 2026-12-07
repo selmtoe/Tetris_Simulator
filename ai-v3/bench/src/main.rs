@@ -26,7 +26,7 @@ fn main() {
             let swap = g % 2 == 1;
             let seed = seed0 + (g / 2) as u64; // paired seeds: same pieces with sides swapped
             let mut bots: [Box<dyn Bot>; 2] = if swap { [make_bot(&bb), make_bot(&ba)] } else { [make_bot(&ba), make_bot(&bb)] };
-            let r = run_match(&mut bots, &MatchConfig { seed, ..Default::default() });
+            let r = run_match(&mut bots, &MatchConfig { seed, start: bench::start_for(seed), ..Default::default() });
             let a_idx = if swap { 1 } else { 0 };
             let mut s = res.lock().unwrap();
             match r.winner { Some(w) if w == a_idx => s.0 += 1, Some(_) => s.1 += 1, None => s.2 += 1 }

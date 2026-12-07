@@ -119,8 +119,9 @@ pub trait Bot: Send {
 #[derive(Clone, Debug, Default)]
 pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces: [u32; 2], pub sent: [u32; 2], pub received: [u32; 2], pub attack: [u32; 2], pub max_ren: [i32; 2], pub tspins: [u32; 2], pub tetrises: [u32; 2], pub ren_hist: [[u32; 16]; 2] }
 
-pub struct MatchConfig { pub preview: usize, pub time_cap_ms: u32, pub seed: u64 }
-impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: 180_000, seed: 1 } } }
+/// `start`: optional start board given to both players (e.g. a prepared 4-wide REN setup).
+pub struct MatchConfig { pub preview: usize, pub time_cap_ms: u32, pub seed: u64, pub start: Option<Board> }
+impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: 180_000, seed: 1, start: None } } }
 
 /// Applies a chosen move to player `p` at time t. Returns (clear info, lock time).
 pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, u32) {
@@ -152,6 +153,7 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
 
 pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult {
     let mut ps = [PlayerState::new(cfg.seed, cfg.preview), PlayerState::new(cfg.seed, cfg.preview)];
+    if let Some(b) = cfg.start { for p in ps.iter_mut() { p.board = b; } }
     let mut rng = Rng::new(cfg.seed ^ 0xABCDEF);
     for (i, b) in bots.iter_mut().enumerate() { b.reset(); b.seed_game(cfg.seed.wrapping_mul(2654435761).wrapping_add(i as u64 * 7919)); }
     // Each player's planned lock: (lock time, move, rise time if clearing)
