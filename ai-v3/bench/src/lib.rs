@@ -29,7 +29,10 @@ pub fn make_own(r: &str) -> v3core::ccsearch::CcStyleBot {
 
 pub fn make_bot(spec: &str) -> Box<dyn Bot> {
     if let Some(r) = spec.strip_prefix("cc") {
-        let k: u32 = r.parse().unwrap_or(50);
+        // ccK or ccK;pc=0 (Cold Clear with its perfect-clear weight overridden)
+        let (kpart, rest) = r.split_once(';').unwrap_or((r, ""));
+        let k: u32 = kpart.parse().unwrap_or(50);
+        if let Some(v) = rest.strip_prefix("pc=") { return Box::new(ccbridge::CcBot::with_weights(k * 1000, &format!("{{\"perfect_clear\":{v}}}"))); }
         return Box::new(ccbridge::CcBot::new(k * 1000));
     }
     if let Some(r) = spec.strip_prefix("own") { return Box::new(make_own(r)); }

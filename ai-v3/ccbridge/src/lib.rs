@@ -6,9 +6,13 @@ use v3core::game::{Bot, View};
 use v3core::movegen::{gen_moves, spawn, Move};
 use v3core::piece::{kicks, Piece};
 
-pub struct CcBot { pub nodes: u32, pub mismatches: u64, pub moves: u64 }
+pub struct CcBot { pub nodes: u32, pub mismatches: u64, pub moves: u64, pub weights: String }
 
-impl CcBot { pub fn new(nodes: u32) -> CcBot { CcBot { nodes, mismatches: 0, moves: 0 } } }
+impl CcBot {
+    pub fn new(nodes: u32) -> CcBot { CcBot { nodes, mismatches: 0, moves: 0, weights: String::new() } }
+    /// Weight overrides as JSON (keys of Cold Clear's Standard evaluator), e.g. {"perfect_clear":0}.
+    pub fn with_weights(nodes: u32, json: &str) -> CcBot { CcBot { nodes, mismatches: 0, moves: 0, weights: json.to_string() } }
+}
 
 fn byte(p: Piece) -> u8 { p.to_char() as u8 }
 
@@ -58,7 +62,8 @@ impl Bot for CcBot {
         let mut mv = cc::CcMove::default();
         let ok = unsafe {
             let bot = cc::cc_create(board.as_ptr(), byte(me.current), next.as_ptr(), next.len() as u32, hold, 1,
-                                    me.b2b as u8, me.ren, self.nodes.max(1000), std::ptr::null(), 0);
+                                    me.b2b as u8, me.ren, self.nodes.max(1000),
+                                    if self.weights.is_empty() { std::ptr::null() } else { self.weights.as_ptr() }, self.weights.len() as u32);
             if bot.is_null() { return None; }
             let mut last = 0;
             loop {
