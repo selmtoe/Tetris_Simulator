@@ -212,7 +212,8 @@ pub mod switch {
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
     pub fn renner(base: &CcStyleBot) -> CcStyleBot {
         let mut r = CcStyleBot::new(base.nodes);
-        r.w = base.w.clone(); r.w.combo_garbage = 500; r.w.ren_root = 60; r.label = "renner".into();
+        let e = |k: &str, d: i32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
+        r.w = base.w.clone(); r.w.combo_garbage = e("V3_RCOMBO", 500); r.w.ren_root = e("V3_RREN", 60); r.w.ren_k = e("V3_RK", 5) as u8; r.label = "renner".into();
         r
     }
 }
