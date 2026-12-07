@@ -546,6 +546,13 @@ impl Bot for CcStyleBot {
         let mut fails = 0;
         while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
         let mut cands = s.candidates();
+        if cands.is_empty() && !self.w.tall_ok {
+            // every move was pruned by the height-22 safety margin, but the sim only ends the game when the
+            // spawn area is blocked: search again with the sim's rule instead of giving up
+            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale };
+            b.w.tall_ok = true;
+            return b.choose(v);
+        }
         if cands.is_empty() { return None; }
         if self.w.ren_root != 0 { rerank_ren(&mut cands, &root_from_view(v), self.w.ren_root, self.w.ren_k as usize, 8); }
         if self.w.st_floor {

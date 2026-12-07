@@ -62,6 +62,8 @@ pub fn plan_floor(b: &Board, w: i32, fixed: Option<i32>) -> Plan {
         while r < 2 && y >= 0 && b.rows[y as usize] & outside == outside && b.rows[y as usize] & wellmask != wellmask {
             hf += 1; seeds += (b.rows[y as usize] & wellmask).count_ones() as i32; y -= 1; r += 1;
         }
+        // only a 3-cell seed (or an empty well bottom) starts a clean REN; other residues block it
+        if seeds != 0 && seeds != 3 { hf -= r; intrude += seeds; }
         let centre = ((s as f32 + w as f32 / 2.0) - 5.0).abs();
         let key = (hf - intrude, -intrude, -(centre * 2.0) as i32);
         if best.as_ref().map_or(true, |(k, _)| key > *k) {
