@@ -19,7 +19,7 @@ pub fn make_own(r: &str) -> v3core::ccsearch::CcStyleBot {
             let v: i32 = v.parse().unwrap_or(0);
             match k { "st_hf" => b.w.st_hf = v, "st_intrude" => b.w.st_intrude = v, "st_seed3" => b.w.st_seed3 = v,
                       "combo" => b.w.combo_garbage = v, "top_half" => b.w.top_half = v, "height" => b.w.height = v,
-                      "well" => b.w.well_depth = v, "ren" => b.w.ren_root = v, "renk" => b.w.ren_k = v as u8, _ => eprintln!("unknown {k}") }
+                      "well" => b.w.well_depth = v, "ren" => b.w.ren_root = v, "renk" => b.w.ren_k = v as u8, "nopc" => b.w.no_pc = v != 0, _ => eprintln!("unknown {k}") }
         }
     }
     static S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(11);

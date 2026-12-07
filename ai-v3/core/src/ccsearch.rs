@@ -238,6 +238,7 @@ impl CcSearch {
             if crate::rules::lock_out(&m.pl) { continue; } // dead child (lock out)
             let mut c = *sb;
             let (lines, attack, b2b_bonus, pc) = advance_s(&mut c, m);
+            if pc && self.w.no_pc { continue; }
             // useless mini t-spin filter: a zero-line mini while floating above a low stack
             if lines == 0 && m.pl.spin == crate::piece::Spin::Mini {
                 let h0 = *h0.get_or_insert_with(|| sb.board.heights());
