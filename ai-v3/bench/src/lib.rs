@@ -144,7 +144,7 @@ pub mod switch {
 
     /// What happened at the branch point (side features) and during stacking.
     #[derive(Clone, Default)]
-    pub struct BranchInfo { pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8 }
+    pub struct BranchInfo { pub mode_now: u8, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8 }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
@@ -157,6 +157,14 @@ pub mod switch {
         fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; }
         fn seed_game(&mut self, s: u64) { self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); }
         fn choose(&mut self, v: &View) -> Option<Move> {
+            let m = self.choose_inner(v);
+            let code = match self.mode { Mode::Normal => 0, Mode::Stack => 1, Mode::Ren => 2, Mode::Done => 3 };
+            self.info.lock().unwrap().mode_now = code;
+            m
+        }
+    }
+    impl Switch {
+        fn choose_inner(&mut self, v: &View) -> Option<Move> {
             let me = v.me;
             if self.mode == Mode::Normal && self.at == Some(self.n) {
                 let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
@@ -209,6 +217,16 @@ pub mod switch {
             }
             self.normal.choose(v)
         }
+    }
+
+    /// Switch bot for `me` (an ownK... spec): stacks from decision `at` to `target` fuel rows, then RENs.
+    pub fn make_switch(me: &str, k: i32, target: i32, at: Option<u32>, max_h: i32) -> (Switch, Arc<Mutex<BranchInfo>>) {
+        let base = crate::make_own(me.strip_prefix("own").expect("me must be ownK..."));
+        let st = stacker(&base, k);
+        let rn = renner(&base);
+        let info = Arc::new(Mutex::new(BranchInfo::default()));
+        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, at, target, max_pieces: 60, max_h,
+                  mode: Mode::Normal, n: 0, info: info.clone() }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
