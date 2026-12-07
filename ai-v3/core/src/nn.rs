@@ -1,13 +1,15 @@
 //! Tiny MLP (ReLU hidden layers, linear output). Text format written by train.py:
 //! line 1: "mlp <n_layers>" ; then per layer: "<out> <in>" followed by out*in weights and out biases.
-pub struct Mlp { pub layers: Vec<(usize, usize, Vec<f32>, Vec<f32>)> }
+/// `uses_ren`: the model was trained with the REN-expectation slots (43, 44); file tag "mlpr".
+pub struct Mlp { pub layers: Vec<(usize, usize, Vec<f32>, Vec<f32>)>, pub uses_ren: bool }
 
 impl Mlp {
     pub fn load(path: &str) -> std::io::Result<Mlp> {
         let s = std::fs::read_to_string(path)?;
         let mut it = s.split_whitespace();
         let tag = it.next().unwrap_or("");
-        assert_eq!(tag, "mlp", "bad model file");
+        assert!(tag == "mlp" || tag == "mlpr", "bad model file");
+        let uses_ren = tag == "mlpr";
         let n: usize = it.next().unwrap().parse().unwrap();
         let mut layers = Vec::new();
         for _ in 0..n {
@@ -17,7 +19,7 @@ impl Mlp {
             let b: Vec<f32> = (0..o).map(|_| it.next().unwrap().parse().unwrap()).collect();
             layers.push((o, i, w, b));
         }
-        Ok(Mlp { layers })
+        Ok(Mlp { layers, uses_ren })
     }
     pub fn input_dim(&self) -> usize { self.layers[0].1 }
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {

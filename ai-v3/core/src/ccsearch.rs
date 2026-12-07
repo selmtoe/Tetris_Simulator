@@ -256,7 +256,7 @@ impl CcSearch {
                 let pend = c.inc.min(nn.root_pending);
                 let next = if c.qlen > 1 { &c.queue()[1..] } else { &[][..] };
                 // REN slots (43, 44) cost a rollout: only compute them for models that read them
-                let ren_cur = if nn.mlp.input_dim() > 43 { c.queue().first().copied() } else { None };
+                let ren_cur = if nn.mlp.uses_ren { c.queue().first().copied() } else { None };
                 crate::features::features_full(&c.board, ren_cur, next, c.bag, c.b2b, c.ren, c.hold, pend, c.inc - pend, next, &nn.opp, &mut f);
                 let v = nn.mlp.forward(&f[..nn.mlp.input_dim()])[0];
                 sv += (nn.scale * v) as i32;

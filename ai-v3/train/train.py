@@ -59,11 +59,14 @@ def main():
     ap.add_argument('--gamma', type=float, default=0.97)
     ap.add_argument('--recv', type=float, default=0.5)
     ap.add_argument('--win', type=float, default=20.0)
+    ap.add_argument('--ren', action='store_true', help='use REN-expectation slots 43,44 (model tag mlpr); otherwise they are zeroed')
     a = ap.parse_args()
     set_consts(a.gamma, a.recv, a.win)
     paths = sorted({q for p in a.data for q in glob.glob(p)})
     t0 = time.time()
     X, Y, G = load(paths)
+    if not a.ren:
+        X[:, 43:45] = 0.0
     print(f'{len(X)} rows from {len(paths)} files ({time.time() - t0:.0f}s); target mean {Y.mean():.2f} sd {Y.std():.2f}')
     torch.manual_seed(0); np.random.seed(0); torch.set_num_threads(8)
     ev = G < 100  # ~10% of games for checking
@@ -95,7 +98,7 @@ def main():
     b0 = lin[0].bias.detach().numpy() - (lin[0].weight.detach().numpy() * (mu / sd)[None, :]).sum(1)
     mats = [(W0, b0)] + [(l.weight.detach().numpy(), l.bias.detach().numpy()) for l in lin[1:]]
     with open(a.out, 'w') as f:
-        f.write(f'mlp {len(mats)}\n')
+        f.write(('mlpr' if a.ren else 'mlp') + f' {len(mats)}\n')
         for W, b in mats:
             f.write(f'{W.shape[0]} {W.shape[1]}\n')
             f.write(' '.join(f'{v:.6g}' for v in W.ravel()) + '\n')

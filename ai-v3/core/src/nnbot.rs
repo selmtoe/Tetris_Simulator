@@ -45,7 +45,7 @@ impl NnBot {
             Some(m) => {
                 let next = if n.idx + 1 < seq.len() { &seq[n.idx + 1..] } else { &[][..] };
                 let (p, q) = if n.inc == 0 { (0, 0) } else { (pending.min(n.inc), n.inc.saturating_sub(pending.min(n.inc)).min(queued)) };
-                let ren_cur = if m.input_dim() > 43 { seq.get(n.idx).copied() } else { None };
+                let ren_cur = if m.uses_ren { seq.get(n.idx).copied() } else { None };
                 crate::features::features_full(&n.board, ren_cur, next, 0, n.b2b, n.ren, n.hold, p, q, next, opp, buf);
                 m.forward(&buf[..m.input_dim()])[0]
             }
