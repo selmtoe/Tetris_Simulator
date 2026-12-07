@@ -131,7 +131,7 @@ pub mod switch {
         s.w.st_hf = k; s.w.st_intrude = -k; s.w.st_seed3 = k;
         for i in 1..5 { s.w.clear[i] -= 3 * k; }
         s.w.tspin = [0, s.w.tspin[1] - 3 * k, s.w.tspin[2] - 3 * k, s.w.tspin[3] - 3 * k];
-        s.w.combo_garbage = 0; s.w.ren_root = 0; s.w.st_floor = true;
+        s.w.combo_garbage = 0; s.w.ren_root = 0; s.w.st_floor = true; s.w.tall_ok = true;
         // a tall stack is the point: soften the height terms
         // building high on the sides is the point of stacking (danger is handled by the stop rules):
         // keep only a small share of the height terms (V3_TOPDIV, default 10)
@@ -239,7 +239,7 @@ pub mod switch {
     pub fn renner(base: &CcStyleBot) -> CcStyleBot {
         let mut r = CcStyleBot::new(base.nodes);
         let e = |k: &str, d: i32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
-        r.w = base.w.clone(); r.w.combo_garbage = e("V3_RCOMBO", 500); r.w.ren_root = e("V3_RREN", 60); r.w.ren_k = e("V3_RK", 5) as u8; r.label = "renner".into();
+        r.w = base.w.clone(); r.w.combo_garbage = e("V3_RCOMBO", 500); r.w.ren_root = e("V3_RREN", 60); r.w.ren_k = e("V3_RK", 5) as u8; r.w.tall_ok = true; r.label = "renner".into();
         r
     }
 }

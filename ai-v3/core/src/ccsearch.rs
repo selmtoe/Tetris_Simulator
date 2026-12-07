@@ -250,8 +250,10 @@ impl CcSearch {
             // dead child: the sim ends a game only when the spawn area is blocked (movegen::spawn at x=4, y=19..20),
             // so prune on cells in the spawn area (cols 3..=6, rows 19..=21) instead of on the overall height
             // (tall side stacks next to an open 4-wide well are legal)
-            if hmax > 19 && (19..22).any(|y| c.board.rows[y] & 0b0001111000 != 0) { continue; }
-            if ptop > 24 { continue; }
+            if self.w.tall_ok {
+                if hmax > 19 && (19..22).any(|y| c.board.rows[y] & 0b0001111000 != 0) { continue; }
+                if ptop > 24 { continue; }
+            } else if hmax > 22 { continue; } // normal play keeps the old safety margin
             let ticks = m.inputs as i32 + 2 * m.soft_rows as i32;
             let rv = reward(&self.w, lines, m.pl.spin, pc, b2b_bonus, c.ren, ticks, m.pl.piece, hmax);
             let mut sv = static_value_top(&self.w, &c.board, c.b2b, Self::ts_count(&c), hmax);
