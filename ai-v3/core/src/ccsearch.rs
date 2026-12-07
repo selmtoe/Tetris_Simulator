@@ -235,6 +235,7 @@ impl CcSearch {
         let mut h0: Option<[i32; 10]> = None;
         let parent_top = sb.board.height_max();
         for m in moves.iter() {
+            if crate::rules::lock_out(&m.pl) { continue; } // dead child (lock out)
             let mut c = *sb;
             let (lines, attack, b2b_bonus, pc) = advance_s(&mut c, m);
             // useless mini t-spin filter: a zero-line mini while floating above a low stack

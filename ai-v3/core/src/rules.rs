@@ -56,3 +56,8 @@ mod tests {
         assert_eq!(ren, -1);
     }
 }
+
+/// Lock out (PPT): every cell of the locked piece is at row 21 or above (y >= 20, rows counted from 0).
+pub fn lock_out(pl: &crate::board::Placement) -> bool {
+    crate::piece::CELLS.get(pl.piece, pl.rot).iter().all(|&(_, dy)| pl.y as i32 + dy as i32 >= 20)
+}

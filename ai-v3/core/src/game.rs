@@ -135,6 +135,11 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
     debug_assert_eq!(st.current, mv.pl.piece);
     let t_lock = t_start + mv.time_ms;
     let pl = mv.pl;
+    // lock out (PPT): a piece that locks with every cell at row 21 or above (y >= 20) ends the game
+    if crate::rules::lock_out(&pl) {
+        if std::env::var("V3_DEATH").is_ok() { eprintln!("DEATH lock out {:?}", pl); }
+        st.alive = false;
+    }
     let lines = st.board.place(pl.piece, pl.rot, pl.x as i32, pl.y as i32);
     let info = rules::score_lock(lines, pl.spin, &st.board, &mut st.b2b, &mut st.ren);
     st.pieces += 1;
