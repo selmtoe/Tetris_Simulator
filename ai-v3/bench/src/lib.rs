@@ -179,7 +179,14 @@ pub mod switch {
     impl Switch {
         fn choose_inner(&mut self, v: &View) -> Option<Move> {
             let me = v.me;
-            if self.mode == Mode::Normal && self.at == Some(self.n) {
+            // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision
+            let trig = self.mode == Mode::Normal && self.at.is_none() && std::env::var("V3_TRIG").ok().and_then(|x| x.parse::<i32>().ok()).map_or(false, |thr| {
+                let min_n: u32 = std::env::var("V3_TRIG_MIN").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+                let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                self.n >= min_n && me.pending + me.total_incoming() == 0
+                    && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr)
+            });
+            if self.mode == Mode::Normal && (self.at == Some(self.n) || trig) {
                 let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
                 let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
                 let mut f = [0f32; NF];
