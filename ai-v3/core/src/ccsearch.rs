@@ -541,7 +541,7 @@ impl Bot for CcStyleBot {
         while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
         let mut cands = s.candidates();
         if cands.is_empty() { return None; }
-        if self.w.ren_root != 0 { rerank_ren(&mut cands, &root_from_view(v), self.w.ren_root, 5, 8); }
+        if self.w.ren_root != 0 { rerank_ren(&mut cands, &root_from_view(v), self.w.ren_root, self.w.ren_k as usize, 8); }
         let incoming = v.me.total_incoming() as i32;
         let mut backup: Option<&(Move, i32, i32, i32, Board)> = None;
         for c in &cands {

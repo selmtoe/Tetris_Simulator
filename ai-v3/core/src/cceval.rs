@@ -17,7 +17,7 @@ pub struct StdW {
     // opponent pressure: extra reward per attack line when the opponent is in danger (0..1)
     pub kill: i32, pub opp_danger: f32,
     // root-only REN look-ahead: value += ren_root * expected REN attack (virtual-next rollouts) for the top root moves
-    pub ren_root: i32,
+    pub ren_root: i32, pub ren_k: u8,
     // forced stacker only: count fuel from the well floor (features::plan_floor)
     pub st_floor: bool, pub st_well: i8,
 }
@@ -31,7 +31,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, st_floor: false, st_well: -1 }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1 }
     }
 }
 

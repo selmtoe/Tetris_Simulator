@@ -19,7 +19,7 @@ pub fn make_own(r: &str) -> v3core::ccsearch::CcStyleBot {
             let v: i32 = v.parse().unwrap_or(0);
             match k { "st_hf" => b.w.st_hf = v, "st_intrude" => b.w.st_intrude = v, "st_seed3" => b.w.st_seed3 = v,
                       "combo" => b.w.combo_garbage = v, "top_half" => b.w.top_half = v, "height" => b.w.height = v,
-                      "well" => b.w.well_depth = v, "ren" => b.w.ren_root = v, _ => eprintln!("unknown {k}") }
+                      "well" => b.w.well_depth = v, "ren" => b.w.ren_root = v, "renk" => b.w.ren_k = v as u8, _ => eprintln!("unknown {k}") }
         }
     }
     static S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(11);
@@ -194,7 +194,11 @@ pub mod switch {
             if self.mode == Mode::Ren {
                 // REN executor: runs while the REN continues; gives up if it has not started within 6 pieces
                 if me.ren >= 0 { self.ren_started = true; }
-                if (self.ren_started && me.ren < 0) || (!self.ren_started && self.ren_wait >= 6) { self.mode = Mode::Done; }
+                if (self.ren_started && me.ren < 0) || (!self.ren_started && self.ren_wait >= 6) {
+                    self.mode = Mode::Done;
+                    if std::env::var("V3_DUMP").is_ok() { eprintln!("REN END n{} pieces-in-ren {} pending {} incoming {} cur {:?} q {:?} hold {:?}
+{:?}", self.n, self.ren_wait, me.pending, me.total_incoming(), me.current, &me.queue, me.hold, me.board); }
+                }
                 else {
                     self.ren_wait += 1;
                     if std::env::var("V3_DUMP").is_ok() { eprintln!("  ren-mode n{} ren {} cur {:?} q {:?} hold {:?} pend {}", self.n, me.ren, me.current, &me.queue, me.hold, me.pending); }
