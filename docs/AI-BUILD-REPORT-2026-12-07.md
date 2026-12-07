@@ -41,3 +41,16 @@
 
 ## 4. 質問（答えが出るまでは書いた方針で進めている）
 - 夜間記録の「ユーザーへの質問」を参照。
+
+## 5. 動かし方（`ai-v3` フォルダで、Git Bash）
+- 対戦: `run/bench-bfeb698bccde.exe "own10#theta=runs/tune5/theta_snap_0850.json" cc20 16 4 900000`
+  - 書き方: `ownK`（自前、K 千ノード）、`@models/S5.mlp*30`（NN を足す）、`#theta=ファイル`（学習した重み）、`ccK`（Cold Clear、K 千ノード）。
+  - 引数: ボット A、ボット B、試合数、スレッド数、最初の種。左右を入れ替えて同じピース順で 2 回ずつ戦う。
+- 1 試合を記録して見る: `run/replay-0b83ad5e5233.exe "<A>" "<B>" 種 replays/x.json` のあと、`replays/viewer-template.html` の `/*DATA*/null` を中身に差し替える。
+- 学習した重み: `runs/tune5/theta_snap_0850.json`（表の「学習した重み」はこれ）。
+
+## 6. まだ動いているもの（止めてよい）
+- 重みの学習 tune5（20 スレッド）: `taskkill /F /IM tune-9d740e965cea.exe`
+- 自己対局ループ（6 スレッド）: `train/loop2.sh` を動かしている bash と `selfplay-783ad52570b0.exe`
+- どちらも途中結果はファイルに残る（`runs/tune5/`, `runs/loop.log`, `models/S*.mlp`, `data/S*.csv`）。
+
