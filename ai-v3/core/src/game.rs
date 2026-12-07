@@ -164,10 +164,17 @@ pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult
         for i in 0..2 {
             if planned[i].is_none() && rise_at[i].is_none() && ps[i].alive {
                 let t = ps[i].ready_at;
-                if movegen::spawn(&ps[i].board, ps[i].current).is_none() { ps[i].alive = false; continue; }
+                if movegen::spawn(&ps[i].board, ps[i].current).is_none() {
+                    if std::env::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} spawn blocked t{t} piece {:?}
+{:?}", ps[i].current, ps[i].board); }
+                    ps[i].alive = false; continue;
+                }
                 let (a, b) = if i == 0 { let (x, y) = ps.split_at(1); (&x[0], &y[0]) } else { let (x, y) = ps.split_at(1); (&y[0], &x[0]) };
                 let mv = bots[i].choose(&View { me: a, opp: b, now: t });
-                match mv { Some(m) => planned[i] = Some((t + m.time_ms, m)), None => ps[i].alive = false }
+                match mv { Some(m) => planned[i] = Some((t + m.time_ms, m)), None => {
+                    if std::env::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} no move t{t}
+{:?}", ps[i].board); }
+                    ps[i].alive = false } }
             }
         }
         if !ps[0].alive || !ps[1].alive { break; }
