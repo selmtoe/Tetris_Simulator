@@ -164,6 +164,16 @@ pub mod switch {
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
+    /// ridge model for the start decision: (mean, std, weight, bias), loaded once from V3_TMODEL
+    fn tmodel() -> Option<&'static (Vec<f32>, Vec<f32>, Vec<f32>, f32)> {
+        static M: std::sync::OnceLock<Option<(Vec<f32>, Vec<f32>, Vec<f32>, f32)>> = std::sync::OnceLock::new();
+        M.get_or_init(|| {
+            let p = std::env::var("V3_TMODEL").ok()?;
+            let t = std::fs::read_to_string(p).ok()?;
+            let l: Vec<Vec<f32>> = t.lines().map(|l| l.split_whitespace().filter_map(|x| x.parse().ok()).collect()).collect();
+            Some((l[0].clone(), l[1].clone(), l[2].clone(), l[3][0]))
+        }).as_ref()
+    }
     pub struct Switch {
         pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>,
@@ -190,6 +200,24 @@ pub mod switch {
                 self.n >= min_n && (self.last_end == 0 || self.n >= self.last_end + gap) && me.pending + me.total_incoming() == 0
                     && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr)
             });
+            // model trigger (V3_TMODEL = ridge model from situ_export.py): in the wider set (floor <= V3_TMODEL_FLOOR, incoming <= V3_TMODEL_INC)
+            // start stacking when the predicted win gain over normal play is above V3_TMODEL_THR
+            let trig = trig || (self.mode == Mode::Normal && self.at.is_none() && self.n >= 15 && (self.last_end == 0 || self.n >= self.last_end + std::env::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10))
+                && tmodel().map_or(false, |m| {
+                    let fl: i32 = std::env::var("V3_TMODEL_FLOOR").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
+                    let inc: u32 = std::env::var("V3_TMODEL_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(4);
+                    let thr: f32 = std::env::var("V3_TMODEL_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                    if me.pending + me.total_incoming() > inc || v3core::features::well_floor(&me.board, 3) > fl { return false; }
+                    let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                    let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
+                    let mut f = [0f32; NF];
+                    let bag = v3core::ccsearch::root_from_view(v).bag;
+                    features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+                    let mut x: Vec<f32> = f.to_vec(); x.push(v.now as f32 / 100000.0);
+                    let mut s = m.3;
+                    for i in 0..x.len().min(m.0.len()) { s += (x[i] - m.0[i]) / m.1[i] * m.2[i]; }
+                    s > thr
+                }));
             // candidate moments (V3_CANDTHR): low well floor, nothing incoming; recorded for the start-decision data
             if self.mode == Mode::Normal {
                 if let Some(thr) = std::env::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
