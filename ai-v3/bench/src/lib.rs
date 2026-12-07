@@ -158,12 +158,12 @@ pub mod switch {
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
     pub struct Switch {
-        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
+        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
-        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; }
+        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; }
         fn seed_game(&mut self, s: u64) { self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); }
         fn choose(&mut self, v: &View) -> Option<Move> {
             let m = self.choose_inner(v);
@@ -222,6 +222,13 @@ pub mod switch {
             if self.mode == Mode::Ren {
                 // REN executor: runs while the REN continues; gives up if it has not started within 6 pieces
                 if me.ren >= 0 { self.ren_started = true; }
+                // REN broke but the well still holds fuel: start again (the executor may rebuild a seed first)
+                let max_restarts: u32 = std::env::var("V3_RESTARTS").ok().and_then(|x| x.parse().ok()).unwrap_or(3);
+                if self.ren_started && me.ren < 0 && self.restarts < max_restarts
+                    && plan_floor(&me.board, 4, Some(self.stack.w.st_well as i32)).hf >= 3 {
+                    self.restarts += 1; self.ren_started = false; self.ren_wait = 0;
+                    if std::env::var("V3_DUMP").is_ok() { eprintln!("REN RESTART n{}", self.n); }
+                }
                 if (self.ren_started && me.ren < 0) || (!self.ren_started && self.ren_wait >= 6) {
                     self.mode = Mode::Done;
                     if std::env::var("V3_DUMP").is_ok() { eprintln!("REN END n{} pieces-in-ren {} pending {} incoming {} cur {:?} q {:?} hold {:?}
@@ -301,7 +308,7 @@ pub mod switch {
         let st = stacker(&base, k);
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
-        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, force_stop: None, at, target, max_pieces: 60, max_h,
+        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, force_stop: None, at, target, max_pieces: 60, max_h,
                   mode: Mode::Normal, n: 0, info: info.clone() }, info)
     }
 
