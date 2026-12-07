@@ -562,6 +562,10 @@ impl Bot for CcStyleBot {
             let (h0, i0) = (crate::eval::board_features(&b0).holes, crate::features::plan_floor(&b0, 4, well).intrude);
             let bad = |b: &Board| crate::eval::board_features(b).holes > h0 || crate::features::plan_floor(b, 4, well).intrude > i0;
             cands.sort_by_key(|c| bad(&c.4));
+            if std::env::var("V3_FDBG").is_ok() {
+                let nb = cands.iter().filter(|c| bad(&c.4)).count();
+                eprintln!("FILTER piece# {} cands {} bad {} holes0 {} intr0 {} first bad? {} well {:?} first {:?} h {} i {}", v.me.pieces + 1, cands.len(), nb, h0, i0, cands.first().map_or(false, |c| bad(&c.4)), well, cands[0].0.pl, crate::eval::board_features(&cands[0].4).holes, crate::features::plan_floor(&cands[0].4, 4, well).intrude);
+            }
         }
         let incoming = v.me.total_incoming() as i32;
         let mut backup: Option<&(Move, i32, i32, i32, Board)> = None;

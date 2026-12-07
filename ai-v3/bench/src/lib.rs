@@ -131,7 +131,10 @@ pub mod switch {
         s.w.st_hf = k; s.w.st_intrude = -k; s.w.st_seed3 = k;
         for i in 1..5 { s.w.clear[i] -= 3 * k; }
         s.w.tspin = [0, s.w.tspin[1] - 3 * k, s.w.tspin[2] - 3 * k, s.w.tspin[3] - 3 * k];
-        s.w.combo_garbage = 0; s.w.ren_root = 0; s.w.st_floor = true; s.w.tall_ok = true;
+        s.w.combo_garbage = 0; s.w.st_floor = true; s.w.tall_ok = true;
+        let e = |k: &str, d: i32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
+        s.w.st_holecol = -e("V3_HOLECOL", k / 2);          // per cell above the fuel top over a buried hole
+        s.w.ren_root = e("V3_SREN", 0); s.w.ren_k = e("V3_SRENK", 8) as u8; // REN-expectation rerank while stacking
         // a tall stack is the point: soften the height terms
         // building high on the sides is the point of stacking (danger is handled by the stop rules):
         // keep only a small share of the height terms (V3_TOPDIV, default 10)

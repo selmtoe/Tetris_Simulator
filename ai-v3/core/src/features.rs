@@ -9,7 +9,9 @@ pub const NF: usize = 48;
 pub const REN_SAMPLES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Plan { pub w: i32, pub s: i32, pub hf: i32, pub seeds: i32, pub intrude: i32, pub g: i32, pub centre: f32, pub out_bump: i32 }
+/// `res` (plan_floor only): residue code r0 | r1 << 4 (bit i = well column s+i; r0 = lower residue row).
+/// `ftop` (plan_floor only): row just above the fuel block (cells of side columns at or above it wait for the next fuel row).
+pub struct Plan { pub w: i32, pub s: i32, pub hf: i32, pub seeds: i32, pub intrude: i32, pub g: i32, pub centre: f32, pub out_bump: i32, pub res: i32, pub ftop: i32 }
 
 /// Best 3- or 4-wide well (stacking plan). g = garbage-like bottom rows (9 filled).
 pub fn plan(b: &Board, w: i32) -> Plan {
@@ -37,7 +39,7 @@ pub fn plan(b: &Board, w: i32) -> Plan {
             let h = b.heights();
             let mut ob = 0; let mut prev: Option<i32> = None;
             for x in 0..10 { if x >= s && x < s + w { prev = None; continue; } if let Some(p) = prev { ob += (h[x as usize] - p).abs(); } prev = Some(h[x as usize]); }
-            best = Some((key, Plan { w, s, hf, seeds, intrude, g, centre, out_bump: ob }));
+            best = Some((key, Plan { w, s, hf, seeds, intrude, g, centre, out_bump: ob, res: 0, ftop: 0 }));
         }
     }
     best.map(|b| b.1).unwrap_or_default()
@@ -57,20 +59,33 @@ pub fn plan_floor(b: &Board, w: i32, fixed: Option<i32>) -> Plan {
         let (mut hf, mut seeds, mut intrude) = (0, 0, 0);
         let mut y = top - 1;
         while y >= 0 && b.rows[y as usize] & outside != outside { intrude += (b.rows[y as usize] & wellmask).count_ones() as i32; y -= 1; }
+        let ftop = y + 1;
         while y >= 0 && b.rows[y as usize] & outside == outside && b.rows[y as usize] & wellmask == 0 { hf += 1; y -= 1; }
-        let mut r = 0;
+        let mut r: i32 = 0;
+        let mut res_rows: [u16; 2] = [0; 2]; // upper first
         while r < 2 && y >= 0 && b.rows[y as usize] & outside == outside && b.rows[y as usize] & wellmask != wellmask {
+            res_rows[r as usize] = (b.rows[y as usize] & wellmask) >> s;
             hf += 1; seeds += (b.rows[y as usize] & wellmask).count_ones() as i32; y -= 1; r += 1;
         }
-        // only a 3-cell seed (or an empty well bottom) starts a clean REN; other residues block it
-        if seeds != 0 && seeds != 3 { hf -= r; intrude += seeds; }
+        let res = match r { 1 => res_rows[0] as i32, 2 => (res_rows[1] | res_rows[0] << 4) as i32, _ => 0 };
+        // only a 3- or 6-cell seed (or an empty well bottom) starts a clean REN; other residues block it
+        if seeds != 0 && seeds != 3 && seeds != 6 { hf -= r; intrude += seeds; }
         let centre = ((s as f32 + w as f32 / 2.0) - 5.0).abs();
         let key = (hf - intrude, -intrude, -(centre * 2.0) as i32);
         if best.as_ref().map_or(true, |(k, _)| key > *k) {
-            best = Some((key, Plan { w, s, hf, seeds, intrude, g: y + 1, centre, out_bump: 0 }));
+            best = Some((key, Plan { w, s, hf, seeds, intrude, g: y + 1, centre, out_bump: 0, res, ftop }));
         }
     }
     best.map(|b| b.1).unwrap_or_default()
+}
+
+/// Strength of a centre 4-wide seed (residue code from `plan_floor`): % of samples reaching 15+ REN on
+/// 18 fuel rows (bench/src/bin/seedtable.rs, runs/seeds/fuel18.txt). Unknown shapes = 0.
+pub fn seed_quality(code: i32) -> i32 {
+    match code {
+        0x8c => 59, 0x13 => 58, 0x89 => 58, 0x19 => 57, 0x0e => 53, 0x07 => 52, 0xdd => 51, 0xbb => 50, 0x0b => 48, 0x0d => 47,
+        0xee => 40, 0x77 => 40, 0x8a => 28, 0x15 => 27, 0x23 => 25, 0x4c => 24, _ => 0,
+    }
 }
 
 pub struct SideSummary { pub max_h: f32, pub holes: f32, pub incoming: f32, pub b2b: f32, pub ren: f32, pub hf4: f32 }

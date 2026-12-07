@@ -22,6 +22,8 @@ pub struct StdW {
     pub st_floor: bool, pub st_well: i8,
     // stacker / REN executor: allow tall side stacks (prune only on the spawn area)
     pub tall_ok: bool,
+    // stacker: penalty per cell above the fuel top in side columns that contain a hole
+    pub st_holecol: i32,
 }
 
 impl Default for StdW {
@@ -33,7 +35,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0 }
     }
 }
 
@@ -294,7 +296,20 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
         let p = if w.st_floor { crate::features::plan_floor(b0, 4, if w.st_well >= 0 { Some(w.st_well as i32) } else { None }) } else { crate::features::plan(b0, 4) };
         if p.hf >= 2 || w.st_floor {
             v += w.st_hf * p.hf.min(if w.st_floor { 22 } else { 14 }) + w.st_intrude * p.intrude;
-            if p.seeds % 4 == 3 { v += w.st_seed3; }
+            if w.st_floor {
+                // seed strength from the seed table; cells above the fuel top in side columns that hold a hole
+                // (garbage hole) bury that hole deeper and make that side taller: penalise them
+                v += w.st_seed3 * crate::features::seed_quality(p.res) / 50;
+                if w.st_holecol != 0 {
+                    let well: u16 = 0b1111 << p.s;
+                    for x in 0..10 {
+                        if well >> x & 1 == 1 { continue; }
+                        let h = (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
+                        let hole = (0..h).any(|y| b0.rows[y as usize] >> x & 1 == 0);
+                        if hole && h > p.ftop { v += w.st_holecol * (h - p.ftop); }
+                    }
+                }
+            } else if p.seeds % 4 == 3 { v += w.st_seed3; }
         }
     }
     v
