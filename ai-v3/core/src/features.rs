@@ -4,6 +4,9 @@ use crate::eval::board_features;
 use crate::piece::Piece;
 
 pub const NF: usize = 48;
+/// Rollout samples for the REN-expectation slots (43, 44). Deterministic: the rng is
+/// seeded from the position hash (see `ren::ren_expect_det`).
+pub const REN_SAMPLES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Plan { pub w: i32, pub s: i32, pub hf: i32, pub seeds: i32, pub intrude: i32, pub g: i32, pub centre: f32, pub out_bump: i32 }
@@ -49,7 +52,21 @@ pub fn side_summary(b: &Board, b2b: bool, ren: i32, incoming: u32) -> SideSummar
 }
 
 /// Feature vector of a state. `pending` = confirmed garbage, `queued` = unconfirmed garbage.
+/// `next` = previews (the current piece is not passed here); for the REN slots the first
+/// preview is used as the piece to play and the bag is assumed fresh after the known
+/// pieces. Use `features_full` when the current piece and bag state are known.
 pub fn features(b: &Board, b2b: bool, ren: i32, hold: Option<Piece>, pending: u32, queued: u32, next: &[Piece], opp: &SideSummary, out: &mut [f32; NF]) {
+    let (cur, rest) = match next.split_first() { Some((c, r)) => (Some(*c), r), None => (None, next) };
+    features_full(b, cur, rest, 0, b2b, ren, hold, pending, queued, next, opp, out)
+}
+
+/// `features` with the piece to play (`cur`), the previews after it (`queue`) and the
+/// remaining-bag mask after the last known piece (`bag_left`, 0 = fresh bag) for the REN
+/// slots. `next` keeps its old meaning (slots 40/41 count I/T in its first 5 entries).
+/// Slot 43 = expected further consecutive clearing locks / 4, slot 44 = expected attack
+/// from them / 4 (virtual-next rollouts, spec section 13).
+pub fn features_full(b: &Board, cur: Option<Piece>, queue: &[Piece], bag_left: u8, b2b: bool, ren: i32, hold: Option<Piece>,
+                     pending: u32, queued: u32, next: &[Piece], opp: &SideSummary, out: &mut [f32; NF]) {
     let f = board_features(b);
     let h = b.heights();
     let mean_h = h.iter().sum::<i32>() as f32 / 10.0;
@@ -92,4 +109,31 @@ pub fn features(b: &Board, b2b: bool, ren: i32, hold: Option<Piece>, pending: u3
     put(n5.iter().filter(|&&p| p == Piece::I).count() as f32);
     put(n5.iter().filter(|&&p| p == Piece::T).count() as f32);
     put((b.rows[0] == 0) as u8 as f32);
+    let (ec, ea) = match cur {
+        Some(c) => crate::ren::ren_expect_det(b, c, queue, hold, ren, b2b, bag_left, REN_SAMPLES),
+        None => (0.0, 0.0),
+    };
+    put(ec / 4.0);
+    put(ea / 4.0);
+}
+
+#[cfg(test)]
+mod ren_slot_tests {
+    use super::*;
+    #[test]
+    fn ren_slots_filled_and_deterministic() {
+        let opp = side_summary(&Board::default(), false, -1, 0);
+        // 10-deep column well, all I: exactly 3 clears / 11 attack (see ren-claude tests)
+        let b = Board::from_strings(&["#########."; 10]);
+        let next = [Piece::I; 5];
+        let (mut f1, mut f2) = ([0f32; NF], [0f32; NF]);
+        features_full(&b, Some(Piece::I), &next, 0, false, -1, None, 0, 0, &next, &opp, &mut f1);
+        features_full(&b, Some(Piece::I), &next, 0, false, -1, None, 0, 0, &next, &opp, &mut f2);
+        assert_eq!(f1, f2);
+        assert!(f1[43] > 0.0 && f1[44] > 0.0);
+        assert!(f1[45..].iter().all(|&v| v == 0.0));
+        // empty board: no REN possible
+        features(&Board::default(), false, -1, None, 0, 0, &next, &opp, &mut f1);
+        assert_eq!((f1[43], f1[44]), (0.0, 0.0));
+    }
 }

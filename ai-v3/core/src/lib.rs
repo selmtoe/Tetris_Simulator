@@ -12,3 +12,4 @@ pub mod nn;
 pub mod nnbot;
 pub mod cceval;
 pub mod ccsearch;
+pub mod ren;

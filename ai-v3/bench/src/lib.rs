@@ -59,7 +59,7 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
 
 pub mod rec {
     use std::sync::{Arc, Mutex};
-    use v3core::features::{features, side_summary, NF};
+    use v3core::features::{side_summary, NF};
     use v3core::game::{Bot, View};
     use v3core::movegen::Move;
 
@@ -76,7 +76,8 @@ pub mod rec {
             let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
             let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
             let mut f = [0f32; NF];
-            features(&me.board, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+            let bag = v3core::ccsearch::root_from_view(v).bag;
+            v3core::features::features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
             self.rows.lock().unwrap().push(Row { t: v.now, attack: me.attack_total, received: me.received, pieces: me.pieces, f });
             self.inner.choose(v)
         }

@@ -2,7 +2,7 @@
 //! Cheap static eval pre-filters children; the MLP scores only the survivors.
 use crate::board::Board;
 use crate::eval::{eval_stack, Weights};
-use crate::features::{features, side_summary, SideSummary, NF};
+use crate::features::{side_summary, SideSummary, NF};
 use crate::game::{Bot, Rng, View};
 use crate::movegen::{gen_moves, Move};
 use crate::nn::Mlp;
@@ -45,7 +45,8 @@ impl NnBot {
             Some(m) => {
                 let next = if n.idx + 1 < seq.len() { &seq[n.idx + 1..] } else { &[][..] };
                 let (p, q) = if n.inc == 0 { (0, 0) } else { (pending.min(n.inc), n.inc.saturating_sub(pending.min(n.inc)).min(queued)) };
-                features(&n.board, n.b2b, n.ren, n.hold, p, q, next, opp, buf);
+                let ren_cur = if m.input_dim() > 43 { seq.get(n.idx).copied() } else { None };
+                crate::features::features_full(&n.board, ren_cur, next, 0, n.b2b, n.ren, n.hold, p, q, next, opp, buf);
                 m.forward(&buf[..m.input_dim()])[0]
             }
             None => n.cheap,
