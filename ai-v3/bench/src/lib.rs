@@ -187,7 +187,22 @@ pub mod switch {
                 let mut i = self.info.lock().unwrap();
                 i.t = v.now; i.f = f.to_vec();
                 self.mode = Mode::Stack;
-                self.stack.w.st_well = match std::env::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) { Some(w) => w, None => plan_floor(&me.board, 4, None).s as i8 };
+                self.stack.w.st_well = match std::env::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
+                    Some(w) => w,
+                    None => {
+                        // choose among the allowed wells (V3_WELLS, default "3"): most room = height cap - well floor
+                        let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                        let edge_cap: i32 = std::env::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
+                        let cap = |w: i32| if (2..=4).contains(&w) { self.max_h } else { edge_cap.min(self.max_h) };
+                        let best = wells.iter().copied().max_by_key(|&w| (cap(w) - v3core::features::well_floor(&me.board, w), -(w - 3).abs())).unwrap_or(3);
+                        best as i8
+                    }
+                };
+                if !(2..=4).contains(&(self.stack.w.st_well as i32)) {
+                    let edge_cap: i32 = std::env::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
+                    self.max_h = self.max_h.min(edge_cap);
+                }
+                if std::env::var("V3_DUMP").is_ok() { eprintln!("STACK START n{} well {}", self.n, self.stack.w.st_well); }
             }
             self.n += 1;
             if self.mode == Mode::Stack {
@@ -201,7 +216,7 @@ pub mod switch {
                 let egoal: f32 = std::env::var("V3_EGOAL").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
                 let edrop: f32 = std::env::var("V3_EDROP").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
                 let emin: f32 = std::env::var("V3_EMIN").ok().and_then(|x| x.parse().ok()).unwrap_or(8.0);
-                let e = if egoal < 99.0 || edrop < 99.0 || std::env::var("V3_ELOG").is_ok() { ren_exec_best(v).map_or(0.0, |b| b.0) } else { 0.0 };
+                let e = if egoal < 99.0 || edrop < 99.0 || std::env::var("V3_ELOG").is_ok() { ren_exec_best(v, self.stack.w.st_well as i32).map_or(0.0, |b| b.0) } else { 0.0 };
                 if e > self.e_max { self.e_max = e; }
                 if std::env::var("V3_ELOG").is_ok() { eprintln!("ELOG n{} fuel {} h {} e {:.2} emax {:.2} inc {}", self.n, p.hf, h, e, self.e_max, me.total_incoming() + me.pending); }
                 let reason = if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if i.stack_pieces >= self.max_pieces { 3 }
@@ -248,7 +263,7 @@ pub mod switch {
                     self.ren_wait += 1;
                     if std::env::var("V3_DUMP").is_ok() { eprintln!("  ren-mode n{} ren {} cur {:?} q {:?} hold {:?} pend {}", self.n, me.ren, me.current, &me.queue, me.hold, me.pending); }
                     if std::env::var("V3_REXEC").map_or(true, |x| x != "0") {
-                        if let Some(m) = ren_exec(v) { return Some(m); }
+                        if let Some(m) = ren_exec(v, self.stack.w.st_well as i32) { return Some(m); }
                     }
                     return self.renner.choose(v);
                 }
@@ -260,14 +275,13 @@ pub mod switch {
     /// REN executor: among the clearing placements now, the one with the most expected further
     /// clears (exact DFS over the visible window, then virtual-next rollouts), ties by attack.
     /// None = no clearing placement.
-    pub fn ren_exec(v: &View) -> Option<Move> { ren_exec_best(v).map(|b| b.1) }
+    pub fn ren_exec(v: &View, well: i32) -> Option<Move> { ren_exec_best(v, well).map(|b| b.1) }
 
     /// `ren_exec` with its value: expected REN length (clears) if the REN is started from this position now.
-    pub fn ren_exec_best(v: &View) -> Option<(f32, Move)> {
+    pub fn ren_exec_best(v: &View, well: i32) -> Option<(f32, Move)> {
         let me = v.me;
         let e = |k: &str| std::env::var(k).ok();
         let samples: usize = e("V3_RSAMP").and_then(|x| x.parse().ok()).unwrap_or(12);
-        let well: i32 = e("V3_WELL").and_then(|x| x.parse().ok()).unwrap_or(3);
         let delay: f32 = e("V3_RSEED_COST").and_then(|x| x.parse().ok()).unwrap_or(0.3);
         let seed_ok = e("V3_RSEED").map_or(true, |x| x != "0");
         let bag = v3core::ccsearch::root_from_view(v).bag;
