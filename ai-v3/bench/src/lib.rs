@@ -136,6 +136,7 @@ pub mod switch {
         s.w.st_holecol = -e("V3_HOLECOL", k / 2);          // per cell above the fuel top over a buried hole
         s.w.ren_root = e("V3_SREN", 0); s.w.ren_k = e("V3_SRENK", 8) as u8; // REN-expectation rerank while stacking
         s.w.st_holefloor = e("V3_HOLEFLOOR", 0) == 1;
+        s.w.st_balance = -e("V3_BALANCE", 0);
         s.w.st_deficit = -e("V3_DEFICIT", 0); // per missing side cell below that side's top
         s.w.st_ren = e("V3_STREN", 300); s.w.st_ren_k = e("V3_STRENK", 6) as u8; // rerank by REN length if started right after
         // a tall stack is the point: soften the height terms

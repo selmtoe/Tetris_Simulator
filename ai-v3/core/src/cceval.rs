@@ -33,6 +33,8 @@ pub struct StdW {
     pub st_deficit: i32,
     // stacker: hole rules ignore holes below the well floor
     pub st_holefloor: bool,
+    // stacker: per row of height difference between the two sides of a centre well
+    pub st_balance: i32,
 }
 
 impl Default for StdW {
@@ -44,7 +46,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false, st_balance: 0 }
     }
 }
 
@@ -309,6 +311,14 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
                 // seed strength from the seed table; cells above the fuel top in side columns that hold a hole
                 // (garbage hole) bury that hole deeper and make that side taller: penalise them
                 v += w.st_seed3 * crate::features::seed_quality(p.res) / 50;
+                if w.st_balance != 0 && p.s >= 1 && p.s <= 5 {
+                    // fuel rows need both sides; the stop comes from the higher side: keep the two tops level
+                    let colh = |x: i32| (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
+                    let s0 = p.s as i32;
+                    let tl = (0..s0).map(colh).max().unwrap_or(0);
+                    let tr = (s0 + 4..10).map(colh).max().unwrap_or(0);
+                    v += w.st_balance * (tl - tr).abs();
+                }
                 if w.st_deficit != 0 && p.s >= 0 {
                     // each side of the well: cells missing below that side's highest column (towers next to
                     // an empty column give no fuel rows)
