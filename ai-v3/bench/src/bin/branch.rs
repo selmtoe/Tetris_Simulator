@@ -50,9 +50,13 @@ fn main() {
             let mut rng = Rng::new(seed ^ 0xB4A7);
             let bo = outcome(&b.res, side);
             let bdiff = b.res.sent[side] as i32 - b.res.sent[1 - side] as i32;
+            let mut cands = b.info.cand.clone();
+            let use_cand = std::env::var("V3_CANDTHR").is_ok();
             for _ in 0..points {
                 if pieces < 40 { break; }
-                let n = match std::env::var("V3_AT").ok().and_then(|x| x.parse::<u32>().ok()) { Some(a) => a, None => 15 + rng.below(pieces - 30) };
+                if use_cand && cands.is_empty() { break; }
+                let n = if use_cand { cands.swap_remove(rng.below(cands.len() as u32) as usize) }
+                    else { match std::env::var("V3_AT").ok().and_then(|x| x.parse::<u32>().ok()) { Some(a) => a, None => 15 + rng.below(pieces - 30) } };
                 let r = play(&me, &opp, k, target, seed, if std::env::var("V3_TRIG").is_ok() { None } else { Some(n) }, side);
                 let ro = outcome(&r.res, side);
                 let rdiff = r.res.sent[side] as i32 - r.res.sent[1 - side] as i32;

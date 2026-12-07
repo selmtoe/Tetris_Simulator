@@ -157,7 +157,7 @@ pub mod switch {
 
     /// What happened at the branch point (side features) and during stacking.
     #[derive(Clone, Default)]
-    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8 }
+    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<u32> }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
@@ -186,6 +186,15 @@ pub mod switch {
                 self.n >= min_n && me.pending + me.total_incoming() == 0
                     && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr)
             });
+            // candidate moments (V3_CANDTHR): low well floor, nothing incoming; recorded for the start-decision data
+            if self.mode == Mode::Normal {
+                if let Some(thr) = std::env::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
+                    let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    if self.n >= 15 && me.pending + me.total_incoming() == 0 && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr) {
+                        self.info.lock().unwrap().cand.push(self.n);
+                    }
+                }
+            }
             if self.mode == Mode::Normal && (self.at == Some(self.n) || trig) {
                 let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
                 let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
