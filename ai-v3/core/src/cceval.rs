@@ -291,7 +291,7 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
     if w.st_hf != 0 || w.st_seed3 != 0 {
         let p = if w.st_floor { crate::features::plan_floor(b0, 4, if w.st_well >= 0 { Some(w.st_well as i32) } else { None }) } else { crate::features::plan(b0, 4) };
         if p.hf >= 2 || w.st_floor {
-            v += w.st_hf * p.hf.min(14) + w.st_intrude * p.intrude;
+            v += w.st_hf * p.hf.min(if w.st_floor { 22 } else { 14 }) + w.st_intrude * p.intrude;
             if p.seeds % 4 == 3 { v += w.st_seed3; }
         }
     }

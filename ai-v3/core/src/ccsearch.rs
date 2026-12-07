@@ -546,6 +546,14 @@ impl Bot for CcStyleBot {
         let mut cands = s.candidates();
         if cands.is_empty() { return None; }
         if self.w.ren_root != 0 { rerank_ren(&mut cands, &root_from_view(v), self.w.ren_root, self.w.ren_k as usize, 8); }
+        if self.w.st_floor {
+            // forced stacker: moves that add a hole or put cells in the well above the seed go last
+            let well = if self.w.st_well >= 0 { Some(self.w.st_well as i32) } else { None };
+            let b0 = v.me.board;
+            let (h0, i0) = (crate::eval::board_features(&b0).holes, crate::features::plan_floor(&b0, 4, well).intrude);
+            let bad = |b: &Board| crate::eval::board_features(b).holes > h0 || crate::features::plan_floor(b, 4, well).intrude > i0;
+            cands.sort_by_key(|c| bad(&c.4));
+        }
         let incoming = v.me.total_incoming() as i32;
         let mut backup: Option<&(Move, i32, i32, i32, Board)> = None;
         for c in &cands {

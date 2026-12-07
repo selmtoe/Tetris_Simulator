@@ -133,7 +133,13 @@ pub mod switch {
         s.w.tspin = [0, s.w.tspin[1] - 3 * k, s.w.tspin[2] - 3 * k, s.w.tspin[3] - 3 * k];
         s.w.combo_garbage = 0; s.w.ren_root = 0; s.w.st_floor = true;
         // a tall stack is the point: soften the height terms
-        s.w.top_half /= 4; s.w.top_quarter /= 2; s.w.height /= 2;
+        // building high on the sides is the point of stacking (danger is handled by the stop rules):
+        // keep only a small share of the height terms (V3_TOPDIV, default 10)
+        let td: i32 = std::env::var("V3_TOPDIV").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
+        s.w.top_half /= td; s.w.top_quarter /= td; s.w.height /= td; s.w.jeopardy /= td;
+        // holes inside the fuel stack ruin the REN: make them very expensive (V3_HOLEX, default 5x)
+        let hx: i32 = std::env::var("V3_HOLEX").ok().and_then(|x| x.parse().ok()).unwrap_or(5);
+        s.w.cavity_cells *= hx; s.w.overhang_cells *= hx; s.w.covered_cells *= hx;
         if std::env::var("V3_FLAT").is_ok() { s.w.bumpiness /= 4; s.w.bumpiness_sq /= 4; s.w.well_depth = 0; s.w.row_transitions /= 2; }
         s.label = format!("stack{k}");
         s
