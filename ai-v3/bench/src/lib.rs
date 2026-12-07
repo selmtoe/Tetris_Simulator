@@ -158,12 +158,12 @@ pub mod switch {
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
     pub struct Switch {
-        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
+        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
-        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; }
+        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; }
         fn seed_game(&mut self, s: u64) { self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); }
         fn choose(&mut self, v: &View) -> Option<Move> {
             let m = self.choose_inner(v);
@@ -194,7 +194,14 @@ pub mod switch {
                 let stop_inc: u32 = std::env::var("V3_STOP_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
                 let floor_max: i32 = std::env::var("V3_FLOORMAX").ok().and_then(|x| x.parse().ok()).unwrap_or(99);
                 let min_fuel: i32 = std::env::var("V3_MIN_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
-                let reason = if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if i.stack_pieces >= self.max_pieces { 3 }
+                // REN expectation if the REN started now (executor's own evaluation, seed building included)
+                let egoal: f32 = std::env::var("V3_EGOAL").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
+                let edrop: f32 = std::env::var("V3_EDROP").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
+                let emin: f32 = std::env::var("V3_EMIN").ok().and_then(|x| x.parse().ok()).unwrap_or(8.0);
+                let e = if egoal < 99.0 || edrop < 99.0 || std::env::var("V3_ELOG").is_ok() { ren_exec_best(v).map_or(0.0, |b| b.0) } else { 0.0 };
+                if e > self.e_max { self.e_max = e; }
+                if std::env::var("V3_ELOG").is_ok() { eprintln!("ELOG n{} fuel {} h {} e {:.2} emax {:.2} inc {}", self.n, p.hf, h, e, self.e_max, me.total_incoming() + me.pending); }
+                let reason = if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if i.stack_pieces >= self.max_pieces { 3 }
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
                     else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
                     else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
@@ -250,7 +257,10 @@ pub mod switch {
     /// REN executor: among the clearing placements now, the one with the most expected further
     /// clears (exact DFS over the visible window, then virtual-next rollouts), ties by attack.
     /// None = no clearing placement.
-    pub fn ren_exec(v: &View) -> Option<Move> {
+    pub fn ren_exec(v: &View) -> Option<Move> { ren_exec_best(v).map(|b| b.1) }
+
+    /// `ren_exec` with its value: expected REN length (clears) if the REN is started from this position now.
+    pub fn ren_exec_best(v: &View) -> Option<(f32, Move)> {
         use v3core::ren::{RenSearch, ren_expect_with};
         let me = v.me;
         let samples: usize = std::env::var("V3_RSAMP").ok().and_then(|x| x.parse().ok()).unwrap_or(12);
@@ -299,7 +309,7 @@ pub mod switch {
                 }
             }
         }
-        best.map(|b| b.1)
+        best
     }
 
     /// Switch bot for `me` (an ownK... spec): stacks from decision `at` to `target` fuel rows, then RENs.
@@ -308,7 +318,7 @@ pub mod switch {
         let st = stacker(&base, k);
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
-        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, force_stop: None, at, target, max_pieces: 60, max_h,
+        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, force_stop: None, at, target, max_pieces: 60, max_h,
                   mode: Mode::Normal, n: 0, info: info.clone() }, info)
     }
 
