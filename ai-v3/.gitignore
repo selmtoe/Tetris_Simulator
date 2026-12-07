@@ -9,3 +9,5 @@ runs_*.out
 ds-*/target/
 ds-*/run.log
 *.exe
+replays/*.json
+replays/replay-*.html

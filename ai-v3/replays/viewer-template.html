@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI 対戦リプレイ</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#111;color:#eee}
+.wrap{max-width:640px;margin:0 auto;padding:10px}
+h1{font-size:16px;margin:4px 0 8px}
+.boards{display:flex;gap:10px;justify-content:center}
+.side{flex:1;max-width:300px}
+.side h2{font-size:13px;margin:0 0 4px;text-align:center}
+canvas{width:100%;image-rendering:pixelated;background:#000;border:1px solid #444}
+.info{font-size:12px;line-height:1.5;margin-top:4px;min-height:54px}
+.ctl{display:flex;gap:6px;align-items:center;margin:10px 0;flex-wrap:wrap}
+button{background:#333;color:#eee;border:1px solid #555;border-radius:6px;padding:8px 12px;font-size:15px}
+input[type=range]{flex:1;min-width:120px}
+.tag{display:inline-block;background:#553;padding:0 5px;border-radius:4px;margin-right:4px}
+.note{font-size:12px;color:#aaa}
+</style></head><body><div class="wrap">
+<h1 id="title"></h1>
+<div class="boards">
+ <div class="side"><h2 id="na"></h2><canvas id="ca" width="100" height="220"></canvas><div class="info" id="ia"></div></div>
+ <div class="side"><h2 id="nb"></h2><canvas id="cb" width="100" height="220"></canvas><div class="info" id="ib"></div></div>
+</div>
+<div class="ctl">
+ <button id="prev">◀</button><button id="play">▶ 再生</button><button id="next">▶|</button>
+ <select id="speed"><option value="300">遅い</option><option value="120" selected>普通</option><option value="40">速い</option></select>
+ <input type="range" id="pos" min="0" value="0">
+</div>
+<div class="note" id="foot"></div>
+</div>
+<script>
+const D = /*DATA*/null;
+const COL={I:'#3cc',O:'#dd3',T:'#a4d',L:'#e83',J:'#36e',S:'#4c4',Z:'#d34',G:'#777',X:'#ccc'};
+const N=D.frames.length; const pos=document.getElementById('pos'); pos.max=N-1;
+document.getElementById('title').textContent=`seed ${D.seed}・${(D.time/1000).toFixed(0)} 秒・${D.winner===null?'時間切れ（引き分け）':(D.winner===0?'自前の勝ち':'相手の勝ち')}・送った火力 ${D.sent[0]} 対 ${D.sent[1]}`;
+document.getElementById('na').textContent='自前: '+D.a.replace(/#theta=.*$/,' (学習した重み)');
+document.getElementById('nb').textContent='相手: '+D.b.replace('cc','Cold Clear ').replace(/(\d+)$/,'$1k');
+function draw(cv,rows,cells,piece,inc){
+ const g=cv.getContext('2d'),s=10;g.fillStyle='#000';g.fillRect(0,0,100,220);
+ for(let y=0;y<22;y++)for(let x=0;x<10;x++){ if(rows[y]>>x&1){g.fillStyle=COL.G;g.fillRect(x*s,(21-y)*s,s-1,s-1);} }
+ if(cells)for(const [x,y] of cells){ if(y<22){g.fillStyle=COL[piece]||COL.X;g.fillRect(x*s,(21-y)*s,s-1,s-1);} }
+ g.strokeStyle='#622';g.beginPath();g.moveTo(0,2*s+.5);g.lineTo(100,2*s+.5);g.stroke();
+ if(inc>0){g.fillStyle='#d33';g.fillRect(96,220-Math.min(inc,22)*s,4,Math.min(inc,22)*s);}
+}
+function show(i){
+ const f=D.frames[i]; pos.value=i;
+ draw(document.getElementById('ca'),f.me,f.cells,f.piece,f.inc);
+ draw(document.getElementById('cb'),f.opp,null,null,f.oinc);
+ const sp=['','ミニ ','T スピン '][f.spin]||'';
+ document.getElementById('ia').innerHTML=`${(f.t/1000).toFixed(1)} 秒・${i+1}/${N} 手目<br>置く: <b>${f.piece}</b> ${sp}${f.usehold?'<span class=tag>ホールド</span>':''}<br>ホールド ${f.hold||'-'}・ネクスト ${f.q.join(' ')}<br>REN ${f.ren<0?0:f.ren}${f.b2b?' <span class=tag>B2B</span>':''}・受け待ち ${f.inc}・送った ${f.sent}`;
+ document.getElementById('ib').innerHTML=`<br><br><br>REN ${f.oren<0?0:f.oren}・受け待ち ${f.oinc}・送った ${f.osent}`;
+}
+let timer=null,i=0;
+function step(d){i=Math.max(0,Math.min(N-1,i+d));show(i);}
+document.getElementById('prev').onclick=()=>step(-1);
+document.getElementById('next').onclick=()=>step(1);
+pos.oninput=()=>{i=+pos.value;show(i);};
+document.getElementById('play').onclick=function(){
+ if(timer){clearInterval(timer);timer=null;this.textContent='▶ 再生';return;}
+ this.textContent='■ 止める';
+ timer=setInterval(()=>{if(i>=N-1){clearInterval(timer);timer=null;document.getElementById('play').textContent='▶ 再生';return;}step(1);},+document.getElementById('speed').value);
+};
+document.getElementById('foot').textContent='左の盤面の色つきのピースが、その手で置く場所。赤い棒は受け待ちのおじゃま。相手の盤面は自前が考えた瞬間のもの。';
+show(0);
+</script></body></html>
