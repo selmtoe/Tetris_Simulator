@@ -29,6 +29,8 @@ pub struct StdW {
     pub st_ren_k: u8,
     // never make a perfect clear (search prunes PC moves)
     pub no_pc: bool,
+    // stacker: per cell missing below the highest column on each side of the well
+    pub st_deficit: i32,
 }
 
 impl Default for StdW {
@@ -40,7 +42,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0 }
     }
 }
 
@@ -305,6 +307,18 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
                 // seed strength from the seed table; cells above the fuel top in side columns that hold a hole
                 // (garbage hole) bury that hole deeper and make that side taller: penalise them
                 v += w.st_seed3 * crate::features::seed_quality(p.res) / 50;
+                if w.st_deficit != 0 && p.s >= 0 {
+                    // each side of the well: cells missing below that side's highest column (towers next to
+                    // an empty column give no fuel rows)
+                    let colh = |x: i32| (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
+                    let s0 = p.s as i32;
+                    for (a, z) in [(0, s0), (s0 + 4, 10)] {
+                        if a >= z { continue; }
+                        let hs: Vec<i32> = (a..z).map(colh).collect();
+                        let top = *hs.iter().max().unwrap();
+                        v += w.st_deficit * hs.iter().map(|h| top - h).sum::<i32>();
+                    }
+                }
                 if w.st_holecol != 0 {
                     let well: u16 = 0b1111 << p.s;
                     for x in 0..10 {
