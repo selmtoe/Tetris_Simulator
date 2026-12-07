@@ -344,3 +344,50 @@ pub fn ren_expect_det(board: &Board, cur: Piece, queue: &[Piece], hold: Option<P
     let mut rng = Rng::new(h);
     ren_expect(board, cur, queue, hold, ren, b2b, bag_left, samples, &mut rng)
 }
+
+/// Best way to (start or continue) the REN from this position, with its value = expected REN length
+/// (clearing locks) from here. Clearing placements score 1 + rollout expectation after them; before
+/// the REN has started (`ren < 0`) and with `seed_well = Some(x)`, non-clearing placements fully inside
+/// the 4 columns from x (building the seed) score their rollout expectation minus `delay`.
+pub fn start_best(board: &Board, seq: &[Piece], hold: Option<Piece>, b2b: bool, ren: i32, bag: u8,
+                  seed_well: Option<i32>, delay: f32, samples: usize, seed: u64) -> Option<(f32, Move)> {
+    if seq.is_empty() { return None; }
+    let mut s = RenSearch::new();
+    let kids = s.root_children(board, seq, hold, b2b, ren);
+    let mut rng = Rng::new(seed);
+    let mut best: Option<(f32, Move)> = None;
+    for c in &kids {
+        if crate::rules::lock_out(&c.mv.pl) { continue; }
+        let rest = &seq[c.consumed as usize..];
+        let val = if rest.is_empty() { 1.0 } else {
+            s.clear();
+            let (cl, at) = ren_expect_with(&mut s, &c.board, rest[0], &rest[1..], c.hold, c.ren, c.b2b, bag, samples, &mut rng);
+            1.0 + cl + 0.01 * (at + c.attack as f32)
+        };
+        if best.as_ref().map_or(true, |(b, _)| val > *b) { best = Some((val, c.mv)); }
+    }
+    if let (true, Some(well)) = (ren < 0, seed_well) {
+        let cur = seq[0];
+        let mut opts: Vec<(Piece, bool, Option<Piece>, usize)> = vec![(cur, false, hold, 1)];
+        match hold { Some(h) if h != cur => opts.push((h, true, Some(cur), 1)), None if seq.len() >= 2 => opts.push((seq[1], true, Some(cur), 2)), _ => {} }
+        let mut moves = Vec::new();
+        for (p, used_hold, nh, consumed) in opts {
+            moves.clear();
+            gen_piece(board, p, false, &mut moves);
+            for m in &moves {
+                if crate::rules::lock_out(&m.pl) { continue; }
+                let cells = crate::piece::CELLS.get(m.pl.piece, m.pl.rot);
+                if !cells.iter().all(|&(dx, _)| { let x = m.pl.x as i32 + dx as i32; x >= well && x < well + 4 }) { continue; }
+                let mut nb = *board;
+                if nb.place(m.pl.piece, m.pl.rot, m.pl.x as i32, m.pl.y as i32) != 0 { continue; }
+                let rest = &seq[consumed..];
+                if rest.is_empty() { continue; }
+                s.clear();
+                let (cl, at) = ren_expect_with(&mut s, &nb, rest[0], &rest[1..], nh, -1, b2b, bag, samples, &mut rng);
+                let val = cl + 0.01 * at - delay;
+                if best.as_ref().map_or(true, |(b, _)| val > *b) { let mut mv = *m; mv.hold = used_hold; best = Some((val, mv)); }
+            }
+        }
+    }
+    best
+}

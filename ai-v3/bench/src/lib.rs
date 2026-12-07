@@ -135,6 +135,7 @@ pub mod switch {
         let e = |k: &str, d: i32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
         s.w.st_holecol = -e("V3_HOLECOL", k / 2);          // per cell above the fuel top over a buried hole
         s.w.ren_root = e("V3_SREN", 0); s.w.ren_k = e("V3_SRENK", 8) as u8; // REN-expectation rerank while stacking
+        s.w.st_ren = e("V3_STREN", 0); s.w.st_ren_k = e("V3_STRENK", 6) as u8; // rerank by REN length if started right after
         // a tall stack is the point: soften the height terms
         // building high on the sides is the point of stacking (danger is handled by the stop rules):
         // keep only a small share of the height terms (V3_TOPDIV, default 10)
@@ -261,55 +262,15 @@ pub mod switch {
 
     /// `ren_exec` with its value: expected REN length (clears) if the REN is started from this position now.
     pub fn ren_exec_best(v: &View) -> Option<(f32, Move)> {
-        use v3core::ren::{RenSearch, ren_expect_with};
         let me = v.me;
-        let samples: usize = std::env::var("V3_RSAMP").ok().and_then(|x| x.parse().ok()).unwrap_or(12);
+        let e = |k: &str| std::env::var(k).ok();
+        let samples: usize = e("V3_RSAMP").and_then(|x| x.parse().ok()).unwrap_or(12);
+        let well: i32 = e("V3_WELL").and_then(|x| x.parse().ok()).unwrap_or(3);
+        let delay: f32 = e("V3_RSEED_COST").and_then(|x| x.parse().ok()).unwrap_or(0.3);
+        let seed_ok = e("V3_RSEED").map_or(true, |x| x != "0");
         let bag = v3core::ccsearch::root_from_view(v).bag;
         let mut seq = vec![me.current]; seq.extend_from_slice(&me.queue);
-        let mut s = RenSearch::new();
-        let kids = s.root_children(&me.board, &seq, me.hold, me.b2b, me.ren);
-        let mut rng = v3core::game::Rng::new(v.now as u64 ^ 0x9e37);
-        let mut best: Option<(f32, Move)> = None;
-        for c in &kids {
-            if v3core::rules::lock_out(&c.mv.pl) { continue; }
-            let rest = &seq[c.consumed as usize..];
-            let val = if rest.is_empty() { 1.0 } else {
-                s.clear();
-                let (cl, at) = ren_expect_with(&mut s, &c.board, rest[0], &rest[1..], c.hold, c.ren, c.b2b, bag, samples, &mut rng);
-                1.0 + cl + 0.01 * (at + c.attack as f32)
-            };
-            if best.as_ref().map_or(true, |(b, _)| val > *b) { best = Some((val, c.mv)); }
-        }
-        // Before the REN has started: a non-clearing placement inside the well (building the seed)
-        // competes on the same scale (expected REN from here), minus a small cost for the delay.
-        if me.ren < 0 && std::env::var("V3_RSEED").map_or(true, |x| x != "0") {
-            let well = std::env::var("V3_WELL").ok().and_then(|x| x.parse::<i32>().ok()).unwrap_or(3);
-            let delay: f32 = std::env::var("V3_RSEED_COST").ok().and_then(|x| x.parse().ok()).unwrap_or(0.3);
-            let opts: Vec<(v3core::piece::Piece, bool, Option<v3core::piece::Piece>, usize)> = {
-                let mut o = vec![(me.current, false, me.hold, 1usize)];
-                match me.hold { Some(h) if h != me.current => o.push((h, true, Some(me.current), 1)), None if seq.len() >= 2 => o.push((seq[1], true, Some(me.current), 2)), _ => {} }
-                o
-            };
-            let mut moves = Vec::new();
-            for (p, used_hold, nh, consumed) in opts {
-                moves.clear();
-                v3core::movegen::gen_piece(&me.board, p, false, &mut moves);
-                for m in &moves {
-                    if v3core::rules::lock_out(&m.pl) { continue; }
-                    let cells = v3core::piece::CELLS.get(m.pl.piece, m.pl.rot);
-                    if !cells.iter().all(|&(dx, _)| { let x = m.pl.x as i32 + dx as i32; x >= well && x < well + 4 }) { continue; }
-                    let mut nb = me.board;
-                    if nb.place(m.pl.piece, m.pl.rot, m.pl.x as i32, m.pl.y as i32) != 0 { continue; }
-                    let rest = &seq[consumed..];
-                    if rest.is_empty() { continue; }
-                    s.clear();
-                    let (cl, at) = ren_expect_with(&mut s, &nb, rest[0], &rest[1..], nh, -1, me.b2b, bag, samples, &mut rng);
-                    let val = cl + 0.01 * at - delay;
-                    if best.as_ref().map_or(true, |(b, _)| val > *b) { let mut mv = *m; mv.hold = used_hold; best = Some((val, mv)); }
-                }
-            }
-        }
-        best
+        v3core::ren::start_best(&me.board, &seq, me.hold, me.b2b, me.ren, bag, if seed_ok { Some(well) } else { None }, delay, samples, v.now as u64 ^ 0x9e37)
     }
 
     /// Switch bot for `me` (an ownK... spec): stacks from decision `at` to `target` fuel rows, then RENs.

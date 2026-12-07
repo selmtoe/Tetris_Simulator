@@ -563,6 +563,23 @@ impl Bot for CcStyleBot {
             let (h0, i0) = (crate::eval::board_features(&b0).holes, crate::features::plan_floor(&b0, 4, well).intrude);
             let bad = |b: &Board| crate::eval::board_features(b).holes > h0 || crate::features::plan_floor(b, 4, well).intrude > i0;
             cands.sort_by_key(|c| bad(&c.4));
+            if self.w.st_ren != 0 {
+                // rerank the best clean moves by how long a REN started right after them would run
+                let k = cands.iter().take(self.w.st_ren_k as usize).take_while(|c| !bad(&c.4)).count();
+                if k >= 2 {
+                    let root = root_from_view(v);
+                    let well = if self.w.st_well >= 0 { Some(self.w.st_well as i32) } else { Some(3) };
+                    let mut sc: Vec<(i64, usize)> = (0..k).map(|i| {
+                        let mut sb = root.clone();
+                        advance(&mut sb, &cands[i].0);
+                        let e = crate::ren::start_best(&sb.board, &sb.queue, sb.hold, sb.b2b, -1, sb.bag, well, 0.3, 6, 0x5eed ^ i as u64).map_or(0.0, |b| b.0);
+                        (cands[i].1 as i64 + (self.w.st_ren as f32 * e).round() as i64, i)
+                    }).collect();
+                    sc.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                    let top: Vec<_> = sc.iter().map(|&(_, i)| cands[i].clone()).collect();
+                    for (i, c) in top.into_iter().enumerate() { cands[i] = c; }
+                }
+            }
             if std::env::var("V3_FDBG").is_ok() {
                 let nb = cands.iter().filter(|c| bad(&c.4)).count();
                 eprintln!("FILTER piece# {} cands {} bad {} holes0 {} intr0 {} first bad? {} well {:?} first {:?} h {} i {}", v.me.pieces + 1, cands.len(), nb, h0, i0, cands.first().map_or(false, |c| bad(&c.4)), well, cands[0].0.pl, crate::eval::board_features(&cands[0].4).holes, crate::features::plan_floor(&cands[0].4, 4, well).intrude);

@@ -24,6 +24,9 @@ pub struct StdW {
     pub tall_ok: bool,
     // stacker: penalty per cell above the fuel top in side columns that contain a hole
     pub st_holecol: i32,
+    // stacker: weight of the REN expectation (if the REN started right after the move) in a top-k rerank
+    pub st_ren: i32,
+    pub st_ren_k: u8,
 }
 
 impl Default for StdW {
@@ -35,7 +38,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0 }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6 }
     }
 }
 
