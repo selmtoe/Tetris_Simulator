@@ -134,6 +134,7 @@ pub mod switch {
         s.w.combo_garbage = 0; s.w.ren_root = 0; s.w.st_floor = true;
         // a tall stack is the point: soften the height terms
         s.w.top_half /= 4; s.w.top_quarter /= 2; s.w.height /= 2;
+        if std::env::var("V3_FLAT").is_ok() { s.w.bumpiness /= 4; s.w.bumpiness_sq /= 4; s.w.well_depth = 0; s.w.row_transitions /= 2; }
         s.label = format!("stack{k}");
         s
     }
@@ -166,7 +167,7 @@ pub mod switch {
                 let mut i = self.info.lock().unwrap();
                 i.t = v.now; i.f = f.to_vec();
                 self.mode = Mode::Stack;
-                self.stack.w.st_well = plan_floor(&me.board, 4, None).s as i8;
+                self.stack.w.st_well = match std::env::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) { Some(w) => w, None => plan_floor(&me.board, 4, None).s as i8 };
             }
             self.n += 1;
             if self.mode == Mode::Stack {
