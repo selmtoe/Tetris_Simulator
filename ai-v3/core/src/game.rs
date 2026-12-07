@@ -22,7 +22,7 @@ impl Rng {
 
 /// 7-bag piece stream.
 #[derive(Clone)]
-pub struct Bag { rng: Rng, buf: Vec<Piece> }
+pub struct Bag { pub rng: Rng, buf: Vec<Piece> }
 impl Bag {
     pub fn new(seed: u64) -> Bag { Bag { rng: Rng::new(seed), buf: Vec::new() } }
     pub fn next(&mut self) -> Piece {
@@ -120,8 +120,10 @@ pub trait Bot: Send {
 pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces: [u32; 2], pub sent: [u32; 2], pub received: [u32; 2], pub attack: [u32; 2], pub max_ren: [i32; 2], pub tspins: [u32; 2], pub tetrises: [u32; 2], pub ren_hist: [[u32; 16]; 2] }
 
 /// `start`: optional start board given to both players (e.g. a prepared 4-wide REN setup).
-pub struct MatchConfig { pub preview: usize, pub time_cap_ms: u32, pub seed: u64, pub start: Option<Board> }
-impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: 180_000, seed: 1, start: None } } }
+/// `reseed = Some((t, s))`: at time t both players' future pieces (after the visible queue and the rest of the
+/// current bag) and the garbage holes are redrawn from seed s (many futures from one position).
+pub struct MatchConfig { pub preview: usize, pub time_cap_ms: u32, pub seed: u64, pub start: Option<Board>, pub reseed: Option<(u32, u64)> }
+impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: 180_000, seed: 1, start: None, reseed: None } } }
 
 /// Applies a chosen move to player `p` at time t. Returns (clear info, lock time).
 pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, u32) {
@@ -164,11 +166,19 @@ pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult
     // Each player's planned lock: (lock time, move, rise time if clearing)
     let mut planned: [Option<(u32, Move)>; 2] = [None, None];
     let mut rise_at: [Option<u32>; 2] = [None, None];
+    let mut reseed = cfg.reseed;
     loop {
         // plan moves for players who are ready and have nothing planned
         for i in 0..2 {
             if planned[i].is_none() && rise_at[i].is_none() && ps[i].alive {
                 let t = ps[i].ready_at;
+                if let Some((rt, rs)) = reseed {
+                    if t >= rt {
+                        for p in ps.iter_mut() { p.bag.rng = Rng::new(rs ^ 0x9E37_79B9); } // same future for both players
+                        rng = Rng::new(rs ^ 0x5EED_6A5B);
+                        reseed = None;
+                    }
+                }
                 if movegen::spawn(&ps[i].board, ps[i].current).is_none() {
                     if std::env::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} spawn blocked t{t} piece {:?}
 {:?}", ps[i].current, ps[i].board); }

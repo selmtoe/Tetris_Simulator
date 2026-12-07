@@ -55,7 +55,7 @@ fn main() {
             for _ in 0..points {
                 if pieces < 40 { break; }
                 if use_cand && cands.is_empty() { break; }
-                let n = if use_cand { cands.swap_remove(rng.below(cands.len() as u32) as usize) }
+                let n = if use_cand { cands.swap_remove(rng.below(cands.len() as u32) as usize).0 }
                     else { match std::env::var("V3_AT").ok().and_then(|x| x.parse::<u32>().ok()) { Some(a) => a, None => 15 + rng.below(pieces - 30) } };
                 let r = play(&me, &opp, k, target, seed, if std::env::var("V3_TRIG").is_ok() { None } else { Some(n) }, side);
                 let ro = outcome(&r.res, side);
