@@ -173,7 +173,10 @@ pub mod switch {
                 let p = plan_floor(&me.board, 4, Some(self.stack.w.st_well as i32));
                 let h = me.board.height_max() as i32 + me.pending as i32;
                 let mut i = self.info.lock().unwrap();
-                let reason = if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if i.stack_pieces >= self.max_pieces { 3 } else { 0 };
+                let stop_inc: u32 = std::env::var("V3_STOP_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
+                let min_fuel: i32 = std::env::var("V3_MIN_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let reason = if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if i.stack_pieces >= self.max_pieces { 3 }
+                    else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 } else { 0 };
                 if reason != 0 {
                     i.fuel_reached = p.hf; i.stack_end_t = v.now; i.stop_reason = reason;
                     self.mode = Mode::Ren;
