@@ -367,6 +367,7 @@ pub fn start_best(board: &Board, seq: &[Piece], hold: Option<Piece>, b2b: bool, 
         if best.as_ref().map_or(true, |(b, _)| val > *b) { best = Some((val, c.mv)); }
     }
     if let (true, Some(well)) = (ren < 0, seed_well) {
+        let no_cover = std::env::var("V3_SEEDCOVER").map_or(true, |x| x != "1");
         let cur = seq[0];
         let mut opts: Vec<(Piece, bool, Option<Piece>, usize)> = vec![(cur, false, hold, 1)];
         match hold { Some(h) if h != cur => opts.push((h, true, Some(cur), 1)), None if seq.len() >= 2 => opts.push((seq[1], true, Some(cur), 2)), _ => {} }
@@ -380,6 +381,7 @@ pub fn start_best(board: &Board, seq: &[Piece], hold: Option<Piece>, b2b: bool, 
                 if !cells.iter().all(|&(dx, _)| { let x = m.pl.x as i32 + dx as i32; x >= well && x < well + 4 }) { continue; }
                 let mut nb = *board;
                 if nb.place(m.pl.piece, m.pl.rot, m.pl.x as i32, m.pl.y as i32) != 0 { continue; }
+                if no_cover && well_covered(&nb, well) > well_covered(board, well) { continue; }
                 let rest = &seq[consumed..];
                 if rest.is_empty() { continue; }
                 s.clear();
@@ -390,4 +392,17 @@ pub fn start_best(board: &Board, seq: &[Piece], hold: Option<Piece>, b2b: bool, 
         }
     }
     best
+}
+
+/// Empty cells in the 4 well columns from x that have a filled cell above them (in the same column).
+pub fn well_covered(b: &Board, well: i32) -> u32 {
+    let mut n = 0;
+    for x in well..well + 4 {
+        let mut seen = false;
+        for y in (0..40).rev() {
+            let f = b.rows[y] >> x & 1 != 0;
+            if f { seen = true; } else if seen { n += 1; }
+        }
+    }
+    n
 }
