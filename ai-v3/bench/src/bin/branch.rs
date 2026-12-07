@@ -1,0 +1,70 @@
+//! Branch experiment: does starting a 4-wide stack *now* win more than playing on?
+//! branch <me> <opp> <stack_k> <target_fuel> <seeds> <seed0> <points_per_seed> <threads> <out.csv>
+//! For each seed the game is played once normally (baseline). Then, for several decision indices N,
+//! the same game (same pieces, deterministic bots, so identical up to N) is replayed with the
+//! `me` side switching to forced 4-wide stacking at decision N until the fuel reaches the target.
+//! One CSV row per (seed, N): outcome of the branch vs the baseline, plus the features at N.
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use bench::switch::{renner, stacker, BranchInfo, Mode, Switch};
+use bench::{make_bot, make_own};
+use v3core::game::{run_match, Bot, MatchConfig, MatchResult, Rng};
+
+struct Out { res: MatchResult, info: BranchInfo }
+
+fn play(me: &str, opp: &str, k: i32, target: i32, seed: u64, at: Option<u32>, side: usize) -> Out {
+    let base = make_own(me.strip_prefix("own").expect("me must be ownK..."));
+    let st = stacker(&base, k);
+    let rn = renner(&base);
+    let info = Arc::new(Mutex::new(BranchInfo::default()));
+    let sw = Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, at, target, max_pieces: 60, max_h: 18, mode: Mode::Normal, n: 0, info: info.clone() };
+    let o = make_bot(opp);
+    let mut bots: [Box<dyn Bot>; 2] = if side == 0 { [Box::new(sw), o] } else { [o, Box::new(sw)] };
+    let res = run_match(&mut bots, &MatchConfig { seed, start: bench::start_for(seed), ..Default::default() });
+    let info = info.lock().unwrap().clone();
+    Out { res, info }
+}
+
+fn outcome(r: &MatchResult, side: usize) -> i32 { match r.winner { Some(w) if w == side => 1, Some(_) => -1, None => 0 } }
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let me = a[1].clone(); let opp = a[2].clone();
+    let k: i32 = a[3].parse().unwrap(); let target: i32 = a[4].parse().unwrap();
+    let seeds: u64 = a[5].parse().unwrap(); let seed0: u64 = a[6].parse().unwrap();
+    let points: usize = a[7].parse().unwrap(); let threads: usize = a[8].parse().unwrap();
+    let out = Arc::new(Mutex::new(std::fs::File::create(&a[9]).unwrap()));
+    // jobs: for each seed, one baseline then `points` branches (baseline needed first for the piece count)
+    let next = Arc::new(AtomicUsize::new(0));
+    let mut hs = Vec::new();
+    for _ in 0..threads {
+        let (me, opp, next, out) = (me.clone(), opp.clone(), next.clone(), out.clone());
+        hs.push(std::thread::spawn(move || loop {
+            let i = next.fetch_add(1, Ordering::SeqCst) as u64;
+            if i >= seeds { break; }
+            let seed = seed0 + i;
+            let side = (i % 2) as usize;
+            let b = play(&me, &opp, k, target, seed, None, side);
+            let pieces = b.res.pieces[side];
+            let mut rng = Rng::new(seed ^ 0xB4A7);
+            let bo = outcome(&b.res, side);
+            let bdiff = b.res.sent[side] as i32 - b.res.sent[1 - side] as i32;
+            for _ in 0..points {
+                if pieces < 40 { break; }
+                let n = 15 + rng.below(pieces - 30);
+                let r = play(&me, &opp, k, target, seed, Some(n), side);
+                let ro = outcome(&r.res, side);
+                let rdiff = r.res.sent[side] as i32 - r.res.sent[1 - side] as i32;
+                let fs: Vec<String> = r.info.f.iter().map(|x| format!("{x:.4}")).collect();
+                let line = format!("{seed},{side},{n},{},{bo},{ro},{bdiff},{rdiff},{},{},{},{},{},{},{},{}\n",
+                    r.info.t, b.res.max_ren[side], r.res.max_ren[side], r.info.stack_pieces, r.info.fuel_reached, r.info.stop_reason,
+                    b.res.time_ms, r.res.time_ms, fs.join(","));
+                out.lock().unwrap().write_all(line.as_bytes()).unwrap();
+                eprintln!("seed{seed} n{n} base {bo} ({bdiff:+}) branch {ro} ({rdiff:+}) maxren {}->{} stacked {} fuel {} stop {}",
+                    b.res.max_ren[side], r.res.max_ren[side], r.info.stack_pieces, r.info.fuel_reached, r.info.stop_reason);
+            }
+        }));
+    }
+    for h in hs { h.join().unwrap(); }
+}

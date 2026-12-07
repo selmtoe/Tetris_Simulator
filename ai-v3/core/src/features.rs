@@ -43,6 +43,34 @@ pub fn plan(b: &Board, w: i32) -> Plan {
     best.map(|b| b.1).unwrap_or_default()
 }
 
+/// Stacking plan for the forced stacker, counted from the top down so fuel built on a messy base counts.
+/// Scanning down from the stack top: rows whose outside is not yet full are skipped (well cells there are
+/// `intrude`); then fuel rows = outside full and well empty; then up to 2 residue (seed) rows with a partly
+/// filled well also count as fuel. `fixed` = Some(start column) pins the well. Used only by the stacker.
+pub fn plan_floor(b: &Board, w: i32, fixed: Option<i32>) -> Plan {
+    let top = b.height_max();
+    let mut best: Option<((i32, i32, i32), Plan)> = None;
+    for s in 0..=(10 - w) {
+        if let Some(f) = fixed { if f != s { continue; } }
+        let wellmask: u16 = (((1u32 << w) - 1) << s) as u16;
+        let outside = FULL & !wellmask;
+        let (mut hf, mut seeds, mut intrude) = (0, 0, 0);
+        let mut y = top - 1;
+        while y >= 0 && b.rows[y as usize] & outside != outside { intrude += (b.rows[y as usize] & wellmask).count_ones() as i32; y -= 1; }
+        while y >= 0 && b.rows[y as usize] & outside == outside && b.rows[y as usize] & wellmask == 0 { hf += 1; y -= 1; }
+        let mut r = 0;
+        while r < 2 && y >= 0 && b.rows[y as usize] & outside == outside && b.rows[y as usize] & wellmask != wellmask {
+            hf += 1; seeds += (b.rows[y as usize] & wellmask).count_ones() as i32; y -= 1; r += 1;
+        }
+        let centre = ((s as f32 + w as f32 / 2.0) - 5.0).abs();
+        let key = (hf - intrude, -intrude, -(centre * 2.0) as i32);
+        if best.as_ref().map_or(true, |(k, _)| key > *k) {
+            best = Some((key, Plan { w, s, hf, seeds, intrude, g: y + 1, centre, out_bump: 0 }));
+        }
+    }
+    best.map(|b| b.1).unwrap_or_default()
+}
+
 pub struct SideSummary { pub max_h: f32, pub holes: f32, pub incoming: f32, pub b2b: f32, pub ren: f32, pub hf4: f32 }
 
 pub fn side_summary(b: &Board, b2b: bool, ren: i32, incoming: u32) -> SideSummary {

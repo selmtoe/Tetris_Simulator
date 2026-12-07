@@ -18,6 +18,8 @@ pub struct StdW {
     pub kill: i32, pub opp_danger: f32,
     // root-only REN look-ahead: value += ren_root * expected REN attack (virtual-next rollouts) for the top root moves
     pub ren_root: i32,
+    // forced stacker only: count fuel from the well floor (features::plan_floor)
+    pub st_floor: bool, pub st_well: i8,
 }
 
 impl Default for StdW {
@@ -29,7 +31,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0 }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, st_floor: false, st_well: -1 }
     }
 }
 
@@ -287,8 +289,8 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
     }
     // own stacking terms
     if w.st_hf != 0 || w.st_seed3 != 0 {
-        let p = crate::features::plan(b0, 4);
-        if p.hf >= 2 {
+        let p = if w.st_floor { crate::features::plan_floor(b0, 4, if w.st_well >= 0 { Some(w.st_well as i32) } else { None }) } else { crate::features::plan(b0, 4) };
+        if p.hf >= 2 || w.st_floor {
             v += w.st_hf * p.hf.min(14) + w.st_intrude * p.intrude;
             if p.seeds % 4 == 3 { v += w.st_seed3; }
         }
