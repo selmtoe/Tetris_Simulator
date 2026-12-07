@@ -55,7 +55,7 @@ fn main() {
         Some(r) => {
             let (cfg, me) = r.split_once('|').expect("switch:k:target:at:maxh|ownK...");
             let c: Vec<i32> = cfg.split(':').map(|x| x.parse().unwrap()).collect();
-            let (sw, info) = bench::switch::make_switch(me, c[0], c[1], Some(c[2] as u32), c[3]);
+            let (sw, info) = bench::switch::make_switch(me, c[0], c[1], if c[2] < 0 { None } else { Some(c[2] as u32) }, c[3]);
             (Box::new(sw), Some(info))
         }
         None => (make_bot(&a[1]), None),
