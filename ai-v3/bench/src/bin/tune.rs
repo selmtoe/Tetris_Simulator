@@ -73,6 +73,7 @@ fn main() {
     let threads: usize = a[4].parse().unwrap();
     let nodes: usize = a[5].parse::<usize>().unwrap() * 1000;
     let mut theta = default_theta();
+    let winw: f64 = std::env::var("V3_WINW").ok().and_then(|s| s.parse().ok()).unwrap_or(30.0);
     let mut start = 0usize;
     if let Some(p) = a.get(6) {
         let s = std::fs::read_to_string(p).unwrap();
@@ -106,7 +107,7 @@ fn main() {
         let n = res.len() as f64;
         let wins: i32 = res.iter().map(|r| r.0).sum();
         let diff: i32 = res.iter().map(|r| r.1).sum();
-        let f = (30.0 * wins as f64 + diff as f64) / n; // per game, + side minus - side
+        let f = (winw * wins as f64 + diff as f64) / n; // per game, + side minus - side (V3_WINW, default 30)
         for i in 0..theta.len() {
             theta[i] += ak * scale[i] * (f / 20.0).clamp(-3.0, 3.0) * delta[i] / (2.0 * ck);
             // keep signs of penalty / bonus weights sensible
