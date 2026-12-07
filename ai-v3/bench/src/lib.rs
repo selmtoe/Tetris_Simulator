@@ -191,7 +191,8 @@ pub mod switch {
             if self.mode == Mode::Normal {
                 if let Some(thr) = std::env::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
                     let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                    if self.n >= 15 && me.pending + me.total_incoming() == 0 && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr) {
+                    let max_inc: u32 = std::env::var("V3_CAND_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                    if self.n >= 15 && me.pending + me.total_incoming() <= max_inc && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr) {
                         self.info.lock().unwrap().cand.push((self.n, v.now));
                     }
                 }
