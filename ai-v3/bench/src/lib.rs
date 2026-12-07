@@ -23,7 +23,7 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
                 let v: i32 = v.parse().unwrap_or(0);
                 match k { "st_hf" => b.w.st_hf = v, "st_intrude" => b.w.st_intrude = v, "st_seed3" => b.w.st_seed3 = v,
                           "combo" => b.w.combo_garbage = v, "top_half" => b.w.top_half = v, "height" => b.w.height = v,
-                          "well" => b.w.well_depth = v, _ => eprintln!("unknown {k}") }
+                          "well" => b.w.well_depth = v, "ren" => b.w.ren_root = v, _ => eprintln!("unknown {k}") }
             }
         }
         static S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(11);
@@ -95,4 +95,5 @@ pub fn apply_theta(w: &mut v3core::cceval::StdW, path: &str) {
     w.covered_cells = g(10); w.tslot[1] = g(11); w.tslot[2] = g(12); w.tslot[3] = g(13); w.well_depth = g(14);
     w.b2b_clear = g(15); w.clear[4] = g(16); w.tspin[2] = g(17); w.tspin[3] = g(18); w.combo_garbage = g(19);
     w.wasted_t = g(20); w.st_hf = g(21); w.st_intrude = g(22); w.st_seed3 = g(23); w.kill = g(24);
+    if t.len() >= 26 { w.ren_root = g(25); }
 }

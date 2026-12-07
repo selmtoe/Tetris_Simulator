@@ -488,6 +488,24 @@ impl CcSearch {
     }
 }
 
+/// Root-only REN look-ahead: for the top `k` candidates add `wr * expected REN attack` after the move
+/// (virtual-next rollouts, deterministic per position) and re-sort them. Others stay behind in order.
+pub fn rerank_ren(cands: &mut Vec<(Move, i32, i32, i32, Board)>, root: &SB, wr: i32, k: usize, samples: usize) {
+    let k = k.min(cands.len());
+    if k < 2 { return; }
+    let mut scored: Vec<(i64, usize)> = (0..k).map(|i| {
+        let mut sb = root.clone();
+        advance(&mut sb, &cands[i].0);
+        let bonus = if sb.queue.is_empty() { 0.0 } else {
+            crate::ren::ren_expect_det(&sb.board, sb.queue[0], &sb.queue[1..], sb.hold, sb.ren, sb.b2b, sb.bag, samples).1
+        };
+        (cands[i].1 as i64 + (wr as f32 * bonus).round() as i64, i)
+    }).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let top: Vec<_> = scored.iter().map(|&(_, i)| cands[i].clone()).collect();
+    for (i, c) in top.into_iter().enumerate() { cands[i] = c; }
+}
+
 pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label: String, pub mlp: Option<std::sync::Arc<crate::nn::Mlp>>, pub nn_scale: f32 }
 
 impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0 } } }
@@ -521,8 +539,9 @@ impl Bot for CcStyleBot {
         }
         let mut fails = 0;
         while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
-        let cands = s.candidates();
+        let mut cands = s.candidates();
         if cands.is_empty() { return None; }
+        if self.w.ren_root != 0 { rerank_ren(&mut cands, &root_from_view(v), self.w.ren_root, 5, 8); }
         let incoming = v.me.total_incoming() as i32;
         let mut backup: Option<&(Move, i32, i32, i32, Board)> = None;
         for c in &cands {
