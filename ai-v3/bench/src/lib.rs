@@ -153,12 +153,12 @@ pub mod switch {
 
     /// What happened at the branch point (side features) and during stacking.
     #[derive(Clone, Default)]
-    pub struct BranchInfo { pub mode_now: u8, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8 }
+    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8 }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
     pub struct Switch {
-        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
+        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>,
     }
     impl Bot for Switch {
@@ -196,9 +196,18 @@ pub mod switch {
                 let min_fuel: i32 = std::env::var("V3_MIN_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
                 let reason = if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if i.stack_pieces >= self.max_pieces { 3 }
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
-                    else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 } else { 0 };
+                    else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
+                    else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
                 if reason != 0 {
                     i.fuel_reached = p.hf; i.stack_end_t = v.now; i.stop_reason = reason;
+                    {
+                        let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                        let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
+                        let mut f = [0f32; NF];
+                        let bag = v3core::ccsearch::root_from_view(v).bag;
+                        features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+                        i.stop_f = f.to_vec();
+                    }
                     self.mode = Mode::Ren;
                     if std::env::var("V3_DUMP").is_ok() { eprintln!("STACK END n{} fuel {} well {} seeds {} intrude {} pending {} incoming {}
 {:?}", self.n, p.hf, p.s, p.seeds, p.intrude, me.pending, me.total_incoming(), me.board); }
@@ -234,7 +243,7 @@ pub mod switch {
         let st = stacker(&base, k);
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
-        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, at, target, max_pieces: 60, max_h,
+        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, force_stop: None, at, target, max_pieces: 60, max_h,
                   mode: Mode::Normal, n: 0, info: info.clone() }, info)
     }
 
