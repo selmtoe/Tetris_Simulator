@@ -566,7 +566,17 @@ impl Bot for CcStyleBot {
             let holes = |b: &Board| if hf { crate::features::side_holes_above_floor(b, wl) } else { crate::eval::board_features(b).holes };
             let (h0, i0) = (holes(&b0), crate::features::plan_floor(&b0, 4, well).intrude);
             let bad = |b: &Board| holes(b) > h0 || crate::features::plan_floor(b, 4, well).intrude > i0;
-            cands.sort_by_key(|c| bad(&c.4));
+            // V3_WELLFIRST=1: keeping the REN well open comes first: a move that adds cells to the well columns above
+            // the root well floor (other than making a clean 3/6-cell seed) is worse than any side hole
+            let wellfirst = std::env::var("V3_WELLFIRST").map_or(false, |x| x == "1");
+            let wf0 = crate::features::well_floor(&b0, wl) as usize;
+            let wmask: u16 = 0b1111 << wl;
+            let wc = |b: &Board| (wf0..40).map(|y| (b.rows[y] & wmask).count_ones() as i32).sum::<i32>();
+            let wc0 = wc(&b0);
+            let fills = |b: &Board| { if !wellfirst { return false; } let c = wc(b); if c <= wc0 { return false; }
+                let p = crate::features::plan_floor(b, 4, Some(wl)); !((p.seeds == 3 || p.seeds == 6) && c == p.seeds) };
+            let bad = |b: &Board| fills(b) || bad(b);
+            cands.sort_by_key(|c| (fills(&c.4), bad(&c.4)));
             if self.w.st_ren != 0 {
                 // rerank the best clean moves by how long a REN started right after them would run
                 let k = cands.iter().take(self.w.st_ren_k as usize).take_while(|c| !bad(&c.4)).count();
