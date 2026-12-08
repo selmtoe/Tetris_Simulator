@@ -147,7 +147,8 @@ function project(snapshot, move) {
     return {
         board: remaining, currentPiece: queue.shift(), nextQueue: queue, holdPiece: held,
         canHold: true,
-        isB2B: perfectClear || (lines ? hard : move.tspin ? false : snapshot.isB2B),
+        // パフェでも B2B は消し方で決まる（4 段消し・T-spin のパフェなら続く）。Player と同じ
+        isB2B: lines ? hard : move.tspin ? false : snapshot.isB2B,
         // Fingerprint MUST describe the native cache, not just Player's next
         // state; these rule differences then trigger authoritative resync.
         nativeB2B: lines ? hard : snapshot.isB2B,

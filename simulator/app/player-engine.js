@@ -672,7 +672,9 @@ this.stats.perfectClear++;
 }
             moveInfo.isPC = true;
             this.ren++;
-            this.isB2B = true;
+            // パフェの火力は必ず 10（B2B・REN は足さない）。B2B は消し方で決まる:
+            // 4 段消し・T-spin のパフェなら続き、それ以外（1〜3 段の普通の消し）のパフェでは切れる
+            this.isB2B = (lines === 4) || !!tspinResult;
 this.specialMoveText.push("PERFECT CLEAR");
         } else if (lines > 0) {
             isAction = true; this.ren++;
