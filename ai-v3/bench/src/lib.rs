@@ -161,7 +161,7 @@ pub mod switch {
 
     /// What happened at the branch point (side features) and during stacking.
     #[derive(Clone, Default)]
-    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)>, pub ofc: f32 }
+    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)>, pub ofc: f32, pub xf: Vec<f32> }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
@@ -217,7 +217,7 @@ pub mod switch {
     }
     pub struct Switch {
         pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
-        pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32, pub sp: u32,
+        pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32, pub sp: u32, pub force: Vec<u32>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -282,7 +282,12 @@ pub mod switch {
                 if let Some(thr) = v3core::cfg::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
                     let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     let max_inc: u32 = v3core::cfg::var("V3_CAND_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
-                    if self.n >= 15 && me.pending + me.total_incoming() <= max_inc && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr) {
+                    let cmin: u32 = v3core::cfg::var("V3_CAND_MIN").ok().and_then(|x| x.parse().ok()).unwrap_or(15);
+                    let cgap: u32 = v3core::cfg::var("V3_CAND_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let rgap: u32 = v3core::cfg::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
+                    let last_c = self.info.lock().unwrap().cand.last().map(|c| c.0);
+                    let spaced = last_c.map_or(true, |c| self.n >= c + cgap) && (self.last_end == 0 || self.n >= self.last_end + rgap);
+                    if self.n >= cmin && spaced && me.pending + me.total_incoming() <= max_inc && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr) {
                         self.info.lock().unwrap().cand.push((self.n, v.now));
                     }
                 }
@@ -297,7 +302,7 @@ pub mod switch {
                 features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
                 let mut i = self.info.lock().unwrap(); i.t = v.now; i.f = f.to_vec();
             }
-            if self.mode == Mode::Normal && ((self.at == Some(self.n) && skip_g.is_none()) || trig) {
+            if self.mode == Mode::Normal && ((self.at == Some(self.n) && skip_g.is_none()) || self.force.contains(&self.n) || trig) {
                 let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
                 let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
                 let mut f = [0f32; NF];
@@ -305,6 +310,7 @@ pub mod switch {
                 features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
                 let mut i = self.info.lock().unwrap();
                 if self.at.map_or(true, |a| a == self.n) { i.t = v.now; i.f = f.to_vec(); }
+                drop(i);
                 self.mode = Mode::Stack; self.sp = 0;
                 self.stack.w.st_well = match v3core::cfg::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
                     Some(w) => w,
@@ -328,6 +334,18 @@ pub mod switch {
                     self.max_h = self.max_h.min(edge_cap);
                 }
                 if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK START n{} well {}", self.n, self.stack.w.st_well); }
+                if v3core::cfg::var("V3_XF").is_ok() {
+                    // extra decision features: chosen well, its standing fuel rows, how far the sides tower over it,
+                    // opponent attack forecast over 15 of our pieces, opponent max height, garbage on its way to each side
+                    let w = self.stack.w.st_well as i32;
+                    let h = me.board.heights();
+                    let top = (w..w + 4).map(|x| h[x as usize]).max().unwrap_or(0);
+                    let soft: i32 = (0..10).filter(|&x| x < w || x >= w + 4).map(|x| (h[x as usize] - top).clamp(0, 8)).sum();
+                    let ofc = opp_forecast(v, 15, 2, v.now as u64 ^ 0x0ff5);
+                    let xf = vec![w as f32, plan_floor(&me.board, 4, Some(w)).hf as f32, soft as f32, ofc, v.opp.board.height_max() as f32,
+                                  me.total_incoming() as f32, v.opp.total_incoming() as f32, v3core::features::well_floor(&me.board, w) as f32];
+                    self.info.lock().unwrap().xf = xf;
+                }
             }
             self.n += 1;
             if self.mode == Mode::Stack {
@@ -468,7 +486,7 @@ pub mod switch {
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h,
-                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, info: info.clone() }, info)
+                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), info: info.clone() }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

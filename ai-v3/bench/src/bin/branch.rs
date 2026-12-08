@@ -18,7 +18,7 @@ fn play(me: &str, opp: &str, k: i32, target: i32, seed: u64, at: Option<u32>, si
     let st = stacker(&base, k);
     let rn = renner(&base);
     let info = Arc::new(Mutex::new(BranchInfo::default()));
-    let sw = Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h: std::env::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(18), mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, info: info.clone() };
+    let sw = Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h: std::env::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(18), mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), info: info.clone() };
     let o = make_bot(opp);
     let mut bots: [Box<dyn Bot>; 2] = if side == 0 { [Box::new(sw), o] } else { [o, Box::new(sw)] };
     let res = run_match(&mut bots, &MatchConfig { seed, start: bench::start_for(seed), ..Default::default() });
