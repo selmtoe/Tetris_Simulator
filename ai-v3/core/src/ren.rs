@@ -367,7 +367,7 @@ pub fn start_best(board: &Board, seq: &[Piece], hold: Option<Piece>, b2b: bool, 
         if best.as_ref().map_or(true, |(b, _)| val > *b) { best = Some((val, c.mv)); }
     }
     if let (true, Some(well)) = (ren < 0, seed_well) {
-        let no_cover = std::env::var("V3_SEEDCOVER").map_or(false, |x| x == "0");
+        let no_cover = crate::cfg::var("V3_SEEDCOVER").map_or(false, |x| x == "0");
         let cur = seq[0];
         let mut opts: Vec<(Piece, bool, Option<Piece>, usize)> = vec![(cur, false, hold, 1)];
         match hold { Some(h) if h != cur => opts.push((h, true, Some(cur), 1)), None if seq.len() >= 2 => opts.push((seq[1], true, Some(cur), 2)), _ => {} }

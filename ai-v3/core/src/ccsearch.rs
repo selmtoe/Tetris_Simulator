@@ -561,14 +561,14 @@ impl Bot for CcStyleBot {
             // forced stacker: moves that add a hole or put cells in the well above the seed go last
             let well = if self.w.st_well >= 0 { Some(self.w.st_well as i32) } else { None };
             let b0 = v.me.board;
-            let hf = std::env::var("V3_HOLEFLOOR").map_or(false, |x| x == "1");
+            let hf = crate::cfg::var("V3_HOLEFLOOR").map_or(false, |x| x == "1");
             let wl = well.unwrap_or(3);
             let holes = |b: &Board| if hf { crate::features::side_holes_above_floor(b, wl) } else { crate::eval::board_features(b).holes };
             let (h0, i0) = (holes(&b0), crate::features::plan_floor(&b0, 4, well).intrude);
             let bad = |b: &Board| holes(b) > h0 || crate::features::plan_floor(b, 4, well).intrude > i0;
             // V3_WELLFIRST=1: keeping the REN well open comes first: a move that adds cells to the well columns above
             // the root well floor (other than making a clean 3/6-cell seed) is worse than any side hole
-            let wellfirst = std::env::var("V3_WELLFIRST").map_or(false, |x| x == "1");
+            let wellfirst = crate::cfg::var("V3_WELLFIRST").map_or(false, |x| x == "1");
             let wf0 = crate::features::well_floor(&b0, wl) as usize;
             let wmask: u16 = 0b1111 << wl;
             let wc = |b: &Board| (wf0..40).map(|y| (b.rows[y] & wmask).count_ones() as i32).sum::<i32>();
@@ -594,7 +594,7 @@ impl Bot for CcStyleBot {
                     for (i, c) in top.into_iter().enumerate() { cands[i] = c; }
                 }
             }
-            if std::env::var("V3_FDBG").is_ok() {
+            if crate::cfg::var("V3_FDBG").is_ok() {
                 let nb = cands.iter().filter(|c| bad(&c.4)).count();
                 eprintln!("FILTER piece# {} cands {} bad {} holes0 {} intr0 {} first bad? {} well {:?} first {:?} h {} i {}", v.me.pieces + 1, cands.len(), nb, h0, i0, cands.first().map_or(false, |c| bad(&c.4)), well, cands[0].0.pl, crate::eval::board_features(&cands[0].4).holes, crate::features::plan_floor(&cands[0].4, 4, well).intrude);
             }

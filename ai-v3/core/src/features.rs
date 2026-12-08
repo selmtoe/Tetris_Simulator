@@ -81,7 +81,7 @@ pub fn plan_floor(b: &Board, w: i32, fixed: Option<i32>) -> Plan {
     best.map(|b| b.1).unwrap_or_default()
 }
 
-fn seedq() -> bool { static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *Q.get_or_init(|| std::env::var("V3_SEEDQ").map_or(false, |x| x == "1")) }
+fn seedq() -> bool { static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *Q.get_or_init(|| crate::cfg::var("V3_SEEDQ").map_or(false, |x| x == "1")) }
 
 /// Strength of a centre 4-wide seed (residue code from `plan_floor`): % of samples reaching 15+ REN on
 /// 18 fuel rows (bench/src/bin/seedtable.rs, runs/seeds/fuel18.txt). Unknown shapes = 0.

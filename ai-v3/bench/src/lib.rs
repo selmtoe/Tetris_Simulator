@@ -12,7 +12,7 @@ pub fn make_own(r: &str) -> v3core::ccsearch::CcStyleBot {
         b.mlp = Some(std::sync::Arc::new(v3core::nn::Mlp::load(&path).expect("model")));
         b.nn_scale = scale;
     }
-    if let Ok(t) = std::env::var("V3_THETA") { apply_theta(&mut b.w, &t); }
+    if let Ok(t) = v3core::cfg::var("V3_THETA") { apply_theta(&mut b.w, &t); }
     for kv in wspec.split(';') {
         if let Some((k, v)) = kv.split_once('=') {
             if k == "theta" { apply_theta(&mut b.w, v); continue; }
@@ -108,7 +108,7 @@ pub fn apply_theta(w: &mut v3core::cceval::StdW, path: &str) {
 pub fn start_for(seed: u64) -> Option<v3core::board::Board> {
     static B: std::sync::OnceLock<Vec<v3core::board::Board>> = std::sync::OnceLock::new();
     let boards = B.get_or_init(|| {
-        let Ok(p) = std::env::var("V3_STARTS") else { return Vec::new() };
+        let Ok(p) = v3core::cfg::var("V3_STARTS") else { return Vec::new() };
         let s = std::fs::read_to_string(&p).expect("V3_STARTS file");
         let body = &s[s.find("\"boards\"").expect("boards key")..];
         let body = &body[..body.find("\"meta\"").unwrap_or(body.len())];
@@ -135,7 +135,7 @@ pub mod switch {
         for i in 1..5 { s.w.clear[i] -= 3 * k; }
         s.w.tspin = [0, s.w.tspin[1] - 3 * k, s.w.tspin[2] - 3 * k, s.w.tspin[3] - 3 * k];
         s.w.combo_garbage = 0; s.w.st_floor = true; s.w.tall_ok = true; s.w.valley = 0; s.w.wcol = 0;
-        let e = |k: &str, d: i32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
+        let e = |k: &str, d: i32| v3core::cfg::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
         s.w.st_holecol = -e("V3_HOLECOL", k / 2);          // per cell above the fuel top over a buried hole
         s.w.ren_root = e("V3_SREN", 0); s.w.ren_k = e("V3_SRENK", 8) as u8; // REN-expectation rerank while stacking
         s.w.st_holefloor = e("V3_HOLEFLOOR", 0) == 1;
@@ -145,12 +145,12 @@ pub mod switch {
         // a tall stack is the point: soften the height terms
         // building high on the sides is the point of stacking (danger is handled by the stop rules):
         // keep only a small share of the height terms (V3_TOPDIV, default 10)
-        let td: i32 = std::env::var("V3_TOPDIV").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
+        let td: i32 = v3core::cfg::var("V3_TOPDIV").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
         s.w.top_half /= td; s.w.top_quarter /= td; s.w.height /= td; s.w.jeopardy /= td;
         // holes inside the fuel stack ruin the REN: make them very expensive (V3_HOLEX, default 5x)
-        let hx: i32 = std::env::var("V3_HOLEX").ok().and_then(|x| x.parse().ok()).unwrap_or(5);
+        let hx: i32 = v3core::cfg::var("V3_HOLEX").ok().and_then(|x| x.parse().ok()).unwrap_or(5);
         s.w.cavity_cells *= hx; s.w.overhang_cells *= hx; s.w.covered_cells *= hx;
-        if std::env::var("V3_FLAT").is_ok() { s.w.bumpiness /= 4; s.w.bumpiness_sq /= 4; s.w.well_depth = 0; s.w.row_transitions /= 2; }
+        if v3core::cfg::var("V3_FLAT").is_ok() { s.w.bumpiness /= 4; s.w.bumpiness_sq /= 4; s.w.well_depth = 0; s.w.row_transitions /= 2; }
         s.label = format!("stack{k}");
         s
     }
@@ -172,7 +172,7 @@ pub mod switch {
     pub fn opp_forecast(v: &View, k: usize, samples: usize, seed: u64) -> f32 {
         static W: std::sync::OnceLock<(usize, v3core::cceval::StdW)> = std::sync::OnceLock::new();
         let (nodes, w) = W.get_or_init(|| {
-            let spec = std::env::var("V3_OSIM_SPEC").unwrap_or("2#theta=runs/tune5/theta_snap_0850.json".into());
+            let spec = v3core::cfg::var("V3_OSIM_SPEC").unwrap_or("2#theta=runs/tune5/theta_snap_0850.json".into());
             let b = crate::make_own(&spec); (b.nodes, b.w.clone())
         }).clone();
         let ov = View { me: v.opp, opp: v.me, now: v.now };
@@ -208,7 +208,7 @@ pub mod switch {
     fn tmodel() -> Option<&'static (Vec<f32>, Vec<f32>, Vec<f32>, f32)> {
         static M: std::sync::OnceLock<Option<(Vec<f32>, Vec<f32>, Vec<f32>, f32)>> = std::sync::OnceLock::new();
         M.get_or_init(|| {
-            let p = std::env::var("V3_TMODEL").ok()?;
+            let p = v3core::cfg::var("V3_TMODEL").ok()?;
             let t = std::fs::read_to_string(p).ok()?;
             let l: Vec<Vec<f32>> = t.lines().map(|l| l.split_whitespace().filter_map(|x| x.parse().ok()).collect()).collect();
             Some((l[0].clone(), l[1].clone(), l[2].clone(), l[3][0]))
@@ -233,26 +233,26 @@ pub mod switch {
         fn choose_inner(&mut self, v: &View) -> Option<Move> {
             let me = v.me;
             // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision
-            let skip_g: Option<u32> = std::env::var("V3_ATSKIP").ok().and_then(|x| x.parse().ok());
+            let skip_g: Option<u32> = v3core::cfg::var("V3_ATSKIP").ok().and_then(|x| x.parse().ok());
             let skipping = matches!((skip_g, self.at), (Some(g), Some(a)) if self.n >= a && self.n < a + g);
-            let trig = self.mode == Mode::Normal && !skipping && std::env::var("V3_TRIG").ok().and_then(|x| x.parse::<i32>().ok()).map_or(false, |thr| {
-                let min_n: u32 = std::env::var("V3_TRIG_MIN").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
-                let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                let gap: u32 = std::env::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
+            let trig = self.mode == Mode::Normal && !skipping && v3core::cfg::var("V3_TRIG").ok().and_then(|x| x.parse::<i32>().ok()).map_or(false, |thr| {
+                let min_n: u32 = v3core::cfg::var("V3_TRIG_MIN").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+                let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                let gap: u32 = v3core::cfg::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
                 // V3_TRIG_HF: after the opening (first V3_OPEN_N pieces), start only on a valley: some allowed well already has
                 // that many fuel rows standing (sides full, well empty); the well floor limit is then V3_TRIG
-                let open_n: u32 = std::env::var("V3_OPEN_N").ok().and_then(|x| x.parse().ok()).unwrap_or(1);
-                let need_hf: Option<i32> = std::env::var("V3_TRIG_HF").ok().and_then(|x| x.parse().ok());
+                let open_n: u32 = v3core::cfg::var("V3_OPEN_N").ok().and_then(|x| x.parse().ok()).unwrap_or(1);
+                let need_hf: Option<i32> = v3core::cfg::var("V3_TRIG_HF").ok().and_then(|x| x.parse().ok());
                 let valley_ok = |w: i32| match need_hf { Some(k) if self.n >= open_n => v3core::features::plan_floor(&me.board, 4, Some(w)).hf >= k, _ => true };
                 self.n >= min_n && (self.last_end == 0 || self.n >= self.last_end + gap) && me.pending + me.total_incoming() == 0
                     && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr && valley_ok(w))
                     // V3_OSIM_MAX: start only if the opponent is expected to send at most that many lines while we stack
                     // (V3_OSIM_K of our pieces, scaled by the two players' recent piece times)
-                    && std::env::var("V3_OSIM_MAX").ok().and_then(|x| x.parse::<f32>().ok()).map_or(true, |mx| {
-                        let k: f32 = std::env::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
+                    && v3core::cfg::var("V3_OSIM_MAX").ok().and_then(|x| x.parse::<f32>().ok()).map_or(true, |mx| {
+                        let k: f32 = v3core::cfg::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
                         let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
                         let ko = (k * avg(me) / avg(v.opp).max(1.0)).round().clamp(4.0, 40.0) as usize;
-                        let smp: usize = std::env::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+                        let smp: usize = v3core::cfg::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
                         let fc = opp_forecast(v, ko, smp, v.now as u64 ^ 0x0ff5);
                         self.info.lock().unwrap().ofc = fc;
                         fc <= mx
@@ -260,11 +260,11 @@ pub mod switch {
             });
             // model trigger (V3_TMODEL = ridge model from situ_export.py): in the wider set (floor <= V3_TMODEL_FLOOR, incoming <= V3_TMODEL_INC)
             // start stacking when the predicted win gain over normal play is above V3_TMODEL_THR
-            let trig = trig || (self.mode == Mode::Normal && self.at.is_none() && self.n >= 15 && (self.last_end == 0 || self.n >= self.last_end + std::env::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10))
+            let trig = trig || (self.mode == Mode::Normal && self.at.is_none() && self.n >= 15 && (self.last_end == 0 || self.n >= self.last_end + v3core::cfg::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10))
                 && tmodel().map_or(false, |m| {
-                    let fl: i32 = std::env::var("V3_TMODEL_FLOOR").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
-                    let inc: u32 = std::env::var("V3_TMODEL_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(4);
-                    let thr: f32 = std::env::var("V3_TMODEL_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                    let fl: i32 = v3core::cfg::var("V3_TMODEL_FLOOR").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
+                    let inc: u32 = v3core::cfg::var("V3_TMODEL_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(4);
+                    let thr: f32 = v3core::cfg::var("V3_TMODEL_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
                     if me.pending + me.total_incoming() > inc || v3core::features::well_floor(&me.board, 3) > fl { return false; }
                     let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
                     let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
@@ -278,16 +278,16 @@ pub mod switch {
                 }));
             // candidate moments (V3_CANDTHR): low well floor, nothing incoming; recorded for the start-decision data
             if self.mode == Mode::Normal && !trig {
-                if let Some(thr) = std::env::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
-                    let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                    let max_inc: u32 = std::env::var("V3_CAND_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                if let Some(thr) = v3core::cfg::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
+                    let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    let max_inc: u32 = v3core::cfg::var("V3_CAND_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
                     if self.n >= 15 && me.pending + me.total_incoming() <= max_inc && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr) {
                         self.info.lock().unwrap().cand.push((self.n, v.now));
                     }
                 }
             }
             // V3_CANDRULE: record the rule-trigger moments as candidates (decision: take this rule moment or skip it)
-            if self.mode == Mode::Normal && trig && std::env::var("V3_CANDRULE").ok().and_then(|x| x.parse::<u32>().ok()).map_or(false, |mn| self.n >= mn) { self.info.lock().unwrap().cand.push((self.n, v.now)); }
+            if self.mode == Mode::Normal && trig && v3core::cfg::var("V3_CANDRULE").ok().and_then(|x| x.parse::<u32>().ok()).map_or(false, |mn| self.n >= mn) { self.info.lock().unwrap().cand.push((self.n, v.now)); }
             if skipping && self.at == Some(self.n) {
                 let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
                 let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
@@ -305,16 +305,16 @@ pub mod switch {
                 let mut i = self.info.lock().unwrap();
                 if self.at.map_or(true, |a| a == self.n) { i.t = v.now; i.f = f.to_vec(); }
                 self.mode = Mode::Stack; self.sp = 0;
-                self.stack.w.st_well = match std::env::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
+                self.stack.w.st_well = match v3core::cfg::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
                     Some(w) => w,
                     None => {
                         // choose among the allowed wells (V3_WELLS, default "3"): most room = height cap - well floor
-                        let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                        let edge_cap: i32 = std::env::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
+                        let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                        let edge_cap: i32 = v3core::cfg::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
                         let cap = |w: i32| if (2..=4).contains(&w) { self.max_h } else { edge_cap.min(self.max_h) };
-                        let hfw = |w: i32| if std::env::var("V3_TRIG_HF").is_ok() { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { 0 };
+                        let hfw = |w: i32| if v3core::cfg::var("V3_TRIG_HF").is_ok() { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { 0 };
                         // V3_WCHOOSE=1: pick the well by terrain: standing fuel rows, then how far the sides tower over the 4 well columns
-                        let wch = std::env::var("V3_WCHOOSE").map_or(false, |x| x == "1");
+                        let wch = v3core::cfg::var("V3_WCHOOSE").map_or(false, |x| x == "1");
                         let soft = |w: i32| if wch { let h = me.board.heights(); let top = (w..w + 4).map(|x| h[x as usize]).max().unwrap_or(0);
                             (0..10).filter(|&x| x < w || x >= w + 4).map(|x| (h[x as usize] - top).clamp(0, 8)).sum::<i32>() } else { 0 };
                         let hfw2 = |w: i32| if wch { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { hfw(w) };
@@ -323,10 +323,10 @@ pub mod switch {
                     }
                 };
                 if !(2..=4).contains(&(self.stack.w.st_well as i32)) {
-                    let edge_cap: i32 = std::env::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
+                    let edge_cap: i32 = v3core::cfg::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
                     self.max_h = self.max_h.min(edge_cap);
                 }
-                if std::env::var("V3_DUMP").is_ok() { eprintln!("STACK START n{} well {}", self.n, self.stack.w.st_well); }
+                if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK START n{} well {}", self.n, self.stack.w.st_well); }
             }
             self.n += 1;
             if self.mode == Mode::Stack {
@@ -338,24 +338,24 @@ pub mod switch {
                 let mut abort_ren = false;
                 // V3_DEADMAX=k: the stack is broken when more than k rows stand above the fuel block (rows whose sides
                 // are not full: a side column left empty, holes) -> give up the REN plan and play normally
-                if let Some(dk) = std::env::var("V3_DEADMAX").ok().and_then(|x| x.parse::<i32>().ok()) {
+                if let Some(dk) = v3core::cfg::var("V3_DEADMAX").ok().and_then(|x| x.parse::<i32>().ok()) {
                     let dead = me.board.height_max() as i32 - p.ftop;
                     if dead > dk {
-                        if std::env::var("V3_DUMP").is_ok() { eprintln!("STACK BROKEN n{} sp {} fuel {} dead {} -> normal", self.n, self.sp, p.hf, dead); }
+                        if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK BROKEN n{} sp {} fuel {} dead {} -> normal", self.n, self.sp, p.hf, dead); }
                         self.mode = Mode::Normal; self.last_end = self.n.max(1);
                         return self.normal.choose(v);
                     }
                 }
-                if let Some(ab) = std::env::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
+                if let Some(ab) = v3core::cfg::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
                     if self.sp >= 2 && self.sp % 2 == 0 {
-                        let k: f32 = std::env::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
+                        let k: f32 = v3core::cfg::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
                         let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
                         let ko = ((k - self.sp as f32).max(4.0) * avg(me) / avg(v.opp).max(1.0)).round().clamp(4.0, 40.0) as usize;
-                        let smp: usize = std::env::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+                        let smp: usize = v3core::cfg::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
                         let threat = opp_forecast(v, ko, smp, v.now as u64 ^ 0xab07) + (me.total_incoming() + me.pending) as f32;
                         if threat > ab {
-                            let fmin: i32 = std::env::var("V3_SABORT_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
-                            if std::env::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} sp {} fuel {} threat {:.1} -> {}", self.n, self.sp, p.hf, threat, if p.hf >= fmin { "ren" } else { "normal" }); }
+                            let fmin: i32 = v3core::cfg::var("V3_SABORT_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
+                            if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} sp {} fuel {} threat {:.1} -> {}", self.n, self.sp, p.hf, threat, if p.hf >= fmin { "ren" } else { "normal" }); }
                             if p.hf >= fmin { abort_ren = true; } else {
                                 self.mode = Mode::Normal; self.last_end = self.n.max(1);
                                 return self.normal.choose(v);
@@ -364,16 +364,16 @@ pub mod switch {
                     }
                 }
                 let mut i = self.info.lock().unwrap();
-                let stop_inc: u32 = std::env::var("V3_STOP_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
-                let floor_max: i32 = std::env::var("V3_FLOORMAX").ok().and_then(|x| x.parse().ok()).unwrap_or(99);
-                let min_fuel: i32 = std::env::var("V3_MIN_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let stop_inc: u32 = v3core::cfg::var("V3_STOP_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
+                let floor_max: i32 = v3core::cfg::var("V3_FLOORMAX").ok().and_then(|x| x.parse().ok()).unwrap_or(99);
+                let min_fuel: i32 = v3core::cfg::var("V3_MIN_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
                 // REN expectation if the REN started now (executor's own evaluation, seed building included)
-                let egoal: f32 = std::env::var("V3_EGOAL").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
-                let edrop: f32 = std::env::var("V3_EDROP").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
-                let emin: f32 = std::env::var("V3_EMIN").ok().and_then(|x| x.parse().ok()).unwrap_or(8.0);
-                let e = if egoal < 99.0 || edrop < 99.0 || std::env::var("V3_ELOG").is_ok() { ren_exec_best(v, self.stack.w.st_well as i32).map_or(0.0, |b| b.0) } else { 0.0 };
+                let egoal: f32 = v3core::cfg::var("V3_EGOAL").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
+                let edrop: f32 = v3core::cfg::var("V3_EDROP").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
+                let emin: f32 = v3core::cfg::var("V3_EMIN").ok().and_then(|x| x.parse().ok()).unwrap_or(8.0);
+                let e = if egoal < 99.0 || edrop < 99.0 || v3core::cfg::var("V3_ELOG").is_ok() { ren_exec_best(v, self.stack.w.st_well as i32).map_or(0.0, |b| b.0) } else { 0.0 };
                 if e > self.e_max { self.e_max = e; }
-                if std::env::var("V3_ELOG").is_ok() { eprintln!("ELOG n{} fuel {} h {} e {:.2} emax {:.2} inc {}", self.n, p.hf, h, e, self.e_max, me.total_incoming() + me.pending); }
+                if v3core::cfg::var("V3_ELOG").is_ok() { eprintln!("ELOG n{} fuel {} h {} e {:.2} emax {:.2} inc {}", self.n, p.hf, h, e, self.e_max, me.total_incoming() + me.pending); }
                 let reason = if abort_ren { 10 } else if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
                     else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
@@ -389,7 +389,7 @@ pub mod switch {
                         i.stop_f = f.to_vec();
                     }
                     self.mode = Mode::Ren;
-                    if std::env::var("V3_DUMP").is_ok() { eprintln!("STACK END n{} fuel {} well {} seeds {} intrude {} pending {} incoming {}
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK END n{} fuel {} well {} seeds {} intrude {} pending {} incoming {}
 {:?}", self.n, p.hf, p.s, p.seeds, p.intrude, me.pending, me.total_incoming(), me.board); }
                 } else {
                     i.stack_pieces += 1; self.sp += 1;
@@ -404,30 +404,30 @@ pub mod switch {
                 // REN executor: runs while the REN continues; gives up if it has not started within 6 pieces
                 if me.ren >= 0 { self.ren_started = true; }
                 // REN broke but the well still holds fuel: start again (the executor may rebuild a seed first)
-                let max_restarts: u32 = std::env::var("V3_RESTARTS").ok().and_then(|x| x.parse().ok()).unwrap_or(3);
+                let max_restarts: u32 = v3core::cfg::var("V3_RESTARTS").ok().and_then(|x| x.parse().ok()).unwrap_or(3);
                 if self.ren_started && me.ren < 0 && self.restarts < max_restarts
                     && plan_floor(&me.board, 4, Some(self.stack.w.st_well as i32)).hf >= 3 {
                     self.restarts += 1; self.ren_started = false; self.ren_wait = 0;
-                    if std::env::var("V3_DUMP").is_ok() { eprintln!("REN RESTART n{}", self.n); }
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("REN RESTART n{}", self.n); }
                 }
                 if (self.ren_started && me.ren < 0) || (!self.ren_started && self.ren_wait >= 6) {
                     self.mode = Mode::Done;
-                    if std::env::var("V3_RETRIG").is_ok() {
+                    if v3core::cfg::var("V3_RETRIG").is_ok() {
                         // back to normal play; the trigger may start another REN later
                         self.mode = Mode::Normal; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0;
                         self.last_end = self.n.max(1);
                     }
-                    if std::env::var("V3_RENLOG").is_ok() { eprintln!("RENLOG g{} n{} well {} fuel {} maxren {} ofc {:.1}", self.gseed, self.n, self.stack.w.st_well, self.fuel0, self.rmax, self.info.lock().unwrap().ofc); }
-                    if std::env::var("V3_DUMP").is_ok() { eprintln!("REN END n{} pieces-in-ren {} pending {} incoming {} cur {:?} q {:?} hold {:?}
+                    if v3core::cfg::var("V3_RENLOG").is_ok() { eprintln!("RENLOG g{} n{} well {} fuel {} maxren {} ofc {:.1}", self.gseed, self.n, self.stack.w.st_well, self.fuel0, self.rmax, self.info.lock().unwrap().ofc); }
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("REN END n{} pieces-in-ren {} pending {} incoming {} cur {:?} q {:?} hold {:?}
 {:?}", self.n, self.ren_wait, me.pending, me.total_incoming(), me.current, &me.queue, me.hold, me.board); }
                 }
                 else {
                     self.ren_wait += 1;
-                    if std::env::var("V3_DUMP").is_ok() { eprintln!("  ren-mode n{} ren {} cur {:?} q {:?} hold {:?} pend {}", self.n, me.ren, me.current, &me.queue, me.hold, me.pending); }
-                    if std::env::var("V3_REXEC").map_or(true, |x| x != "0") {
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("  ren-mode n{} ren {} cur {:?} q {:?} hold {:?} pend {}", self.n, me.ren, me.current, &me.queue, me.hold, me.pending); }
+                    if v3core::cfg::var("V3_REXEC").map_or(true, |x| x != "0") {
                         // V3_REND: once the REN has started and the best clear expects fewer than V3_REND further clears
                         // (the REN is about to end anyway), or no clear exists, let normal play pick the move (terrain first)
-                        let rend: Option<f32> = std::env::var("V3_REND").ok().and_then(|x| x.parse().ok());
+                        let rend: Option<f32> = v3core::cfg::var("V3_REND").ok().and_then(|x| x.parse().ok());
                         match ren_exec_best(v, self.stack.w.st_well as i32) {
                             Some((val, m)) => {
                                 if let (Some(th), true) = (rend, me.ren >= 0) { if val - 1.0 < th { return self.normal.choose(v); } }
@@ -451,7 +451,7 @@ pub mod switch {
     /// `ren_exec` with its value: expected REN length (clears) if the REN is started from this position now.
     pub fn ren_exec_best(v: &View, well: i32) -> Option<(f32, Move)> {
         let me = v.me;
-        let e = |k: &str| std::env::var(k).ok();
+        let e = |k: &str| v3core::cfg::var(k).ok();
         let samples: usize = e("V3_RSAMP").and_then(|x| x.parse().ok()).unwrap_or(12);
         let delay: f32 = e("V3_RSEED_COST").and_then(|x| x.parse().ok()).unwrap_or(0.3);
         let seed_ok = e("V3_RSEED").map_or(true, |x| x != "0");
@@ -473,7 +473,7 @@ pub mod switch {
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
     pub fn renner(base: &CcStyleBot) -> CcStyleBot {
         let mut r = CcStyleBot::new(base.nodes);
-        let e = |k: &str, d: i32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
+        let e = |k: &str, d: i32| v3core::cfg::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
         r.w = base.w.clone(); r.w.valley = 0; r.w.wcol = 0; r.w.combo_garbage = e("V3_RCOMBO", 500); r.w.ren_root = e("V3_RREN", 60); r.w.ren_k = e("V3_RK", 5) as u8; r.w.tall_ok = true; r.label = "renner".into();
         r
     }

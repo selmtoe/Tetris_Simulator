@@ -123,7 +123,7 @@ pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces
 /// `reseed = Some((t, s))`: at time t both players' future pieces (after the visible queue and the rest of the
 /// current bag) and the garbage holes are redrawn from seed s (many futures from one position).
 pub struct MatchConfig { pub preview: usize, pub time_cap_ms: u32, pub seed: u64, pub start: Option<Board>, pub reseed: Option<(u32, u64)> }
-impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: std::env::var("V3_TIMECAP").ok().and_then(|x| x.parse().ok()).unwrap_or(180_000), seed: 1, start: None, reseed: None } } }
+impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: crate::cfg::var("V3_TIMECAP").ok().and_then(|x| x.parse().ok()).unwrap_or(180_000), seed: 1, start: None, reseed: None } } }
 
 /// Applies a chosen move to player `p` at time t. Returns (clear info, lock time).
 pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, u32) {
@@ -139,7 +139,7 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
     let pl = mv.pl;
     // lock out (PPT): a piece that locks with every cell at row 21 or above (y >= 20) ends the game
     if crate::rules::lock_out(&pl) {
-        if std::env::var("V3_DEATH").is_ok() { eprintln!("DEATH lock out {:?}", pl); }
+        if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH lock out {:?}", pl); }
         st.alive = false;
     }
     let lines = st.board.place(pl.piece, pl.rot, pl.x as i32, pl.y as i32);
@@ -180,14 +180,14 @@ pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult
                     }
                 }
                 if movegen::spawn(&ps[i].board, ps[i].current).is_none() {
-                    if std::env::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} spawn blocked t{t} piece {:?}
+                    if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} spawn blocked t{t} piece {:?}
 {:?}", ps[i].current, ps[i].board); }
                     ps[i].alive = false; continue;
                 }
                 let (a, b) = if i == 0 { let (x, y) = ps.split_at(1); (&x[0], &y[0]) } else { let (x, y) = ps.split_at(1); (&y[0], &x[0]) };
                 let mv = bots[i].choose(&View { me: a, opp: b, now: t });
                 match mv { Some(m) => planned[i] = Some((t + m.time_ms, m)), None => {
-                    if std::env::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} no move t{t}
+                    if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} no move t{t}
 {:?}", ps[i].board); }
                     ps[i].alive = false } }
             }
