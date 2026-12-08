@@ -332,6 +332,27 @@ pub mod switch {
             if self.mode == Mode::Stack {
                 let p = plan_floor(&me.board, 4, Some(self.stack.w.st_well as i32));
                 let h = me.board.height_max() as i32 + me.pending as i32;
+                // V3_SABORT=x: every 2 stacked pieces, forecast the opponent's attack over the rest of the stack
+                // (V3_OSIM_K minus pieces stacked, at least 4); with the garbage already on its way, if it is above x
+                // the stack is abandoned: start the REN now if at least V3_SABORT_FUEL rows stand, else back to normal play
+                let mut abort_ren = false;
+                if let Some(ab) = std::env::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
+                    if self.sp >= 2 && self.sp % 2 == 0 {
+                        let k: f32 = std::env::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
+                        let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
+                        let ko = ((k - self.sp as f32).max(4.0) * avg(me) / avg(v.opp).max(1.0)).round().clamp(4.0, 40.0) as usize;
+                        let smp: usize = std::env::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+                        let threat = opp_forecast(v, ko, smp, v.now as u64 ^ 0xab07) + (me.total_incoming() + me.pending) as f32;
+                        if threat > ab {
+                            let fmin: i32 = std::env::var("V3_SABORT_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
+                            if std::env::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} sp {} fuel {} threat {:.1} -> {}", self.n, self.sp, p.hf, threat, if p.hf >= fmin { "ren" } else { "normal" }); }
+                            if p.hf >= fmin { abort_ren = true; } else {
+                                self.mode = Mode::Normal; self.last_end = self.n.max(1);
+                                return self.normal.choose(v);
+                            }
+                        }
+                    }
+                }
                 let mut i = self.info.lock().unwrap();
                 let stop_inc: u32 = std::env::var("V3_STOP_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
                 let floor_max: i32 = std::env::var("V3_FLOORMAX").ok().and_then(|x| x.parse().ok()).unwrap_or(99);
@@ -343,7 +364,7 @@ pub mod switch {
                 let e = if egoal < 99.0 || edrop < 99.0 || std::env::var("V3_ELOG").is_ok() { ren_exec_best(v, self.stack.w.st_well as i32).map_or(0.0, |b| b.0) } else { 0.0 };
                 if e > self.e_max { self.e_max = e; }
                 if std::env::var("V3_ELOG").is_ok() { eprintln!("ELOG n{} fuel {} h {} e {:.2} emax {:.2} inc {}", self.n, p.hf, h, e, self.e_max, me.total_incoming() + me.pending); }
-                let reason = if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
+                let reason = if abort_ren { 10 } else if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
                     else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
                     else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
