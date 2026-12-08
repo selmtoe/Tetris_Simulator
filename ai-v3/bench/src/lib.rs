@@ -176,12 +176,12 @@ pub mod switch {
     }
     pub struct Switch {
         pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
-        pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>,
+        pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
         fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; }
-        fn seed_game(&mut self, s: u64) { self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); }
+        fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); }
         fn choose(&mut self, v: &View) -> Option<Move> {
             let m = self.choose_inner(v);
             let code = match self.mode { Mode::Normal => 0, Mode::Stack => 1, Mode::Ren => 2, Mode::Done => 3 };
@@ -297,7 +297,7 @@ pub mod switch {
                     else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
                     else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
                 if reason != 0 {
-                    i.fuel_reached = p.hf; i.stack_end_t = v.now; i.stop_reason = reason;
+                    i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = reason;
                     {
                         let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
                         let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
@@ -318,6 +318,7 @@ pub mod switch {
                 }
             }
             if self.mode == Mode::Ren {
+                if me.ren > self.rmax { self.rmax = me.ren; }
                 // REN executor: runs while the REN continues; gives up if it has not started within 6 pieces
                 if me.ren >= 0 { self.ren_started = true; }
                 // REN broke but the well still holds fuel: start again (the executor may rebuild a seed first)
@@ -334,6 +335,7 @@ pub mod switch {
                         self.mode = Mode::Normal; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0;
                         self.last_end = self.n.max(1);
                     }
+                    if std::env::var("V3_RENLOG").is_ok() { eprintln!("RENLOG g{} n{} well {} fuel {} maxren {}", self.gseed, self.n, self.stack.w.st_well, self.fuel0, self.rmax); }
                     if std::env::var("V3_DUMP").is_ok() { eprintln!("REN END n{} pieces-in-ren {} pending {} incoming {} cur {:?} q {:?} hold {:?}
 {:?}", self.n, self.ren_wait, me.pending, me.total_incoming(), me.current, &me.queue, me.hold, me.board); }
                 }
@@ -383,7 +385,7 @@ pub mod switch {
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h,
-                  mode: Mode::Normal, n: 0, info: info.clone() }, info)
+                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, info: info.clone() }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
