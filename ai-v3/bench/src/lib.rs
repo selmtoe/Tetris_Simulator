@@ -336,6 +336,16 @@ pub mod switch {
                 // (V3_OSIM_K minus pieces stacked, at least 4); with the garbage already on its way, if it is above x
                 // the stack is abandoned: start the REN now if at least V3_SABORT_FUEL rows stand, else back to normal play
                 let mut abort_ren = false;
+                // V3_DEADMAX=k: the stack is broken when more than k rows stand above the fuel block (rows whose sides
+                // are not full: a side column left empty, holes) -> give up the REN plan and play normally
+                if let Some(dk) = std::env::var("V3_DEADMAX").ok().and_then(|x| x.parse::<i32>().ok()) {
+                    let dead = me.board.height_max() as i32 - p.ftop;
+                    if dead > dk {
+                        if std::env::var("V3_DUMP").is_ok() { eprintln!("STACK BROKEN n{} sp {} fuel {} dead {} -> normal", self.n, self.sp, p.hf, dead); }
+                        self.mode = Mode::Normal; self.last_end = self.n.max(1);
+                        return self.normal.choose(v);
+                    }
+                }
                 if let Some(ab) = std::env::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
                     if self.sp >= 2 && self.sp % 2 == 0 {
                         let k: f32 = std::env::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
