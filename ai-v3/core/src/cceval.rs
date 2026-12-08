@@ -35,6 +35,8 @@ pub struct StdW {
     pub st_holefloor: bool,
     // stacker: per row of height difference between the two sides of a centre well
     pub st_balance: i32,
+    /// normal play: per standing fuel row of the best centre 4-wide well (capped at valley_cap)
+    pub valley: i32, pub valley_cap: i32,
 }
 
 impl Default for StdW {
@@ -46,7 +48,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false, st_balance: 0 }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false, st_balance: 0, valley: 0, valley_cap: 8 }
     }
 }
 
@@ -343,6 +345,11 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
                 }
             } else if p.seeds % 4 == 3 { v += w.st_seed3; }
         }
+    }
+    if w.valley != 0 {
+        // normal play: fuel already standing for a centre 4-wide well (sides full, well empty), so a REN can start any time
+        let hf = (2..=4).map(|s| crate::features::plan_floor(b0, 4, Some(s)).hf).max().unwrap_or(0);
+        v += w.valley * hf.min(w.valley_cap);
     }
     v
 }
