@@ -176,11 +176,11 @@ pub mod switch {
     }
     pub struct Switch {
         pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
-        pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32,
+        pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32, pub sp: u32,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
-        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; }
+        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; }
         fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); }
         fn choose(&mut self, v: &View) -> Option<Move> {
             let m = self.choose_inner(v);
@@ -253,7 +253,7 @@ pub mod switch {
                 features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
                 let mut i = self.info.lock().unwrap();
                 if self.at.map_or(true, |a| a == self.n) { i.t = v.now; i.f = f.to_vec(); }
-                self.mode = Mode::Stack;
+                self.mode = Mode::Stack; self.sp = 0;
                 self.stack.w.st_well = match std::env::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
                     Some(w) => w,
                     None => {
@@ -292,7 +292,7 @@ pub mod switch {
                 let e = if egoal < 99.0 || edrop < 99.0 || std::env::var("V3_ELOG").is_ok() { ren_exec_best(v, self.stack.w.st_well as i32).map_or(0.0, |b| b.0) } else { 0.0 };
                 if e > self.e_max { self.e_max = e; }
                 if std::env::var("V3_ELOG").is_ok() { eprintln!("ELOG n{} fuel {} h {} e {:.2} emax {:.2} inc {}", self.n, p.hf, h, e, self.e_max, me.total_incoming() + me.pending); }
-                let reason = if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if i.stack_pieces >= self.max_pieces { 3 }
+                let reason = if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
                     else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
                     else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
@@ -310,7 +310,7 @@ pub mod switch {
                     if std::env::var("V3_DUMP").is_ok() { eprintln!("STACK END n{} fuel {} well {} seeds {} intrude {} pending {} incoming {}
 {:?}", self.n, p.hf, p.s, p.seeds, p.intrude, me.pending, me.total_incoming(), me.board); }
                 } else {
-                    i.stack_pieces += 1;
+                    i.stack_pieces += 1; self.sp += 1;
                     drop(i);
                     let m = self.stack.choose(v);
                     // keep the normal bot's per-move seed stream in step is not needed after the branch
@@ -385,7 +385,7 @@ pub mod switch {
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h,
-                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, info: info.clone() }, info)
+                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, info: info.clone() }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
