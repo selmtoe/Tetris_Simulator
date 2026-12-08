@@ -193,7 +193,9 @@ pub mod switch {
         fn choose_inner(&mut self, v: &View) -> Option<Move> {
             let me = v.me;
             // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision
-            let trig = self.mode == Mode::Normal && std::env::var("V3_TRIG").ok().and_then(|x| x.parse::<i32>().ok()).map_or(false, |thr| {
+            let skip_g: Option<u32> = std::env::var("V3_ATSKIP").ok().and_then(|x| x.parse().ok());
+            let skipping = matches!((skip_g, self.at), (Some(g), Some(a)) if self.n >= a && self.n < a + g);
+            let trig = self.mode == Mode::Normal && !skipping && std::env::var("V3_TRIG").ok().and_then(|x| x.parse::<i32>().ok()).map_or(false, |thr| {
                 let min_n: u32 = std::env::var("V3_TRIG_MIN").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
                 let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 let gap: u32 = std::env::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
@@ -228,14 +230,24 @@ pub mod switch {
                     }
                 }
             }
-            if self.mode == Mode::Normal && (self.at == Some(self.n) || trig) {
+            // V3_CANDRULE: record the rule-trigger moments as candidates (decision: take this rule moment or skip it)
+            if self.mode == Mode::Normal && trig && std::env::var("V3_CANDRULE").is_ok() { self.info.lock().unwrap().cand.push((self.n, v.now)); }
+            if skipping && self.at == Some(self.n) {
+                let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
+                let mut f = [0f32; NF];
+                let bag = v3core::ccsearch::root_from_view(v).bag;
+                features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+                let mut i = self.info.lock().unwrap(); i.t = v.now; i.f = f.to_vec();
+            }
+            if self.mode == Mode::Normal && ((self.at == Some(self.n) && skip_g.is_none()) || trig) {
                 let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
                 let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
                 let mut f = [0f32; NF];
                 let bag = v3core::ccsearch::root_from_view(v).bag;
                 features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
                 let mut i = self.info.lock().unwrap();
-                i.t = v.now; i.f = f.to_vec();
+                if self.at.map_or(true, |a| a == self.n) { i.t = v.now; i.f = f.to_vec(); }
                 self.mode = Mode::Stack;
                 self.stack.w.st_well = match std::env::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
                     Some(w) => w,
