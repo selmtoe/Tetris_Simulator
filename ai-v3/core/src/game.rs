@@ -123,7 +123,7 @@ pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces
 /// `reseed = Some((t, s))`: at time t both players' future pieces (after the visible queue and the rest of the
 /// current bag) and the garbage holes are redrawn from seed s (many futures from one position).
 pub struct MatchConfig { pub preview: usize, pub time_cap_ms: u32, pub seed: u64, pub start: Option<Board>, pub reseed: Option<(u32, u64)> }
-impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: 180_000, seed: 1, start: None, reseed: None } } }
+impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, time_cap_ms: std::env::var("V3_TIMECAP").ok().and_then(|x| x.parse().ok()).unwrap_or(180_000), seed: 1, start: None, reseed: None } } }
 
 /// Applies a chosen move to player `p` at time t. Returns (clear info, lock time).
 pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, u32) {
