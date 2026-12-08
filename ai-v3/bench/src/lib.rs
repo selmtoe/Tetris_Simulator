@@ -330,7 +330,16 @@ pub mod switch {
                     self.ren_wait += 1;
                     if std::env::var("V3_DUMP").is_ok() { eprintln!("  ren-mode n{} ren {} cur {:?} q {:?} hold {:?} pend {}", self.n, me.ren, me.current, &me.queue, me.hold, me.pending); }
                     if std::env::var("V3_REXEC").map_or(true, |x| x != "0") {
-                        if let Some(m) = ren_exec(v, self.stack.w.st_well as i32) { return Some(m); }
+                        // V3_REND: once the REN has started and the best clear expects fewer than V3_REND further clears
+                        // (the REN is about to end anyway), or no clear exists, let normal play pick the move (terrain first)
+                        let rend: Option<f32> = std::env::var("V3_REND").ok().and_then(|x| x.parse().ok());
+                        match ren_exec_best(v, self.stack.w.st_well as i32) {
+                            Some((val, m)) => {
+                                if let (Some(th), true) = (rend, me.ren >= 0) { if val - 1.0 < th { return self.normal.choose(v); } }
+                                return Some(m);
+                            }
+                            None => if rend.is_some() && me.ren >= 0 { return self.normal.choose(v); }
+                        }
                     }
                     return self.renner.choose(v);
                 }
