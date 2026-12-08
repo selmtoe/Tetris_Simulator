@@ -221,6 +221,9 @@ pub mod switch {
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
+        /// A fork gets its own BranchInfo (a copy of the current one).
+        fn box_clone(&self) -> Box<dyn Bot> { Box::new(self.fork()) }
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
         fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; }
         fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); }
         fn choose(&mut self, v: &View) -> Option<Move> {
@@ -231,6 +234,12 @@ pub mod switch {
         }
     }
     impl Switch {
+        pub fn fork(&self) -> Switch {
+            Switch { normal: self.normal.box_clone(), stack: self.stack.clone(), renner: self.renner.clone(), ren_started: self.ren_started, ren_wait: self.ren_wait,
+                     restarts: self.restarts, e_max: self.e_max, last_end: self.last_end, force_stop: self.force_stop, at: self.at, target: self.target,
+                     max_pieces: self.max_pieces, max_h: self.max_h, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
+                     gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone() }
+        }
         fn choose_inner(&mut self, v: &View) -> Option<Move> {
             let me = v.me;
             // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision

@@ -14,8 +14,37 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use bench::make_bot;
-use bench::switch::{make_switch, BranchInfo};
-use v3core::game::{run_match, Bot, MatchConfig, MatchResult};
+use bench::switch::{make_switch, BranchInfo, Switch};
+use v3core::game::{match_run, match_start, run_match, Bot, MatchConfig, MatchState, MatchResult};
+
+/// The game with `force` played up to (not including) the first move asked at time >= t: bots + state, to fork from.
+fn prefix(me: &str, opp: &str, k: i32, seed: u64, force: &[u32], side: usize, max_h: i32, t: u32) -> ([Box<dyn Bot>; 2], MatchState) {
+    let (mut sw, _) = make_switch(me, k, 99, None, max_h);
+    sw.force = force.to_vec();
+    let o = make_bot(opp);
+    let mut bots: [Box<dyn Bot>; 2] = if side == 0 { [Box::new(sw), o] } else { [o, Box::new(sw)] };
+    let cfg = MatchConfig { seed, ..Default::default() };
+    let mut st = match_start(&mut bots, &cfg);
+    let r = match_run(&mut bots, &cfg, &mut st, Some(t));
+    assert!(r.is_none(), "game ended before the candidate moment");
+    (bots, st)
+}
+/// One future from the prefix: our switch also forced at `fs`, pieces redrawn from time `reseed.0`, cap ms.
+fn branch(pre: &([Box<dyn Bot>; 2], MatchState), seed: u64, fs: &[u32], side: usize, reseed: (u32, u64), cap: u32) -> (MatchResult, BranchInfo) {
+    let mut bots: [Box<dyn Bot>; 2] = [pre.0[0].box_clone(), pre.0[1].box_clone()];
+    let info = {
+        let sw = bots[side].as_any_mut().and_then(|a| a.downcast_mut::<Switch>()).expect("switch");
+        sw.force = fs.to_vec();
+        sw.info.clone()
+    };
+    let mut st = pre.1.clone();
+    st.reseed = Some(reseed);
+    let mut cfg = MatchConfig { seed, ..Default::default() };
+    cfg.time_cap_ms = cfg.time_cap_ms.min(cap);
+    let r = match_run(&mut bots, &cfg, &mut st, None).unwrap();
+    let i = info.lock().unwrap().clone();
+    (r, i)
+}
 
 fn play(me: &str, opp: &str, k: i32, seed: u64, force: &[u32], side: usize, reseed: Option<(u32, u64)>, max_h: i32, cap: Option<u32>) -> (MatchResult, BranchInfo) {
     let (mut sw, info) = make_switch(me, k, 99, None, max_h);
@@ -44,6 +73,8 @@ fn main() {
     // V3_OMARGIN: stack only if wins - losses >= this (default 1); V3_OSHORT: also count results within this many ms (default 60000)
     let margin: i32 = v3core::cfg::var("V3_OMARGIN").ok().and_then(|x| x.parse().ok()).unwrap_or(1);
     let short: u32 = v3core::cfg::var("V3_OSHORT").ok().and_then(|x| x.parse().ok()).unwrap_or(60_000);
+    // V3_OCHECK: also replay every future from the start and assert the fork gives the same game
+    let check = v3core::cfg::var("V3_OCHECK").is_ok();
     let max_h: i32 = v3core::cfg::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
     let rows = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[9]).unwrap()));
     let games = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[10]).unwrap()));
@@ -80,9 +111,17 @@ fn main() {
                 let (mut mr, mut fu, mut sdf) = (0f32, 0f32, 0f32);
                 let mut feats: Vec<f32> = Vec::new();
                 let mut fs = force.clone(); fs.push(n);
+                // play the game once up to the candidate moment, then fork every future from there
+                let pre = prefix(&me, &opp, k, seed, &force, side, max_h, t);
                 for f in 0..futures {
-                    let rs = Some((t + 1, seed.wrapping_mul(1_000_003) ^ (n as u64) << 20 ^ f));
-                    let (rr, ri) = play(&me, &opp, k, seed, &fs, side, rs, max_h, Some(t + win));
+                    let rs = (t + 1, seed.wrapping_mul(1_000_003) ^ (n as u64) << 20 ^ f);
+                    let (rr, ri) = branch(&pre, seed, &fs, side, rs, t + win);
+                    if check {
+                        let (ro, _) = play(&me, &opp, k, seed, &fs, side, Some(rs), max_h, Some(t + win));
+                        assert!(ro.winner == rr.winner && ro.time_ms == rr.time_ms && ro.sent == rr.sent && ro.pieces == rr.pieces,
+                            "fork differs from replay: seed{seed} n{n} f{f} fork {:?}/{}/{:?} replay {:?}/{}/{:?}", rr.winner, rr.time_ms, rr.sent, ro.winner, ro.time_ms, ro.sent);
+                        eprintln!("CHECK ok seed{seed} n{n} f{f}");
+                    }
                     match outcome(&rr, side) { 1 => sw += 1, -1 => sl += 1, _ => sd += 1 }
                     if rr.time_ms <= t + short { match outcome(&rr, side) { 1 => w2 += 1, -1 => l2 += 1, _ => {} } }
                     mr += rr.max_ren[side] as f32; fu += ri.fuel_reached as f32; sdf += sdiff(&rr, side) as f32;

@@ -514,6 +514,7 @@ pub fn rerank_ren(cands: &mut Vec<(Move, i32, i32, i32, Board)>, root: &SB, wr: 
     for (i, c) in top.into_iter().enumerate() { cands[i] = c; }
 }
 
+#[derive(Clone)]
 pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label: String, pub mlp: Option<std::sync::Arc<crate::nn::Mlp>>, pub nn_scale: f32 }
 
 impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0 } } }
@@ -533,6 +534,7 @@ pub fn root_from_view(v: &View) -> SB {
 }
 
 impl Bot for CcStyleBot {
+    fn box_clone(&self) -> Box<dyn Bot> { Box::new(self.clone()) }
     fn name(&self) -> String { self.label.clone() }
     fn seed_game(&mut self, seed: u64) { self.seed = seed; }
     fn choose(&mut self, v: &View) -> Option<Move> {

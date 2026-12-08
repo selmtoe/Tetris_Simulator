@@ -114,6 +114,10 @@ pub trait Bot: Send {
     fn reset(&mut self) {}
     /// Per-game seed so that repeated runs give the same games (side = 0 or 1).
     fn seed_game(&mut self, _seed: u64) {}
+    /// A copy of this bot in its current state (for forking a match mid-game). Bots that cannot be copied panic.
+    fn box_clone(&self) -> Box<dyn Bot> { panic!("{} cannot be cloned", self.name()) }
+    /// Downcast hook (e.g. to reach a forked bot's settings).
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { None }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,25 +162,39 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
     (info, t_lock)
 }
 
+/// Everything a running match holds besides the bots (clone it together with the bots to fork the game).
+#[derive(Clone)]
+pub struct MatchState { pub ps: [PlayerState; 2], pub rng: Rng, pub planned: [Option<(u32, Move)>; 2], pub rise_at: [Option<u32>; 2], pub reseed: Option<(u32, u64)> }
+
 pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult {
+    let mut st = match_start(bots, cfg);
+    match match_run(bots, cfg, &mut st, None) { Some(r) => r, None => unreachable!() }
+}
+
+/// New match state; resets and seeds the bots.
+pub fn match_start(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchState {
     let mut ps = [PlayerState::new(cfg.seed, cfg.preview), PlayerState::new(cfg.seed, cfg.preview)];
     if let Some(b) = cfg.start { for p in ps.iter_mut() { p.board = b; } }
-    let mut rng = Rng::new(cfg.seed ^ 0xABCDEF);
+    let rng = Rng::new(cfg.seed ^ 0xABCDEF);
     for (i, b) in bots.iter_mut().enumerate() { b.reset(); b.seed_game(cfg.seed.wrapping_mul(2654435761).wrapping_add(i as u64 * 7919)); }
-    // Each player's planned lock: (lock time, move, rise time if clearing)
-    let mut planned: [Option<(u32, Move)>; 2] = [None, None];
-    let mut rise_at: [Option<u32>; 2] = [None, None];
-    let mut reseed = cfg.reseed;
+    MatchState { ps, rng, planned: [None, None], rise_at: [None, None], reseed: cfg.reseed }
+}
+
+/// Plays the match on. With `pause = Some(t)` it stops (returns None) right before any bot is asked for a move at
+/// time >= t; the state and bots can then be cloned and each copy continued (same result as an unbroken run).
+pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchState, pause: Option<u32>) -> Option<MatchResult> {
+    let MatchState { ps, rng, planned, rise_at, reseed } = s;
     loop {
         // plan moves for players who are ready and have nothing planned
         for i in 0..2 {
             if planned[i].is_none() && rise_at[i].is_none() && ps[i].alive {
                 let t = ps[i].ready_at;
-                if let Some((rt, rs)) = reseed {
+                if pause.map_or(false, |p| t >= p) { return None; }
+                if let Some((rt, rs)) = *reseed {
                     if t >= rt {
                         for p in ps.iter_mut() { p.bag.rng = Rng::new(rs ^ 0x9E37_79B9); } // same future for both players
-                        rng = Rng::new(rs ^ 0x5EED_6A5B);
-                        reseed = None;
+                        *rng = Rng::new(rs ^ 0x5EED_6A5B);
+                        *reseed = None;
                     }
                 }
                 if movegen::spawn(&ps[i].board, ps[i].current).is_none() {
@@ -204,7 +222,7 @@ pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult
         for i in 0..2 {
             if rise_at[i] == Some(t_next) {
                 ps[i].confirm(t_next);
-                ps[i].rise(&mut rng);
+                ps[i].rise(rng);
                 rise_at[i] = None;
                 ps[i].ready_at = t_next;
             }
@@ -223,7 +241,7 @@ pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult
                     planned[i] = None;
                     locked[i] = true;
                     if info.lines > 0 { rise_at[i] = Some(t_next + LINE_CLEAR_MS); }
-                    else { st.rise(&mut rng); st.ready_at = t_next; }
+                    else { st.rise(rng); st.ready_at = t_next; }
                 }
             }
         }
@@ -235,7 +253,7 @@ pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult
     }
     let t_end = (0..2).map(|i| planned[i].map(|p| p.0).unwrap_or(ps[i].ready_at)).min().unwrap_or(0);
     let winner = match (ps[0].alive, ps[1].alive) { (true, false) => Some(0), (false, true) => Some(1), _ => None };
-    MatchResult { winner, time_ms: t_end.min(cfg.time_cap_ms), pieces: [ps[0].pieces, ps[1].pieces],
+    Some(MatchResult { winner, time_ms: t_end.min(cfg.time_cap_ms), pieces: [ps[0].pieces, ps[1].pieces],
                   sent: [ps[0].sent, ps[1].sent], received: [ps[0].received, ps[1].received], attack: [ps[0].attack_total, ps[1].attack_total],
-                  max_ren: [ps[0].max_ren, ps[1].max_ren], tspins: [ps[0].tspins, ps[1].tspins], tetrises: [ps[0].tetrises, ps[1].tetrises], ren_hist: [ps[0].ren_hist, ps[1].ren_hist] }
+                  max_ren: [ps[0].max_ren, ps[1].max_ren], tspins: [ps[0].tspins, ps[1].tspins], tetrises: [ps[0].tetrises, ps[1].tetrises], ren_hist: [ps[0].ren_hist, ps[1].ren_hist] })
 }
