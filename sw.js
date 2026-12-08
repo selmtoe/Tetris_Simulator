@@ -1,10 +1,10 @@
-const CACHE_NAME = 'tetris-simulator-v48-input-fixes-hole-rule';
+const CACHE_NAME = 'tetris-simulator-v49-integer-ai';
 const APP_SHELL = [
   './index.html',
   './styles/simulator.css?v=app-v20',
   './simulator/app/virtual-controller.js?v=app-v21',
-  './simulator/app/runtime-config.js?v=app-v21',
-  './simulator/app/player-engine.js?v=app-v28',
+  './simulator/app/runtime-config.js?v=app-v22',
+  './simulator/app/player-engine.js?v=app-v29',
   './simulator/app/pc-finder.js?v=app-v5',
   './simulator/app/editor.js?v=app-v21',
   './simulator/app/settings.js?v=app-v20',
@@ -17,6 +17,9 @@ const APP_SHELL = [
   './simulator/workers/cold-clear-wasm-worker.js?v=search-draws-v4',
   './simulator/workers/cold-clear-wasm.js?v=search-draws-v4',
   './simulator/workers/cold-clear.wasm?v=search-draws-v4',
+  './simulator/workers/v3ai-worker.js?v=integer-ai-1',
+  './simulator/workers/v3ai-wasm.js?v=integer-ai-1',
+  './simulator/workers/v3ai.wasm?v=integer-ai-1',
   './simulator/workers/cold-clear-worker.js',
   './simulator/workers/cold-clear-core.js',
   './simulator/workers/pc-finder-worker.js?v=app-v5',

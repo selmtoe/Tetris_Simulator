@@ -22,6 +22,13 @@ const AI_MODEL_CATALOG = Object.freeze({
         shortName: 'Cold Clear',
         description: 'Cold Clear Standard'
     }),
+    'integer-ai': Object.freeze({
+        id: 'integer-ai',
+        name: 'Integer AI',
+        shortName: 'Integer AI',
+        description: '自作エンジン（ai-v3）のDAG探索。自己対局で学習した重み。',
+        workerUrl: './simulator/workers/v3ai-worker.js?v=integer-ai-1'
+    }),
     'ga-v1': Object.freeze({
         id: 'ga-v1',
         name: 'GA v1（相手盤面・対戦用）',

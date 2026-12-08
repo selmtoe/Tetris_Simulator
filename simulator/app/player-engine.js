@@ -13,7 +13,10 @@ class Player {
         this.aiSearchInitialized = false;
         
         if (this.isAi) {
-            this.aiWorker = new Worker(this.aiModel === 'ga-v1'
+            const aiWorkerUrl = AI_MODEL_CATALOG[this.aiModel]?.workerUrl;
+            this.aiWorker = new Worker(aiWorkerUrl
+                ? aiWorkerUrl
+                : this.aiModel === 'ga-v1'
                 ? './simulator/workers/ga-worker.js?v=ga-v1-pages'
                 : './simulator/workers/cold-clear-wasm-worker.js?v=search-draws-v4');
 
