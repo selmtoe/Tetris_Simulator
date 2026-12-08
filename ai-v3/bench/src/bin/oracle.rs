@@ -6,7 +6,8 @@
 //! stack there (well chosen by the bot, V3_WCHOOSE) and once not (no REN later either: same continuation).
 //! That gives one data row. The game then follows the better choice (wins - losses over the futures; ties: no
 //! REN) and goes on to the next candidate. The final game = what perfect start decisions would reach.
-//! rows: seed,side,n,t,futures,stack_w,stack_l,stack_d,play_w,play_l,play_d,stack_maxren,stack_fuel,stack_sent_diff,play_sent_diff,decided,xf...,features...
+//! rows: seed,side,n,t,futures,stack_w,stack_l,stack_d,stack_maxren,stack_fuel,stack_sent_diff,decided,xf...,features...
+//! The REN branch is played only V3_OWIN ms (default 60000) past the decision; the decision = more wins than losses.
 //! games: seed,side,never_result,never_sent_diff,oracle_result,oracle_sent_diff,decisions,stacks,oracle_time_ms
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,12 +16,14 @@ use bench::make_bot;
 use bench::switch::{make_switch, BranchInfo};
 use v3core::game::{run_match, Bot, MatchConfig, MatchResult};
 
-fn play(me: &str, opp: &str, k: i32, seed: u64, force: &[u32], side: usize, reseed: Option<(u32, u64)>, max_h: i32) -> (MatchResult, BranchInfo) {
+fn play(me: &str, opp: &str, k: i32, seed: u64, force: &[u32], side: usize, reseed: Option<(u32, u64)>, max_h: i32, cap: Option<u32>) -> (MatchResult, BranchInfo) {
     let (mut sw, info) = make_switch(me, k, 99, None, max_h);
     sw.force = force.to_vec();
     let o = make_bot(opp);
     let mut bots: [Box<dyn Bot>; 2] = if side == 0 { [Box::new(sw), o] } else { [o, Box::new(sw)] };
-    let res = run_match(&mut bots, &MatchConfig { seed, reseed, ..Default::default() });
+    let mut cfg = MatchConfig { seed, reseed, ..Default::default() };
+    if let Some(c) = cap { cfg.time_cap_ms = cfg.time_cap_ms.min(c); }
+    let res = run_match(&mut bots, &cfg);
     let i = info.lock().unwrap().clone();
     (res, i)
 }
@@ -35,6 +38,8 @@ fn main() {
     let futures: u64 = a[6].parse().unwrap();
     let threads: usize = a[7].parse().unwrap();
     let max_cands: usize = a[8].parse().unwrap();
+    // V3_OWIN: how long after the decision the REN branch is played (ms)
+    let win: u32 = v3core::cfg::var("V3_OWIN").ok().and_then(|x| x.parse().ok()).unwrap_or(60_000);
     let max_h: i32 = v3core::cfg::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
     let rows = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[9]).unwrap()));
     let games = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[10]).unwrap()));
@@ -52,7 +57,7 @@ fn main() {
             let mut decisions = 0usize;
             let mut never: Option<(i32, i32)> = None;
             loop {
-                let (r, bi) = play(&me, &opp, k, seed, &force, side, None, max_h);
+                let (r, bi) = play(&me, &opp, k, seed, &force, side, None, max_h, None);
                 if never.is_none() { never = Some((outcome(&r, side), sdiff(&r, side))); }
                 let cand = bi.cand.iter().copied().find(|c| last.map_or(true, |l| c.0 > l));
                 let Some((n, t)) = cand.filter(|_| decisions < max_cands) else {
@@ -62,27 +67,27 @@ fn main() {
                     eprintln!("GAME seed{seed} never {nv} oracle {} decisions {decisions} stacks {}", outcome(&r, side), force.len());
                     break;
                 };
-                let (mut sw, mut sl, mut sd, mut pw, mut pl, mut pd) = (0, 0, 0, 0, 0, 0);
-                let (mut mr, mut fu, mut sdf, mut pdf) = (0f32, 0f32, 0f32, 0f32);
+                // only the REN branch: start the stack here, play until `win` ms after the decision; did the REN
+                // win the game, or did we die? (no-REN play mostly survives; draws = neither within the window)
+                let (mut sw, mut sl, mut sd) = (0, 0, 0);
+                let (mut mr, mut fu, mut sdf) = (0f32, 0f32, 0f32);
                 let mut feats: Vec<f32> = Vec::new();
                 let mut fs = force.clone(); fs.push(n);
                 for f in 0..futures {
                     let rs = Some((t + 1, seed.wrapping_mul(1_000_003) ^ (n as u64) << 20 ^ f));
-                    let (rr, ri) = play(&me, &opp, k, seed, &fs, side, rs, max_h);
+                    let (rr, ri) = play(&me, &opp, k, seed, &fs, side, rs, max_h, Some(t + win));
                     match outcome(&rr, side) { 1 => sw += 1, -1 => sl += 1, _ => sd += 1 }
                     mr += rr.max_ren[side] as f32; fu += ri.fuel_reached as f32; sdf += sdiff(&rr, side) as f32;
                     if feats.is_empty() { feats = ri.xf.iter().chain(ri.f.iter()).copied().collect(); }
-                    let (q, _) = play(&me, &opp, k, seed, &force, side, rs, max_h);
-                    match outcome(&q, side) { 1 => pw += 1, -1 => pl += 1, _ => pd += 1 }
-                    pdf += sdiff(&q, side) as f32;
                 }
-                let take = sw - sl > pw - pl;
+                let take = sw > sl;
                 let nf = futures as f32;
                 let fstr: Vec<String> = feats.iter().map(|x| format!("{x:.4}")).collect();
-                let line = format!("{seed},{side},{n},{t},{futures},{sw},{sl},{sd},{pw},{pl},{pd},{:.2},{:.2},{:.2},{:.2},{},{}\n",
-                    mr / nf, fu / nf, sdf / nf, pdf / nf, take as u8, fstr.join(","));
+                let line = format!("{seed},{side},{n},{t},{futures},{sw},{sl},{sd},{:.2},{:.2},{:.2},{},{}
+",
+                    mr / nf, fu / nf, sdf / nf, take as u8, fstr.join(","));
                 rows.lock().unwrap().write_all(line.as_bytes()).unwrap();
-                eprintln!("seed{seed} n{n} stack {sw}-{sl}-{sd} play {pw}-{pl}-{pd} -> {}", if take { "STACK" } else { "no" });
+                eprintln!("seed{seed} n{n} stack {sw}-{sl}-{sd} -> {}", if take { "STACK" } else { "no" });
                 if take { force.push(n); }
                 last = Some(n);
                 decisions += 1;
