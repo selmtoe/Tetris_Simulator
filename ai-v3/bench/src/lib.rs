@@ -160,11 +160,51 @@ pub mod switch {
 
     /// What happened at the branch point (side features) and during stacking.
     #[derive(Clone, Default)]
-    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)> }
+    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)>, pub ofc: f32 }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
     /// ridge model for the start decision: (mean, std, weight, bias), loaded once from V3_TMODEL
+    /// Opponent attack forecast: lines the opponent is expected to send us (after cancelling the garbage we already
+    /// sent them) over its next `k` pieces. The opponent is played forward by a small search (V3_OSIM_SPEC, default
+    /// own2 with the tuned theta) from its real board, hold and preview; unknown pieces come from its 7-bag.
+    /// Mean over `samples` continuations.
+    pub fn opp_forecast(v: &View, k: usize, samples: usize, seed: u64) -> f32 {
+        static W: std::sync::OnceLock<(usize, v3core::cceval::StdW)> = std::sync::OnceLock::new();
+        let (nodes, w) = W.get_or_init(|| {
+            let spec = std::env::var("V3_OSIM_SPEC").unwrap_or("2#theta=runs/tune5/theta_snap_0850.json".into());
+            let b = crate::make_own(&spec); (b.nodes, b.w.clone())
+        }).clone();
+        let ov = View { me: v.opp, opp: v.me, now: v.now };
+        let root = v3core::ccsearch::root_from_view(&ov);
+        let mut rng = v3core::game::Rng::new(seed);
+        let mut tot = 0.0f32;
+        for smp in 0..samples {
+            let mut sb = root.clone();
+            let mut bag = sb.bag;
+            let mut sent = 0u32;
+            for i in 0..k {
+                while sb.queue.len() < 7 {
+                    if bag == 0 { bag = 127; }
+                    let opts: Vec<u8> = (0..7u8).filter(|b| bag >> b & 1 == 1).collect();
+                    let b = opts[(rng.next_u64() % opts.len() as u64) as usize];
+                    bag &= !(1 << b);
+                    sb.queue.push(v3core::piece::Piece::from_index(b as usize));
+                }
+                let mut s = v3core::ccsearch::CcSearch::new(sb.clone(), w.clone(), seed ^ (smp * 977 + i) as u64);
+                let mut fails = 0;
+                while s.node_count() < nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+                let c = s.candidates();
+                let Some(m) = c.first().map(|c| c.0) else { break };
+                let before = sb.inc;
+                let (_, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
+                sent += atk.saturating_sub(before - sb.inc);
+            }
+            tot += sent as f32;
+        }
+        tot / samples.max(1) as f32
+    }
+
     fn tmodel() -> Option<&'static (Vec<f32>, Vec<f32>, Vec<f32>, f32)> {
         static M: std::sync::OnceLock<Option<(Vec<f32>, Vec<f32>, Vec<f32>, f32)>> = std::sync::OnceLock::new();
         M.get_or_init(|| {
@@ -206,6 +246,17 @@ pub mod switch {
                 let valley_ok = |w: i32| match need_hf { Some(k) if self.n >= open_n => v3core::features::plan_floor(&me.board, 4, Some(w)).hf >= k, _ => true };
                 self.n >= min_n && (self.last_end == 0 || self.n >= self.last_end + gap) && me.pending + me.total_incoming() == 0
                     && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr && valley_ok(w))
+                    // V3_OSIM_MAX: start only if the opponent is expected to send at most that many lines while we stack
+                    // (V3_OSIM_K of our pieces, scaled by the two players' recent piece times)
+                    && std::env::var("V3_OSIM_MAX").ok().and_then(|x| x.parse::<f32>().ok()).map_or(true, |mx| {
+                        let k: f32 = std::env::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
+                        let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
+                        let ko = (k * avg(me) / avg(v.opp).max(1.0)).round().clamp(4.0, 40.0) as usize;
+                        let smp: usize = std::env::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+                        let fc = opp_forecast(v, ko, smp, v.now as u64 ^ 0x0ff5);
+                        self.info.lock().unwrap().ofc = fc;
+                        fc <= mx
+                    })
             });
             // model trigger (V3_TMODEL = ridge model from situ_export.py): in the wider set (floor <= V3_TMODEL_FLOOR, incoming <= V3_TMODEL_INC)
             // start stacking when the predicted win gain over normal play is above V3_TMODEL_THR
@@ -335,7 +386,7 @@ pub mod switch {
                         self.mode = Mode::Normal; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0;
                         self.last_end = self.n.max(1);
                     }
-                    if std::env::var("V3_RENLOG").is_ok() { eprintln!("RENLOG g{} n{} well {} fuel {} maxren {}", self.gseed, self.n, self.stack.w.st_well, self.fuel0, self.rmax); }
+                    if std::env::var("V3_RENLOG").is_ok() { eprintln!("RENLOG g{} n{} well {} fuel {} maxren {} ofc {:.1}", self.gseed, self.n, self.stack.w.st_well, self.fuel0, self.rmax, self.info.lock().unwrap().ofc); }
                     if std::env::var("V3_DUMP").is_ok() { eprintln!("REN END n{} pieces-in-ren {} pending {} incoming {} cur {:?} q {:?} hold {:?}
 {:?}", self.n, self.ren_wait, me.pending, me.total_incoming(), me.current, &me.queue, me.hold, me.board); }
                 }
