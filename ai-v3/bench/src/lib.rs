@@ -28,6 +28,7 @@ pub fn make_own(r: &str) -> v3core::ccsearch::CcStyleBot {
 }
 
 pub fn make_bot(spec: &str) -> Box<dyn Bot> {
+    #[cfg(feature = "cc")]
     if let Some(r) = spec.strip_prefix("cc") {
         // ccK or ccK;pc=0 (Cold Clear with its perfect-clear weight overridden)
         let (kpart, rest) = r.split_once(';').unwrap_or((r, ""));

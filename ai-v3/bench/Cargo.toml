@@ -5,4 +5,8 @@ edition = "2021"
 
 [dependencies]
 v3core = { path = "../core" }
-ccbridge = { path = "../ccbridge" }
+ccbridge = { path = "../ccbridge", optional = true }
+
+[features]
+default = ["cc"]
+cc = ["dep:ccbridge"]
