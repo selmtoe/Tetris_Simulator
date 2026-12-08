@@ -193,7 +193,7 @@ pub mod switch {
         fn choose_inner(&mut self, v: &View) -> Option<Move> {
             let me = v.me;
             // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision
-            let trig = self.mode == Mode::Normal && self.at.is_none() && std::env::var("V3_TRIG").ok().and_then(|x| x.parse::<i32>().ok()).map_or(false, |thr| {
+            let trig = self.mode == Mode::Normal && self.at.map_or(true, |a| self.n > a) && std::env::var("V3_TRIG").ok().and_then(|x| x.parse::<i32>().ok()).map_or(false, |thr| {
                 let min_n: u32 = std::env::var("V3_TRIG_MIN").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
                 let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 let gap: u32 = std::env::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
@@ -219,7 +219,7 @@ pub mod switch {
                     s > thr
                 }));
             // candidate moments (V3_CANDTHR): low well floor, nothing incoming; recorded for the start-decision data
-            if self.mode == Mode::Normal {
+            if self.mode == Mode::Normal && !trig {
                 if let Some(thr) = std::env::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
                     let wells: Vec<i32> = std::env::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     let max_inc: u32 = std::env::var("V3_CAND_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
@@ -306,7 +306,7 @@ pub mod switch {
                 }
                 if (self.ren_started && me.ren < 0) || (!self.ren_started && self.ren_wait >= 6) {
                     self.mode = Mode::Done;
-                    if self.at.is_none() && std::env::var("V3_RETRIG").is_ok() {
+                    if std::env::var("V3_RETRIG").is_ok() {
                         // back to normal play; the trigger may start another REN later
                         self.mode = Mode::Normal; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0;
                         self.last_end = self.n.max(1);
