@@ -184,6 +184,19 @@ mod ren_slot_tests {
 }
 
 /// Lowest row whose 4 well cells (columns well..well+4) are all empty (the REN floor).
+/// Soft valley: best window of `w` columns (any position) by the sum over the outside columns of
+/// min(column height - window top, cap) (window top = highest cell in the window). Returns (score, start column).
+pub fn valley_soft(b: &Board, w: i32, cap: i32) -> (i32, i32) {
+    let h = b.heights();
+    let mut best = (i32::MIN, 0);
+    for s in 0..=(10 - w) {
+        let top = (s..s + w).map(|x| h[x as usize]).max().unwrap_or(0);
+        let sc: i32 = (0..10).filter(|&x| x < s || x >= s + w).map(|x| (h[x as usize] - top).clamp(0, cap)).sum();
+        if sc > best.0 { best = (sc, s); }
+    }
+    best
+}
+
 pub fn well_floor(b: &Board, well: i32) -> i32 {
     let m: u16 = 0b1111 << well;
     (0..40).find(|&y| b.rows[y] & m == 0).map_or(40, |y| y as i32)

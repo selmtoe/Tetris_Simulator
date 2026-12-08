@@ -19,7 +19,7 @@ pub fn make_own(r: &str) -> v3core::ccsearch::CcStyleBot {
             let v: i32 = v.parse().unwrap_or(0);
             match k { "st_hf" => b.w.st_hf = v, "st_intrude" => b.w.st_intrude = v, "st_seed3" => b.w.st_seed3 = v,
                       "combo" => b.w.combo_garbage = v, "top_half" => b.w.top_half = v, "height" => b.w.height = v,
-                      "well" => b.w.well_depth = v, "ren" => b.w.ren_root = v, "renk" => b.w.ren_k = v as u8, "nopc" => b.w.no_pc = v != 0, "pc" => b.w.perfect_clear = v, "valley" => b.w.valley = v, "valleycap" => b.w.valley_cap = v, _ => eprintln!("unknown {k}") }
+                      "well" => b.w.well_depth = v, "ren" => b.w.ren_root = v, "renk" => b.w.ren_k = v as u8, "nopc" => b.w.no_pc = v != 0, "pc" => b.w.perfect_clear = v, "valley" => b.w.valley = v, "valleycap" => b.w.valley_cap = v, "wcol" => b.w.wcol = v, "wcolw" => b.w.wcol_w = v, "wcolcap" => b.w.wcol_cap = v, _ => eprintln!("unknown {k}") }
         }
     }
     static S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(11);
@@ -134,7 +134,7 @@ pub mod switch {
         s.w.st_hf = k; s.w.st_intrude = -k; s.w.st_seed3 = k;
         for i in 1..5 { s.w.clear[i] -= 3 * k; }
         s.w.tspin = [0, s.w.tspin[1] - 3 * k, s.w.tspin[2] - 3 * k, s.w.tspin[3] - 3 * k];
-        s.w.combo_garbage = 0; s.w.st_floor = true; s.w.tall_ok = true; s.w.valley = 0;
+        s.w.combo_garbage = 0; s.w.st_floor = true; s.w.tall_ok = true; s.w.valley = 0; s.w.wcol = 0;
         let e = |k: &str, d: i32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
         s.w.st_holecol = -e("V3_HOLECOL", k / 2);          // per cell above the fuel top over a buried hole
         s.w.ren_root = e("V3_SREN", 0); s.w.ren_k = e("V3_SRENK", 8) as u8; // REN-expectation rerank while stacking
@@ -262,7 +262,12 @@ pub mod switch {
                         let edge_cap: i32 = std::env::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
                         let cap = |w: i32| if (2..=4).contains(&w) { self.max_h } else { edge_cap.min(self.max_h) };
                         let hfw = |w: i32| if std::env::var("V3_TRIG_HF").is_ok() { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { 0 };
-                        let best = wells.iter().copied().max_by_key(|&w| (hfw(w), cap(w) - v3core::features::well_floor(&me.board, w), -(w - 3).abs())).unwrap_or(3);
+                        // V3_WCHOOSE=1: pick the well by terrain: standing fuel rows, then how far the sides tower over the 4 well columns
+                        let wch = std::env::var("V3_WCHOOSE").map_or(false, |x| x == "1");
+                        let soft = |w: i32| if wch { let h = me.board.heights(); let top = (w..w + 4).map(|x| h[x as usize]).max().unwrap_or(0);
+                            (0..10).filter(|&x| x < w || x >= w + 4).map(|x| (h[x as usize] - top).clamp(0, 8)).sum::<i32>() } else { 0 };
+                        let hfw2 = |w: i32| if wch { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { hfw(w) };
+                        let best = wells.iter().copied().max_by_key(|&w| (hfw2(w), soft(w), cap(w) - v3core::features::well_floor(&me.board, w), -(w - 3).abs())).unwrap_or(3);
                         best as i8
                     }
                 };
@@ -385,7 +390,7 @@ pub mod switch {
     pub fn renner(base: &CcStyleBot) -> CcStyleBot {
         let mut r = CcStyleBot::new(base.nodes);
         let e = |k: &str, d: i32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
-        r.w = base.w.clone(); r.w.valley = 0; r.w.combo_garbage = e("V3_RCOMBO", 500); r.w.ren_root = e("V3_RREN", 60); r.w.ren_k = e("V3_RK", 5) as u8; r.w.tall_ok = true; r.label = "renner".into();
+        r.w = base.w.clone(); r.w.valley = 0; r.w.wcol = 0; r.w.combo_garbage = e("V3_RCOMBO", 500); r.w.ren_root = e("V3_RREN", 60); r.w.ren_k = e("V3_RK", 5) as u8; r.w.tall_ok = true; r.label = "renner".into();
         r
     }
 }
