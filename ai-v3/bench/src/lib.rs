@@ -231,7 +231,7 @@ pub mod switch {
                 }
             }
             // V3_CANDRULE: record the rule-trigger moments as candidates (decision: take this rule moment or skip it)
-            if self.mode == Mode::Normal && trig && std::env::var("V3_CANDRULE").is_ok() { self.info.lock().unwrap().cand.push((self.n, v.now)); }
+            if self.mode == Mode::Normal && trig && std::env::var("V3_CANDRULE").ok().and_then(|x| x.parse::<u32>().ok()).map_or(false, |mn| self.n >= mn) { self.info.lock().unwrap().cand.push((self.n, v.now)); }
             if skipping && self.at == Some(self.n) {
                 let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
                 let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
