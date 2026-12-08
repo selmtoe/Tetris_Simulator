@@ -69,7 +69,9 @@ pub fn plan_floor(b: &Board, w: i32, fixed: Option<i32>) -> Plan {
         }
         let res = match r { 1 => res_rows[0] as i32, 2 => (res_rows[1] | res_rows[0] << 4) as i32, _ => 0 };
         // only a 3- or 6-cell seed (or an empty well bottom) starts a clean REN; other residues block it
-        if seeds != 0 && seeds != 3 && seeds != 6 { hf -= r; intrude += seeds; }
+        // V3_SEEDQ=1: the residue must also be a seed shape that works (seed table); other 3/6-cell residues
+        // (overhangs, covered cells) block the REN like any other junk in the well
+        if seeds != 0 && (seeds != 3 && seeds != 6 || (seedq() && seed_quality(res) == 0)) { hf -= r; intrude += seeds; }
         let centre = ((s as f32 + w as f32 / 2.0) - 5.0).abs();
         let key = (hf - intrude, -intrude, -(centre * 2.0) as i32);
         if best.as_ref().map_or(true, |(k, _)| key > *k) {
@@ -78,6 +80,8 @@ pub fn plan_floor(b: &Board, w: i32, fixed: Option<i32>) -> Plan {
     }
     best.map(|b| b.1).unwrap_or_default()
 }
+
+fn seedq() -> bool { static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *Q.get_or_init(|| std::env::var("V3_SEEDQ").map_or(false, |x| x == "1")) }
 
 /// Strength of a centre 4-wide seed (residue code from `plan_floor`): % of samples reaching 15+ REN on
 /// 18 fuel rows (bench/src/bin/seedtable.rs, runs/seeds/fuel18.txt). Unknown shapes = 0.
