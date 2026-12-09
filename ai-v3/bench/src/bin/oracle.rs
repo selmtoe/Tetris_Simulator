@@ -30,6 +30,15 @@ fn prefix(me: &str, opp: &str, k: i32, seed: u64, force: &[u32], side: usize, ma
     assert!(r.is_none(), "game ended before the candidate moment");
     (bots, st)
 }
+/// Move a kept prefix on to time t (our switch now forced at `force`): the same game as replaying it from the start,
+/// since the forced moves all lie at or after the kept moment.
+fn advance(mut pre: ([Box<dyn Bot>; 2], MatchState), seed: u64, force: &[u32], side: usize, t: u32) -> ([Box<dyn Bot>; 2], MatchState) {
+    pre.0[side].as_any_mut().and_then(|a| a.downcast_mut::<Switch>()).expect("switch").force = force.to_vec();
+    let cfg = MatchConfig { seed, ..Default::default() };
+    let r = match_run(&mut pre.0, &cfg, &mut pre.1, Some(t));
+    assert!(r.is_none(), "game ended before the candidate moment");
+    pre
+}
 /// One future from the prefix: our switch also forced at `fs`, pieces redrawn from time `reseed.0`, cap ms.
 fn branch(pre: &([Box<dyn Bot>; 2], MatchState), seed: u64, fs: &[u32], side: usize, reseed: (u32, u64), cap: u32) -> (MatchResult, BranchInfo) {
     let mut bots: [Box<dyn Bot>; 2] = [pre.0[0].box_clone(), pre.0[1].box_clone()];
@@ -102,6 +111,9 @@ fn main() {
             let mut decisions = 0usize;
             let mut never: Option<(i32, i32)> = None;
             let mut cur: Option<(MatchResult, BranchInfo)> = None;
+            // V3_OKEEP=1: keep the prefix of the last candidate and play it on to the next one (no replay from the start)
+            let keep_pre = v3core::cfg::var("V3_OKEEP").map_or(false, |x| x == "1");
+            let mut kept: Option<([Box<dyn Bot>; 2], MatchState)> = None;
             loop {
                 // the main game only changes when a stack was forced; after "no" it is the same game again
                 let (r, bi) = match cur.take() { Some(x) => x, None => play(&me, &opp, k, seed, &force, side, None, max_h, None) };
@@ -123,7 +135,11 @@ fn main() {
                 let mut feats: Vec<f32> = Vec::new();
                 let mut fs = force.clone(); fs.push(n);
                 // play the game once up to the candidate moment, then fork every future from there
-                let pre = prefix(&me, &opp, k, seed, &force, side, max_h, t);
+                let pre = match kept.take() {
+                    Some(p) if keep_pre => advance(p, seed, &force, side, t),
+                    _ => prefix(&me, &opp, k, seed, &force, side, max_h, t),
+                };
+                // (V3_OCHECK replays every future from the start, so it also checks the kept prefix)
                 let mut nrun: u64 = 0;
                 for f in 0..futures {
                     if ostop && nrun > 0 {
@@ -154,6 +170,7 @@ fn main() {
                     if dts.is_empty() { "_".to_string() } else { dts.join(";") }, mr / nf, fu / nf, sdf / nf, take as u8, fstr.join(","));
                 rows.lock().unwrap().write_all(line.as_bytes()).unwrap();
                 eprintln!("seed{seed} n{n} stack {sw}-{sl}-{sd} -> {}", if take { "STACK" } else { "no" });
+                if keep_pre { kept = Some(pre); }
                 if take { force.push(n); } else { cur = Some((r, bi)); }
                 last = Some(n);
                 decisions += 1;
