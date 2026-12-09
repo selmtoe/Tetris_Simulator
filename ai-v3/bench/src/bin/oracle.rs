@@ -78,13 +78,20 @@ fn main() {
     let short: u32 = v3core::cfg::var("V3_OSHORT").ok().and_then(|x| x.parse().ok()).unwrap_or(60_000);
     // V3_OCHECK: also replay every future from the start and assert the fork gives the same game
     let check = v3core::cfg::var("V3_OCHECK").is_ok();
+    // V3_OSTOP=1: stop a row's futures once it can no longer be a take (more than V3_OMAXL losses, or wins - losses
+    // can no longer reach V3_OMARGIN). The count loss of the predictor stays valid (the stopping depends only on
+    // what was seen), and negative rows cost far less. The futures column then holds the futures actually played.
+    let ostop = v3core::cfg::var("V3_OSTOP").map_or(false, |x| x == "1");
+    // V3_OWELLS=3,4 + V3_OWELLF=k: when the chosen well is not in the list, play at most k futures (low prior rows)
+    let owells: Option<Vec<i32>> = v3core::cfg::var("V3_OWELLS").ok().map(|x| x.split(',').filter_map(|y| y.trim().parse().ok()).collect());
+    let owellf: u64 = v3core::cfg::var("V3_OWELLF").ok().and_then(|x| x.parse().ok()).unwrap_or(3);
     let max_h: i32 = v3core::cfg::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
     let rows = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[9]).unwrap()));
     let games = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[10]).unwrap()));
     let next = Arc::new(AtomicUsize::new(0));
     let mut hs = Vec::new();
     for _ in 0..threads {
-        let (me, opp, next, rows, games) = (me.clone(), opp.clone(), next.clone(), rows.clone(), games.clone());
+        let (me, opp, next, rows, games, owells) = (me.clone(), opp.clone(), next.clone(), rows.clone(), games.clone(), owells.clone());
         hs.push(std::thread::spawn(move || loop {
             let i = next.fetch_add(1, Ordering::SeqCst) as u64;
             if i >= seeds { break; }
@@ -117,7 +124,14 @@ fn main() {
                 let mut fs = force.clone(); fs.push(n);
                 // play the game once up to the candidate moment, then fork every future from there
                 let pre = prefix(&me, &opp, k, seed, &force, side, max_h, t);
+                let mut nrun: u64 = 0;
                 for f in 0..futures {
+                    if ostop && nrun > 0 {
+                        let left = (futures - nrun) as i32;
+                        if sl > maxl || sw + left - sl < margin { break; }
+                        if let (Some(ws), Some(&w)) = (&owells, feats.first()) { if !ws.contains(&(w as i32)) && nrun >= owellf { break; } }
+                    }
+                    nrun += 1;
                     let rs = (t + 1, seed.wrapping_mul(1_000_003) ^ (n as u64) << 20 ^ f);
                     let (rr, ri) = branch(&pre, seed, &fs, side, rs, t + win);
                     if check {
@@ -133,9 +147,9 @@ fn main() {
                     if feats.is_empty() { feats = ri.xf.iter().chain(ri.f.iter()).copied().collect(); }
                 }
                 let take = sw - sl >= margin && sw > 0 && sl <= maxl;
-                let nf = futures as f32;
+                let nf = nrun as f32;
                 let fstr: Vec<String> = feats.iter().map(|x| format!("{x:.4}")).collect();
-                let line = format!("{seed},{side},{n},{t},{futures},{sw},{sl},{sd},{w2},{l2},{},{:.2},{:.2},{:.2},{},{}
+                let line = format!("{seed},{side},{n},{t},{nrun},{sw},{sl},{sd},{w2},{l2},{},{:.2},{:.2},{:.2},{},{}
 ",
                     if dts.is_empty() { "_".to_string() } else { dts.join(";") }, mr / nf, fu / nf, sdf / nf, take as u8, fstr.join(","));
                 rows.lock().unwrap().write_all(line.as_bytes()).unwrap();
