@@ -47,7 +47,7 @@ jobs:
           python3 tools/test-web-build.py
 
       - name: Upload site
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: dist/pages
 
