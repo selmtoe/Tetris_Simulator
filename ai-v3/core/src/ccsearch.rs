@@ -320,6 +320,11 @@ impl CcSearch {
     }
 
     fn expand(&mut self, id: u32, sb: &S) {
+        if reuse_check() && id != 0 {
+            // V3_REUSE_CHECK: the state reached by the descent must be the one the node was created for
+            let d = self.nodes[id as usize].depth as usize;
+            assert_eq!(self.maps.get(d).and_then(|m| m.get(&key_s(sb))).copied(), Some(id), "node {id} depth {d}: descent state differs from its key");
+        }
         let depth = self.nodes[id as usize].depth + 1;
         let need_spec = sb.qlen == 0 || (sb.hold.is_none() && sb.qlen < 2);
         let mut moves = std::mem::take(&mut self.moves);
@@ -613,6 +618,10 @@ pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label:
 
 impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on() } } }
 
+fn reuse_check() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| crate::cfg::var("V3_REUSE_CHECK").is_ok())
+}
 fn reuse_on() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *R.get_or_init(|| crate::cfg::var("V3_REUSE").map_or(false, |x| x == "1"))
