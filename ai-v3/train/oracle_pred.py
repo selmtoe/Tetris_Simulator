@@ -16,7 +16,7 @@ import numpy as np, torch, torch.nn as nn
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # dataset -> (has dt column, counts to use: 'short' = w2/l2 (30 s for oracle6), 'full' = sw/sl)
 SETS = [("oracle3", False, "full"), ("oracle4", False, "full"), ("oracle5", False, "full"),
-        ("oracle6", True, "short"), ("oracle7", True, "full")]
+        ("oracle6", True, "short"), ("oracle7", True, "full"), ("oracle8", True, "full")]
 
 
 def load():
