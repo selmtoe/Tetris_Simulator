@@ -72,6 +72,8 @@ fn main() {
     let win: u32 = v3core::cfg::var("V3_OWIN").ok().and_then(|x| x.parse().ok()).unwrap_or(60_000);
     // V3_OMARGIN: stack only if wins - losses >= this (default 1); V3_OSHORT: also count results within this many ms (default 60000)
     let margin: i32 = v3core::cfg::var("V3_OMARGIN").ok().and_then(|x| x.parse().ok()).unwrap_or(1);
+    // V3_OMAXL: and at most this many losses (default: no limit)
+    let maxl: i32 = v3core::cfg::var("V3_OMAXL").ok().and_then(|x| x.parse().ok()).unwrap_or(i32::MAX);
     let short: u32 = v3core::cfg::var("V3_OSHORT").ok().and_then(|x| x.parse().ok()).unwrap_or(60_000);
     // V3_OCHECK: also replay every future from the start and assert the fork gives the same game
     let check = v3core::cfg::var("V3_OCHECK").is_ok();
@@ -127,7 +129,7 @@ fn main() {
                     mr += rr.max_ren[side] as f32; fu += ri.fuel_reached as f32; sdf += sdiff(&rr, side) as f32;
                     if feats.is_empty() { feats = ri.xf.iter().chain(ri.f.iter()).copied().collect(); }
                 }
-                let take = sw - sl >= margin && sw > 0;
+                let take = sw - sl >= margin && sw > 0 && sl <= maxl;
                 let nf = futures as f32;
                 let fstr: Vec<String> = feats.iter().map(|x| format!("{x:.4}")).collect();
                 let line = format!("{seed},{side},{n},{t},{futures},{sw},{sl},{sd},{w2},{l2},{:.2},{:.2},{:.2},{},{}
