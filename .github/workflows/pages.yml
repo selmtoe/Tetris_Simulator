@@ -32,9 +32,9 @@ jobs:
         with:
           node-version: 22
 
-      - name: Verify GA policy and AI integration
+      - name: Verify AI policy and integration
         run: |
-          node --test ai-lab/test-policy.cjs ai-lab/test-worker.cjs ai-lab/test-integration.cjs
+          node --test ai-lab/test-policy.cjs ai-lab/test-integration.cjs
           node tools/test-ai-no-legal-move.js
           node tools/test-ai-garbage-replan.js
 

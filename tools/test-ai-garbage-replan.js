@@ -69,12 +69,12 @@ function makeAi(aiModel = 'cold-clear') {
     assert(risenRows.every(row => row.filter(Boolean).length === 9), 'Garbage rows were not applied as expected.');
     assert(risenRows[0].indexOf(null) === risenRows[1].indexOf(null), 'Garbage rows of one rise did not share a hole column.');
 
-    const gaRisen = makeAi('ga-v1');
-    gaRisen.player.pendingGarbage = 2;
-    gaRisen.player.riseGarbage();
-    assert(gaRisen.player.aiRequestId === 12, 'GA garbage rise did not invalidate the current request.');
-    assert(gaRisen.messages.some(message => message.type === 'reset'), 'GA retained a stale search after garbage rose.');
-    assert(gaRisen.player.aiRequestStartedAtMs.size === 0, 'GA retained stale request timing.');
+    const ownRisen = makeAi('ren-ai');
+    ownRisen.player.pendingGarbage = 2;
+    ownRisen.player.riseGarbage();
+    assert(ownRisen.player.aiRequestId === 12, 'REN AI garbage rise did not invalidate the current request.');
+    assert(ownRisen.messages.some(message => message.type === 'reset'), 'REN AI retained a stale search after garbage rose.');
+    assert(ownRisen.player.aiRequestStartedAtMs.size === 0, 'REN AI retained stale request timing.');
 
     const unreachable = makeAi();
     unreachable.player.findShortestPath_forAI = () => null;

@@ -27,14 +27,6 @@ COMPONENTS = {
         'binaries': ['simulator/pc-solver/sfinder-pc.js', 'simulator/pc-solver/sfinder-pc.wasm'],
         'license': 'third_party/sfinder-cpp-master/LICENSE',
     },
-    'cold-clear-ga': {
-        'directories': ['third_party/cold-clear-reference', 'simulator/cold-clear-wasm', 'licenses/dependency-overrides'],
-        'files': ['simulator/COLD_CLEAR_PORT.md', 'ai-lab/build.ps1', 'ai-lab/policy.js',
-                  'simulator/workers/cold-clear-wasm.js', 'simulator/workers/ga-worker.js',
-                  'licenses/cold-clear-dependencies.txt'],
-        'binaries': ['ai-lab/build/cold-clear.wasm'],
-        'license': 'third_party/cold-clear-reference/LICENSE',
-    },
 }
 COMMON = ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'tools/package-ai-licenses.py']
 SOURCE_EXTENSIONS = {'.rs', '.toml', '.lock', '.cpp', '.h', '.hpp', '.md', '.txt'}
