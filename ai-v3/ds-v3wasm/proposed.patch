@@ -1,0 +1,77 @@
+# proposed.patch -- changes OUTSIDE ai-v3/ds-v3wasm/ that the browser integration needs.
+# Apply from the ai-v3/ directory (ai-v3 is the folder that contains core/ and bench/):
+#   git apply proposed.patch        (or `patch -p1 < proposed.patch`)
+#
+# Base: ai-v3/core and ai-v3/bench as of 2026-12-09 (bench/src/lib.rs 37,750 bytes, CRLF).
+#
+# 1) core/src/ccsearch.rs: REQUIRED for wasm32. The SipHash key builder stored
+#    `usize` values in 8-byte slots; on wasm32 `usize` is 4 bytes, so the first search
+#    expansion panicked with a copy_from_slice length mismatch. The hash layout on
+#    64-bit targets is unchanged (u64/i64 produce the same bytes there).
+#    Until this patch is applied, ds-v3wasm/vendor/v3core is a snapshot of ../core with
+#    exactly this file changed (see results.md).
+#
+# 2) bench/src/lib.rs: makes the brief's literal `bench::make_bot(spec)` work.
+#    - `switch:k:target:at:maxh|ownK...` is parsed here exactly like bench/src/bin/replay.rs
+#      (make_bot had no switch branch, so the spec panicked with `unknown bot`).
+#    - `#theta=` accepts inline JSON, so the embedded theta can be passed in wasm where
+#      there is no file system: `#theta=[37.4,...]`.
+#    With this patch ds-v3wasm could drop its own builder and call
+#    bench::make_bot(&format!("switch:600:99:-1:20|own10#theta={THETA};ren=20")).
+
+--- a/core/src/ccsearch.rs
++++ b/core/src/ccsearch.rs
+@@ -95,16 +95,16 @@
+ #[inline]
+ fn key_s(s: &S) -> u64 {
+     let mut buf = [0u8; 8 + 80 + 8 + 1 + 8 + QN + 1 + 1 + 4 + 8];
+     let mut n = 0usize;
+-    buf[0..8].copy_from_slice(&40usize.to_ne_bytes()); n += 8;
++    buf[0..8].copy_from_slice(&40u64.to_ne_bytes()); n += 8;
+     for &r in s.board.rows.iter() { buf[n..n + 2].copy_from_slice(&r.to_ne_bytes()); n += 2; }
+     match s.hold {
+-        None => { buf[n..n + 8].copy_from_slice(&0isize.to_ne_bytes()); n += 8; }
+-        Some(p) => { buf[n..n + 8].copy_from_slice(&1isize.to_ne_bytes()); n += 8; buf[n] = p as u8; n += 1; }
++        None => { buf[n..n + 8].copy_from_slice(&0i64.to_ne_bytes()); n += 8; }
++        Some(p) => { buf[n..n + 8].copy_from_slice(&1i64.to_ne_bytes()); n += 8; buf[n] = p as u8; n += 1; }
+     }
+     let ql = s.qlen as usize;
+-    buf[n..n + 8].copy_from_slice(&ql.to_ne_bytes()); n += 8;
++    buf[n..n + 8].copy_from_slice(&(ql as u64).to_ne_bytes()); n += 8;
+     for i in 0..ql { buf[n + i] = s.q[i] as u8; }
+     n += ql;
+     buf[n] = s.bag; n += 1;
+     buf[n] = s.b2b as u8; n += 1;
+
+
+--- a/bench/src/lib.rs
++++ b/bench/src/lib.rs
+@@ -34,8 +34,15 @@
+         let (kpart, rest) = r.split_once(';').unwrap_or((r, ""));
+         let k: u32 = kpart.parse().unwrap_or(50);
+         if let Some(v) = rest.strip_prefix("pc=") { return Box::new(ccbridge::CcBot::with_weights(k * 1000, &format!("{{\"perfect_clear\":{v}}}"))); }
+         return Box::new(ccbridge::CcBot::new(k * 1000));
++    }
++    if let Some(r) = spec.strip_prefix("switch:") {
++        // switch:k:target:at:maxh|ownK#... : forced 4-wide stacking from decision `at`, then a REN.
++        let (cfg, me) = r.split_once('|').expect("switch:k:target:at:maxh|ownK...");
++        let c: Vec<i32> = cfg.split(':').map(|x| x.parse().expect("switch numeric field")).collect();
++        let (sw, _info) = switch::make_switch(me, c[0], c[1], if c[2] < 0 { None } else { Some(c[2] as u32) }, c[3]);
++        return Box::new(sw);
+     }
+     if let Some(r) = spec.strip_prefix("own") { return Box::new(make_own(r)); }
+     if let Some(r) = spec.strip_prefix("beam") {
+         let mut it = r.split('x');
+@@ -92,9 +99,11 @@
+ }
+ 
+ /// Load SPSA theta (same order as bench/src/bin/tune.rs) into StdW.
+ pub fn apply_theta(w: &mut v3core::cceval::StdW, path: &str) {
+-    let s = std::fs::read_to_string(path).unwrap_or_default();
++    // `theta=` may be an inline JSON array (a WASM host has no file system) or a file path.
++    let inline = path.trim_start().starts_with('[') || path.trim_start().starts_with('{');
++    let s = if inline { path.to_string() } else { std::fs::read_to_string(path).unwrap_or_default() };
+     let t: Vec<f64> = s.split(|c: char| c == '[' || c == ']' || c == ',').filter_map(|x| x.trim().parse().ok()).collect();
+     if t.len() < 25 { eprintln!("theta file too short"); return; }
+     let g = |i: usize| t[i].round() as i32;
+     w.back_to_back = g(0); w.bumpiness = g(1); w.bumpiness_sq = g(2); w.row_transitions = g(3); w.height = g(4);

@@ -1,0 +1,27 @@
+[package]
+name = "v3wasm"
+version = "0.1.0"
+edition = "2021"
+description = "The ai-v3 REN AI (bench::switch) as a WebAssembly cdylib for the browser simulator"
+
+[lib]
+name = "v3"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Built against the live ../core and ../bench (the 32-bit hash fix and the inline theta / V3_PRED=inline:
+# model support from proposed.patch are applied there). vendor/ is the old snapshot and is no longer used.
+v3core = { path = "../core" }
+#   bench = { path = "../bench", default-features = false }
+v3core = { path = "../core" }
+bench = { path = "../bench", default-features = false }
+
+# Own empty workspace: this crate must not join ../Cargo.toml.
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+

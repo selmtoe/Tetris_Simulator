@@ -93,7 +93,9 @@ pub mod rec {
 
 /// Load SPSA theta (same order as bench/src/bin/tune.rs) into StdW.
 pub fn apply_theta(w: &mut v3core::cceval::StdW, path: &str) {
-    let s = std::fs::read_to_string(path).unwrap_or_default();
+    // `theta=` may be an inline JSON array (a wasm host has no file system) or a file path
+    let inline = path.trim_start().starts_with('[');
+    let s = if inline { path.to_string() } else { std::fs::read_to_string(path).unwrap_or_default() };
     let t: Vec<f64> = s.split(|c: char| c == '[' || c == ']' || c == ',').filter_map(|x| x.trim().parse().ok()).collect();
     if t.len() < 25 { eprintln!("theta file too short"); return; }
     let g = |i: usize| t[i].round() as i32;
@@ -219,8 +221,9 @@ pub mod switch {
     /// returns 12 * (p_win - p_loss) of "start the stack now" (futures of V3_OWIN after the decision).
     pub struct PredModel { pub n_in: usize, pub keep: Vec<usize>, pub mu: Vec<f32>, pub sd: Vec<f32>, pub layers: Vec<(usize, usize, Vec<f32>, Vec<f32>)> }
     impl PredModel {
+        /// `V3_PRED=inline:<file text>` carries the model itself (wasm has no file system).
         pub fn load(path: &str) -> PredModel {
-            let t = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("V3_PRED {path}: {e}"));
+            let t = match path.strip_prefix("inline:") { Some(x) => x.to_string(), None => std::fs::read_to_string(path).unwrap_or_else(|e| panic!("V3_PRED {path}: {e}")) };
             let mut l = t.lines();
             let mut nums = |l: Option<&str>| -> Vec<f32> { l.unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect() };
             let n_in = nums(l.next())[0] as usize;

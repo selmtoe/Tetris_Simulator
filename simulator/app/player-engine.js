@@ -16,8 +16,6 @@ class Player {
             const aiWorkerUrl = AI_MODEL_CATALOG[this.aiModel]?.workerUrl;
             this.aiWorker = new Worker(aiWorkerUrl
                 ? aiWorkerUrl
-                : this.aiModel === 'ga-v1'
-                ? './simulator/workers/ga-worker.js?v=ga-v1-pages'
                 : './simulator/workers/cold-clear-wasm-worker.js?v=search-draws-v4');
 
             this.aiWorker.onmessage = (e) => {
@@ -1206,8 +1204,9 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
             requestId,
             weights: currentWeights
         };
-        if (this.aiModel === 'ga-v1' && this.opponent) {
+        if (AI_MODEL_CATALOG[this.aiModel]?.sendsOpponent && this.opponent) {
             const nowMs = Math.max(0, performance.now() - gameStartTime);
+            aiWorkerStartPayload.now = Math.floor(nowMs);
             aiWorkerStartPayload.opponent = this.aiPlayerSnapshot(this.opponent, nowMs);
             aiWorkerStartPayload.opponent.incoming = this.opponent.pendingGarbage
                 + this.opponent.garbageQueue.reduce((sum, packet) => sum + packet.lines, 0);

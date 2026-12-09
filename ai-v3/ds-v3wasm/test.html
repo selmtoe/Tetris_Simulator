@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>v3 worker smoke test</title>
+<style>
+    body { font: 14px/1.45 Consolas, monospace; background: #111; color: #ddd; padding: 16px; }
+    h1 { font-size: 16px; margin: 0 0 8px; }
+    #status { font-weight: bold; }
+    .ok { color: #4f4; } .bad { color: #f55; } .dim { color: #888; }
+    pre { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>ai-v3 REN AI worker smoke test</h1>
+<div>status: <span id="status">running...</span></div>
+<div class="dim">Serve this folder over HTTP (e.g. <code>python -m http.server</code> from the repo root) and open
+<code>/ai-v3/ds-v3wasm/test.html</code>. <code>file://</code> cannot fetch the wasm.</div>
+<pre id="out"></pre>
+<script>
+'use strict';
+
+const out = document.getElementById('out');
+const statusEl = document.getElementById('status');
+let failures = 0;
+
+function log(line) {
+    out.textContent += line + '\n';
+    console.log(line);
+}
+
+function fail(message) {
+    failures++;
+    log('FAIL ' + message);
+}
+
+function runWorker(message, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const worker = new Worker('./v3-worker.js?v=v3-test-2');
+        let settled = false;
+        const timer = setTimeout(() => {
+            settled = true;
+            worker.terminate();
+            reject(new Error('worker timeout'));
+        }, timeoutMs || 120000);
+        worker.onerror = event => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            worker.terminate();
+            reject(new Error(event.message || 'worker error'));
+        };
+        worker.onmessage = event => {
+            const data = event.data || {};
+            if (data.type === 'move' || data.type === 'noLegalMove' || data.type === 'error') {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                worker.terminate();
+                if (data.type === 'error') reject(new Error(data.message));
+                else resolve(data);
+                return;
+            }
+            if (data.type === 'debug') log('  debug: ' + data.message);
+            else if (data.type === 'nodeCount') log('  nodeCount: ' + data.count);
+            else if (data.type === 'decisionWork') log('  decisionWork: ' + JSON.stringify(data));
+        };
+        worker.postMessage(message);
+    });
+}
+
+function moveKey(move) {
+    return move ? [move.piece, move.hold ? 1 : 0, move.rotation, move.x, move.y].join(',') : 'none';
+}
+
+function emptyBoard() {
+    return Array.from({ length: 40 }, () => Array(10).fill(null));
+}
+
+// The single required analyze: an empty board with a preview queue.
+const EMPTY_ANALYZE = {
+    type: 'analyze',
+    requestId: 1,
+    board: emptyBoard(),
+    currentPiece: 'T',
+    nextQueue: ['I', 'L', 'J', 'S', 'Z'],
+    holdPiece: null,
+    canHold: true,
+    isB2B: false,
+    ren: -1,
+    incoming: 0,
+    pieces: 0,
+    averagePieceMs: 250,
+    now: 0,
+    seed: 0x1111,
+    thinkTimeMs: 180,
+    nodeLimit: 120000,
+    background: false,
+    weights: {}
+};
+
+async function runEmpty() {
+    log('--- analyze: empty board, T, queue [I,L,J,S,Z] ---');
+    log('  -> ' + JSON.stringify({ ...EMPTY_ANALYZE, board: '(40x10 empty)' }));
+    const reply = await runWorker(EMPTY_ANALYZE);
+    log('  <- ' + JSON.stringify(reply));
+    if (reply.type !== 'move') {
+        fail('empty-board analyze did not return a move');
+    } else {
+        // The same position is checked again (with its native expected move) in positions.json.
+        log('  OK reply received (move ' + moveKey(reply) + ')');
+    }
+}
+
+async function loadPositions() {
+    try {
+        const response = await fetch('./positions.json?v=v3-test-1');
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return await response.json();
+    } catch (error) {
+        log('(positions.json not available: ' + error.message + '; skipping fixed-position checks)');
+        return null;
+    }
+}
+
+async function runPositions() {
+    const positions = await loadPositions();
+    if (!positions) return;
+    for (const entry of positions) {
+        log('--- fixed position: ' + entry.name + ' ---');
+        const message = { ...entry.message, requestId: 100 + positions.indexOf(entry) };
+        try {
+            const reply = await runWorker(message);
+            const got = reply.type === 'move' ? moveKey(reply) : 'noLegalMove';
+            const want = entry.expected.piece + ',' + (entry.expected.hold ? 1 : 0) + ',' +
+                entry.expected.rotation + ',' + entry.expected.x + ',' + entry.expected.y;
+            if (got !== want) fail(entry.name + ': expected ' + want + ' got ' + got);
+            else log('  OK ' + got + ' (matches native bot)');
+        } catch (error) {
+            fail(entry.name + ': ' + error.message);
+        }
+    }
+}
+
+(async () => {
+    try {
+        await runEmpty();
+        await runPositions();
+    } catch (error) {
+        fail(String(error && error.stack || error));
+    }
+    if (failures === 0) {
+        statusEl.textContent = 'PASS';
+        statusEl.className = 'ok';
+    } else {
+        statusEl.textContent = 'FAIL (' + failures + ')';
+        statusEl.className = 'bad';
+    }
+    document.body.dataset.done = failures === 0 ? 'ok' : 'fail';
+})();
+</script>
+</body>
+</html>

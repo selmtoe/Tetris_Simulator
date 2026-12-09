@@ -99,14 +99,14 @@ fn sip_round(v: &mut [u64; 4]) {
 fn key_s(s: &S) -> u64 {
     let mut buf = [0u8; 8 + 80 + 8 + 1 + 8 + QN + 1 + 1 + 4 + 8];
     let mut n = 0usize;
-    buf[0..8].copy_from_slice(&40usize.to_ne_bytes()); n += 8;
+    buf[0..8].copy_from_slice(&40u64.to_ne_bytes()); n += 8;
     for &r in s.board.rows.iter() { buf[n..n + 2].copy_from_slice(&r.to_ne_bytes()); n += 2; }
     match s.hold {
-        None => { buf[n..n + 8].copy_from_slice(&0isize.to_ne_bytes()); n += 8; }
-        Some(p) => { buf[n..n + 8].copy_from_slice(&1isize.to_ne_bytes()); n += 8; buf[n] = p as u8; n += 1; }
+        None => { buf[n..n + 8].copy_from_slice(&0i64.to_ne_bytes()); n += 8; }
+        Some(p) => { buf[n..n + 8].copy_from_slice(&1i64.to_ne_bytes()); n += 8; buf[n] = p as u8; n += 1; }
     }
     let ql = s.qlen as usize;
-    buf[n..n + 8].copy_from_slice(&ql.to_ne_bytes()); n += 8;
+    buf[n..n + 8].copy_from_slice(&(ql as u64).to_ne_bytes()); n += 8;
     for i in 0..ql { buf[n + i] = s.q[i] as u8; }
     n += ql;
     buf[n] = s.bag; n += 1;

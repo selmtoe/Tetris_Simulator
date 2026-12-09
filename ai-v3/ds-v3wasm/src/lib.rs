@@ -1,0 +1,805 @@
+//! The ai-v3 REN AI (Cold-Clear-style search + forced 4-wide stacking + REN executor)
+//! wrapped in a small C ABI so it can run as a WebAssembly module inside a Web Worker.
+//!
+//! The ABI is intentionally tiny and allocation-free on the host side:
+//!
+//! * `v3_create(nodes, seed) -> handle`
+//! * `v3_analyze(handle, snapshot_ptr, snapshot_len, move_ptr) -> status`
+//! * `v3_destroy(handle)`, `v3_reset(handle)`, `v3_commit(handle)`, `v3_add_next_piece(handle, piece)`
+//! * `v3_alloc(len) -> ptr`, `v3_dealloc(ptr, len)`, `v3_move_size()`
+//!
+//! The snapshot byte layout is documented in [`decode_snapshot`] (little endian, bounds checked).
+//! `v3-wasm.js` implements the same layout in JavaScript; `test.html` cross-checks the two
+//! encoders against moves produced by the native build.
+//!
+//! Coordinates: v3core's [`Board`] has `rows[y]` with `y = 0` at the **bottom** and bit `x` set
+//! for an occupied cell. The simulator's board has row 0 at the **top** and uses top-down
+//! `Player` coordinates, so the ABI input flips rows and the output move is converted exactly
+//! like the Cold Clear WASM bridge (`cold-clear-wasm/src/lib.rs::simulator_anchor`).
+
+#![allow(clippy::missing_safety_doc)]
+
+use std::slice;
+
+use v3core::board::Board;
+use v3core::cceval::StdW;
+use v3core::game::{Bot, PlayerState, View};
+use v3core::movegen::Move;
+use v3core::piece::Piece;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fixtures;
+
+/// The theta file is embedded at build time: wasm32-unknown-unknown has no file system.
+/// This is `../runs/tune5/theta_snap_0850.json` relative to the ai-v3 folder.
+pub const THETA_JSON: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../runs/tune5/theta_snap_0850.json"
+));
+
+/// The tuned bot: normal play + forced 4-wide REN stacking + REN executor.
+/// `theta=` is applied from [`THETA_JSON`] instead of from a path (there is no filesystem in wasm).
+pub const SPEC: &str = "switch:600:99:-1:20|own30#ren=20";
+
+/// REN-start predictor r1 (train/oracle_pred.py -> train/export_pred.py), embedded like the theta.
+pub const PRED_TXT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/oracle_pred_r1.txt"));
+
+/// Runtime settings = the env of the predbench "pred2" arm (runs/mid3/predbench.sh): learned REN-start
+/// trigger at candidate moments, threshold +2. wasm has no environment variables.
+pub const SETTINGS: &[(&str, &str)] = &[
+    ("V3_REUSE", "1"),
+    ("V3_TIMECAP", "600000"),
+    ("V3_OWIN", "30000"),
+    ("V3_REND", "0.5"),
+    ("V3_TRIG_GAP", "10"),
+    ("V3_HOLEFLOOR", "1"),
+    ("V3_DEFICIT", "150"),
+    ("V3_FLAT", "1"),
+    ("V3_MAXH", "20"),
+    ("V3_WELLS", "0,1,2,3,4,5,6"),
+    ("V3_WCHOOSE", "1"),
+    ("V3_XF", "1"),
+    ("V3_CANDTHR", "10"),
+    ("V3_CAND_INC", "4"),
+    ("V3_CAND_GAP", "30"),
+    ("V3_CAND_MIN", "20"),
+    ("V3_PRED_THR", "2"),
+    ("V3_SEEDQ", "0"),
+];
+
+static INIT: std::sync::Once = std::sync::Once::new();
+
+/// Install the in-process settings exactly once. Safe to call from every entry point and test.
+pub fn install_settings() {
+    INIT.call_once(|| {
+        for (k, v) in SETTINGS {
+            v3core::cfg::set(k, Some(v));
+        }
+        // the predictor and the opponent forecast's tuned theta travel inline (no file system)
+        v3core::cfg::set("V3_PRED", Some(&format!("inline:{PRED_TXT}")));
+        v3core::cfg::set("V3_OSIM_SPEC", Some(&format!("2#theta={}", THETA_JSON.trim())));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Bot construction
+// ---------------------------------------------------------------------------
+
+/// Same loader as `bench::apply_theta`, but from a string instead of a path.
+pub fn apply_theta_str(w: &mut StdW, s: &str) {
+    let t: Vec<f64> = s
+        .split(|c: char| c == '[' || c == ']' || c == ',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    if t.len() < 25 {
+        return;
+    }
+    let g = |i: usize| t[i].round() as i32;
+    w.back_to_back = g(0);
+    w.bumpiness = g(1);
+    w.bumpiness_sq = g(2);
+    w.row_transitions = g(3);
+    w.height = g(4);
+    w.top_half = g(5);
+    w.top_quarter = g(6);
+    w.jeopardy = g(7);
+    w.cavity_cells = g(8);
+    w.overhang_cells = g(9);
+    w.covered_cells = g(10);
+    w.tslot[1] = g(11);
+    w.tslot[2] = g(12);
+    w.tslot[3] = g(13);
+    w.well_depth = g(14);
+    w.b2b_clear = g(15);
+    w.clear[4] = g(16);
+    w.tspin[2] = g(17);
+    w.tspin[3] = g(18);
+    w.combo_garbage = g(19);
+    w.wasted_t = g(20);
+    w.st_hf = g(21);
+    w.st_intrude = g(22);
+    w.st_seed3 = g(23);
+    w.kill = g(24);
+    if t.len() >= 26 {
+        w.ren_root = g(25);
+    }
+}
+
+/// The `#k=v;k=v` part of a `make_own` spec (the same keys and the same order as bench).
+/// `theta=` is accepted for spec compatibility but ignored: the theta is embedded.
+pub fn apply_weight_spec(w: &mut StdW, spec: &str) {
+    for kv in spec.split(';') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == "theta" {
+                continue;
+            }
+            let v: i32 = v.parse().unwrap_or(0);
+            match k {
+                "st_hf" => w.st_hf = v,
+                "st_intrude" => w.st_intrude = v,
+                "st_seed3" => w.st_seed3 = v,
+                "combo" => w.combo_garbage = v,
+                "top_half" => w.top_half = v,
+                "height" => w.height = v,
+                "well" => w.well_depth = v,
+                "ren" => w.ren_root = v,
+                "renk" => w.ren_k = v as u8,
+                "nopc" => w.no_pc = v != 0,
+                "pc" => w.perfect_clear = v,
+                "valley" => w.valley = v,
+                "valleycap" => w.valley_cap = v,
+                "wcol" => w.wcol = v,
+                "kill" => w.kill = v,
+                "wcolw" => w.wcol_w = v,
+                "wcolcap" => w.wcol_cap = v,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Build the `switch:k:target:at:maxh|ownK#weights` bot. `nodes_override == 0` keeps the
+/// `own<k>` node count from the spec; otherwise the node budget is replaced (the ABI does this
+/// to follow the simulator's snapshot node limit).
+pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch::Switch {
+    let rest = spec
+        .strip_prefix("switch:")
+        .unwrap_or_else(|| panic!("not a switch spec: {spec}"));
+    let (cfg, me) = rest
+        .split_once('|')
+        .unwrap_or_else(|| panic!("switch spec needs `k:target:at:maxh|ownK...`: {spec}"));
+    let c: Vec<i32> = cfg
+        .split(':')
+        .map(|x| x.trim().parse().expect("switch numeric field"))
+        .collect();
+    assert!(c.len() >= 4, "switch spec needs 4 numeric fields");
+    let (k, target, at, max_h) = (c[0], c[1], c[2], c[3]);
+    let me = me
+        .strip_prefix("own")
+        .expect("the switch spec's inner bot must start with `own`");
+    let (dims, wspec) = match me.split_once('#') {
+        Some((d, w)) => (d, w),
+        None => (me, ""),
+    };
+    let spec_nodes: usize = dims
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(20)
+        .saturating_mul(1000);
+    let nodes = if nodes_override == 0 { spec_nodes } else { nodes_override };
+
+    let mut base = v3core::ccsearch::CcStyleBot::new(nodes);
+    apply_theta_str(&mut base.w, THETA_JSON);
+    apply_weight_spec(&mut base.w, wspec);
+    base.label = format!("v3own{}k", nodes / 1000);
+    let stack = bench::switch::stacker(&base, k);
+    let renner = bench::switch::renner(&base);
+    let info = std::sync::Arc::new(std::sync::Mutex::new(
+        bench::switch::BranchInfo::default(),
+    ));
+    bench::switch::Switch {
+        normal: Box::new(base),
+        stack,
+        renner,
+        ren_started: false,
+        ren_wait: 0,
+        restarts: 0,
+        e_max: 0.0,
+        last_end: 0,
+        force_stop: None,
+        at: if at < 0 { None } else { Some(at as u32) },
+        target,
+        max_pieces: 60,
+        max_h,
+        mode: bench::switch::Mode::Normal,
+        n: 0,
+        gseed: 0,
+        rmax: 0,
+        fuel0: 0,
+        sp: 0,
+        // Newer bench revisions can force stacking at specific decisions; the brief's
+        // `switch:600:99:-1:20|...` spec uses the `at`/trigger path only.
+        force: Vec::new(),
+        info,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot (wire format)
+// ---------------------------------------------------------------------------
+
+pub const SNAP_MAGIC: [u8; 4] = *b"V3S1";
+pub const SNAP_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 1;
+
+/// One player as the worker knows it. `rows` use the v3core convention (`rows[0]` = bottom row,
+/// bit `x` = column), `queue[0]` is the next piece, `incoming` is the total garbage lines
+/// (confirmed + queued) because the simulator only sends a number.
+#[derive(Clone, Debug)]
+pub struct SnapPlayer {
+    pub rows: [u16; 40],
+    pub current: Option<Piece>,
+    pub queue: Vec<Piece>,
+    pub hold: Option<Piece>,
+    pub can_hold: bool,
+    pub b2b: bool,
+    pub ren: i32,
+    pub incoming: u32,
+    pub pieces: u32,
+    pub avg_piece_ms: u32,
+}
+
+impl Default for SnapPlayer {
+    fn default() -> Self {
+        SnapPlayer {
+            rows: [0u16; 40],
+            current: None,
+            queue: Vec::new(),
+            hold: None,
+            can_hold: false,
+            b2b: false,
+            ren: -1,
+            incoming: 0,
+            pieces: 0,
+            avg_piece_ms: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub me: SnapPlayer,
+    /// Optional opponent state (the simulator's `ga-v1` payload shape). An empty opponent is
+    /// used when absent, exactly like a 1P game where the opponent board is not shown.
+    pub opp: Option<SnapPlayer>,
+    /// `View::now` in milliseconds (used as a seed for the REN rollouts).
+    pub now: u32,
+    /// Optional per-game seed (default: 0x5EED_1234 in the worker).
+    pub seed: u32,
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Reader { b, p: 0 }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.p.checked_add(n)?;
+        let s = self.b.get(self.p..end)?;
+        self.p = end;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        let s = self.take(2)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let s = self.take(4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    fn i32(&mut self) -> Option<i32> {
+        Some(self.u32()? as i32)
+    }
+    fn piece(&mut self) -> Option<Option<Piece>> {
+        let c = self.u8()?;
+        if c == 0 {
+            Some(None)
+        } else {
+            Some(Some(Piece::from_char(c as char)?))
+        }
+    }
+}
+
+fn read_player(r: &mut Reader<'_>) -> Option<SnapPlayer> {
+    let mut rows = [0u16; 40];
+    for y in rows.iter_mut() {
+        *y = r.u16()? & 0x03ff;
+    }
+    let current = r.piece()?;
+    let n = r.u8()? as usize;
+    let raw = r.take(n)?;
+    let mut queue = Vec::with_capacity(n);
+    for &c in raw {
+        // A zero byte means "no piece" (the simulator's 'E' placeholder); drop it.
+        if c == 0 {
+            continue;
+        }
+        queue.push(Piece::from_char(c as char)?);
+    }
+    let hold = r.piece()?;
+    let can_hold = r.u8()? != 0;
+    let b2b = r.u8()? != 0;
+    let ren = r.i32()?;
+    let incoming = r.u32()?;
+    let pieces = r.u32()?;
+    let avg_piece_ms = r.u32()?;
+    Some(SnapPlayer {
+        rows,
+        current,
+        queue,
+        hold,
+        can_hold,
+        b2b,
+        ren,
+        incoming,
+        pieces,
+        avg_piece_ms,
+    })
+}
+
+/// Decode a snapshot. Returns `None` for anything malformed (the ABI then reports status 2).
+pub fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
+    let mut r = Reader::new(bytes);
+    if r.take(4)? != SNAP_MAGIC {
+        return None;
+    }
+    if r.u32()? != SNAP_VERSION {
+        return None;
+    }
+    let flags = r.u8()?;
+    let me = read_player(&mut r)?;
+    let opp = if flags & 1 != 0 {
+        Some(read_player(&mut r)?)
+    } else {
+        None
+    };
+    let now = r.u32()?;
+    let seed = r.u32()?;
+    if r.p != bytes.len() {
+        return None;
+    }
+    Some(Snapshot { me, opp, now, seed })
+}
+
+fn write_player(out: &mut Vec<u8>, p: &SnapPlayer) {
+    for y in 0..40 {
+        out.extend_from_slice(&(p.rows[y] & 0x03ff).to_le_bytes());
+    }
+    out.push(p.current.map_or(0, |c| c.to_char() as u8));
+    out.push(p.queue.len().min(255) as u8);
+    for &q in p.queue.iter().take(255) {
+        out.push(q.to_char() as u8);
+    }
+    out.push(p.hold.map_or(0, |c| c.to_char() as u8));
+    out.push(p.can_hold as u8);
+    out.push(p.b2b as u8);
+    out.extend_from_slice(&p.ren.to_le_bytes());
+    out.extend_from_slice(&p.incoming.to_le_bytes());
+    out.extend_from_slice(&p.pieces.to_le_bytes());
+    out.extend_from_slice(&p.avg_piece_ms.to_le_bytes());
+}
+
+/// Encode a snapshot in the wire format (the reference implementation of the JS encoder).
+pub fn encode_snapshot(s: &Snapshot) -> Vec<u8> {
+    let mut out = Vec::with_capacity(320);
+    out.extend_from_slice(&SNAP_MAGIC);
+    out.extend_from_slice(&SNAP_VERSION.to_le_bytes());
+    out.push(if s.opp.is_some() { 1 } else { 0 });
+    write_player(&mut out, &s.me);
+    if let Some(o) = &s.opp {
+        write_player(&mut out, o);
+    }
+    out.extend_from_slice(&s.now.to_le_bytes());
+    out.extend_from_slice(&s.seed.to_le_bytes());
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Simulator move conversion
+// ---------------------------------------------------------------------------
+
+/// A move in the simulator's coordinate system (what the worker posts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimMove {
+    pub piece: Piece,
+    pub hold: bool,
+    pub rotation: u8,
+    pub x: i32,
+    pub y: i32,
+    pub tspin: u8,
+    pub input_count: u32,
+}
+
+/// Same conversion as the Cold Clear bridge's `simulator_anchor`: the I-piece anchor differs
+/// between SRS implementations, and the simulator's `y` grows downwards (row 0 at the top).
+pub fn to_sim(mv: &Move, input_count: u32) -> SimMove {
+    let piece = mv.pl.piece;
+    let rotation = mv.pl.rot;
+    let x_offset = match (piece, rotation) {
+        (Piece::I, 0) | (Piece::I, 3) => -1,
+        (Piece::I, 1) | (Piece::I, 2) => -2,
+        _ => 0,
+    };
+    let y_offset = match (piece, rotation) {
+        (Piece::I, 2) | (Piece::I, 3) => -1,
+        _ => 0,
+    };
+    SimMove {
+        piece,
+        hold: mv.hold,
+        rotation,
+        x: mv.pl.x as i32 + x_offset,
+        y: 39 - mv.pl.y as i32 + y_offset,
+        tspin: mv.pl.spin as u8,
+        input_count,
+    }
+}
+
+/// Inverse of [`to_sim`] (used by the native tests to replay an ABI move through v3core).
+pub fn from_sim(piece: Piece, rotation: u8, x: i32, y: i32) -> (i32, i32) {
+    let x_offset = match (piece, rotation) {
+        (Piece::I, 0) | (Piece::I, 3) => -1,
+        (Piece::I, 1) | (Piece::I, 2) => -2,
+        _ => 0,
+    };
+    let y_offset = match (piece, rotation) {
+        (Piece::I, 2) | (Piece::I, 3) => -1,
+        _ => 0,
+    };
+    (x - x_offset, 39 - (y - y_offset))
+}
+
+// ---------------------------------------------------------------------------
+// The long-lived bot
+// ---------------------------------------------------------------------------
+
+/// One bot instance. `Switch` keeps its mode/counters across decisions, so the same instance must
+/// live for a whole game. The piece history (`seen`) is maintained here because the simulator's
+/// snapshot only contains the visible window; it is used by the search to know the current 7-bag.
+pub struct V3Bot {
+    bot: bench::switch::Switch,
+    seen: Vec<Piece>,
+    window: Vec<Piece>,
+    pub nodes: u32,
+    last_nodes: u32,
+    decisions: u32,
+}
+
+fn empty_player() -> PlayerState {
+    let mut ps = PlayerState::new(0, 0);
+    ps.current = Piece::I;
+    ps.hold = None;
+    ps.queue.clear();
+    ps.seen = vec![Piece::I];
+    ps
+}
+
+/// The piece history implied by one visible window (current + preview). This is what the bot
+/// assumes on the first decision of a game.
+pub fn initial_seen(p: &SnapPlayer) -> Vec<Piece> {
+    let mut seen = Vec::with_capacity(p.queue.len() + 1);
+    if let Some(c) = p.current {
+        seen.push(c);
+    }
+    seen.extend_from_slice(&p.queue);
+    seen
+}
+
+/// Build the two `PlayerState`s the bot's `View` needs. Used by the ABI and by the native
+/// same-position test so both feed the engine identical state.
+pub fn view_for(snap: &Snapshot, seen: &[Piece]) -> (PlayerState, PlayerState) {
+    let me = player_state(&snap.me, seen);
+    let opp = match &snap.opp {
+        Some(o) => {
+            let seen = initial_seen(o);
+            player_state(o, &seen)
+        }
+        None => empty_player(),
+    };
+    (me, opp)
+}
+
+fn player_state(p: &SnapPlayer, seen: &[Piece]) -> PlayerState {
+    let mut ps = PlayerState::new(0, p.queue.len());
+    ps.board = Board { rows: p.rows };
+    ps.current = p.current.unwrap_or(Piece::I);
+    ps.queue = p.queue.clone();
+    // `PlayerState` has no `can_hold` flag (the native engine allows holding every piece). The
+    // simulator forbids a second hold until the next spawn, so when the snapshot says
+    // `canHold: false` we pretend the hold slot already contains the current piece: then the
+    // search's hold branch is a no-op (`alt == cur`) and only plain placements are considered.
+    // See proposed.patch for the small core change that makes this explicit.
+    ps.hold = if p.can_hold { p.hold } else { Some(ps.current) };
+    // The snapshot only carries a number, so treat it as garbage that is already confirmed:
+    // that is the conservative reading (it rises at the next lock).
+    ps.pending = p.incoming;
+    ps.incoming = Vec::new();
+    ps.pieces = p.pieces;
+    ps.ready_at = 0;
+    ps.last_pieces_ms = if p.avg_piece_ms > 0 {
+        vec![p.avg_piece_ms]
+    } else {
+        Vec::new()
+    };
+    ps.seen = seen.to_vec();
+    ps
+}
+
+/// Advance the drawn-piece history from one visible window.
+///
+/// The simulator calls `analyze` once per decision. Normally the window shifts by one piece
+/// (the new preview). A HOLD *swap* (non-empty hold slot) replaces the current piece but draws
+/// nothing, so the queue is unchanged and the history must not grow. Anything else is an unknown
+/// history (new game, custom sequence, preview length change) and resynchronises to the window.
+fn advance_history(seen: &mut Vec<Piece>, window: &mut Vec<Piece>, me: &SnapPlayer) {
+    let mut expected = Vec::with_capacity(me.queue.len() + 1);
+    if let Some(c) = me.current {
+        expected.push(c);
+    }
+    expected.extend_from_slice(&me.queue);
+    if seen.is_empty() {
+        *seen = expected.clone();
+    } else if expected != *window {
+        let n = window.len().saturating_sub(1);
+        if expected.len() == window.len() && expected.len() >= 2 && expected[1..] == window[1..] {
+            // HOLD swap: the queue did not move, nothing new was drawn.
+        } else if !window.is_empty() && expected.len() >= n && expected[..n] == window[1..] {
+            seen.extend_from_slice(&expected[n..]);
+        } else {
+            *seen = expected.clone();
+        }
+    }
+    *window = expected;
+}
+
+impl V3Bot {
+    pub fn new(nodes: u32, seed: u32) -> V3Bot {
+        install_settings();
+        let nodes = nodes.clamp(100, 2_000_000);
+        let mut bot = make_switch_from_spec(SPEC, nodes as usize);
+        bot.seed_game(seed as u64);
+        V3Bot {
+            bot,
+            seen: Vec::new(),
+            window: Vec::new(),
+            nodes,
+            last_nodes: 0,
+            decisions: 0,
+        }
+    }
+
+    /// The drawn-piece history the search uses for the 7-bag mask (exposed for tests).
+    pub fn seen(&self) -> &[Piece] {
+        &self.seen
+    }
+
+    fn update_seen(&mut self, me: &SnapPlayer) {
+        advance_history(&mut self.seen, &mut self.window, me);
+    }
+
+    /// One decision. `None` = no legal placement (the simulator treats that as a top-out).
+    pub fn analyze(&mut self, snap: &Snapshot) -> Option<SimMove> {
+        let _current = snap.me.current?;
+        self.update_seen(&snap.me);
+        let now = if snap.now > 0 {
+            snap.now
+        } else {
+            self.decisions.saturating_mul(250)
+        };
+        self.decisions = self.decisions.saturating_add(1);
+        let (me, opp) = view_for(snap, &self.seen);
+        let mv = self.bot.choose(&View {
+            me: &me,
+            opp: &opp,
+            now,
+        })?;
+        self.last_nodes = self.nodes;
+        Some(to_sim(&mv, (mv.inputs as u32).max(1)))
+    }
+
+    pub fn reset(&mut self) {
+        self.bot.reset();
+        self.seen.clear();
+        self.window.clear();
+        self.last_nodes = 0;
+        self.decisions = 0;
+    }
+
+    pub fn seed_game(&mut self, seed: u64) {
+        self.bot.seed_game(seed);
+    }
+
+    pub fn last_nodes(&self) -> u32 {
+        self.last_nodes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C ABI
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V3Move {
+    pub status: u32,
+    pub piece: u8,
+    pub hold: u8,
+    pub rotation: u8,
+    pub tspin: u8,
+    pub x: i32,
+    pub y: i32,
+    pub nodes: u32,
+    pub depth: u32,
+    pub input_count: u32,
+}
+
+#[no_mangle]
+pub extern "C" fn v3_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn v3_move_size() -> usize {
+    std::mem::size_of::<V3Move>()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn v3_alloc(size: usize) -> *mut u8 {
+    if size == 0 {
+        return std::ptr::null_mut();
+    }
+    let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
+    std::alloc::alloc_zeroed(layout)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn v3_dealloc(ptr: *mut u8, size: usize) {
+    if ptr.is_null() || size == 0 {
+        return;
+    }
+    let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
+    std::alloc::dealloc(ptr, layout);
+}
+
+#[no_mangle]
+pub extern "C" fn v3_create(nodes: u32, seed: u32) -> *mut V3Bot {
+    Box::into_raw(Box::new(V3Bot::new(nodes, seed)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn v3_destroy(bot: *mut V3Bot) {
+    if !bot.is_null() {
+        drop(Box::from_raw(bot));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn v3_reset(bot: *mut V3Bot) {
+    if !bot.is_null() {
+        (*bot).reset();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn v3_commit(_bot: *mut V3Bot) -> u32 {
+    // The v3 search is rebuilt from the snapshot on every decision; there is no retained tree
+    // to commit. Accepted for protocol compatibility.
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn v3_add_next_piece(_bot: *mut V3Bot, _piece: u8) -> u32 {
+    // The next snapshot already contains the full visible queue.
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn v3_node_count(bot: *const V3Bot) -> u32 {
+    if bot.is_null() {
+        0
+    } else {
+        (*bot).last_nodes()
+    }
+}
+
+/// Returns 1 = move written, 0 = no legal placement, 2 = malformed snapshot.
+#[no_mangle]
+pub unsafe extern "C" fn v3_analyze(
+    bot: *mut V3Bot,
+    snapshot: *const u8,
+    snapshot_len: u32,
+    out: *mut V3Move,
+) -> u32 {
+    if bot.is_null() || out.is_null() {
+        return 2;
+    }
+    let bytes = if snapshot.is_null() || snapshot_len == 0 {
+        return 2;
+    } else {
+        slice::from_raw_parts(snapshot, snapshot_len as usize)
+    };
+    let Some(snap) = decode_snapshot(bytes) else {
+        return 2;
+    };
+    let bot = &mut *bot;
+    let out = &mut *out;
+    *out = V3Move::default();
+    match bot.analyze(&snap) {
+        Some(m) => {
+            out.status = 1;
+            out.piece = m.piece.to_char() as u8;
+            out.hold = m.hold as u8;
+            out.rotation = m.rotation;
+            out.tspin = m.tspin;
+            out.x = m.x;
+            out.y = m.y;
+            out.nodes = bot.last_nodes();
+            out.depth = 0;
+            out.input_count = m.input_count;
+            1
+        }
+        None => 0,
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn p(c: char) -> Piece {
+        Piece::from_char(c).expect("piece")
+    }
+
+    fn window(current: char, queue: &str) -> SnapPlayer {
+        let mut s = SnapPlayer::default();
+        s.current = Some(p(current));
+        s.queue = queue.chars().map(p).collect();
+        s
+    }
+
+    fn chars(v: &[Piece]) -> String {
+        v.iter().map(|x| x.to_char()).collect()
+    }
+
+    #[test]
+    fn advance_draw_hold_swap_and_resync() {
+        let mut seen = Vec::new();
+        let mut win = Vec::new();
+        // first snapshot: the visible window is the whole history
+        advance_history(&mut seen, &mut win, &window('T', "ILJSZ"));
+        assert_eq!(chars(&seen), "TILJSZ");
+        // normal advance: I is played, L..O visible, O newly drawn
+        advance_history(&mut seen, &mut win, &window('I', "LJSZO"));
+        assert_eq!(chars(&seen), "TILJSZO");
+        // HOLD with an empty slot: I is held, L becomes current, P is drawn
+        advance_history(&mut seen, &mut win, &window('L', "JSZOT"));
+        assert_eq!(chars(&seen), "TILJSZOT");
+        // HOLD swap: L is held and I comes back; the queue does not move, nothing is drawn
+        advance_history(&mut seen, &mut win, &window('I', "JSZOT"));
+        assert_eq!(chars(&seen), "TILJSZOT");
+        // normal advance again
+        advance_history(&mut seen, &mut win, &window('J', "SZOTL"));
+        assert_eq!(chars(&seen), "TILJSZOTL");
+        // unknown history: resynchronise to the window
+        advance_history(&mut seen, &mut win, &window('S', "ZJLOT"));
+        assert_eq!(chars(&seen), "SZJLOT");
+    }
+}
+

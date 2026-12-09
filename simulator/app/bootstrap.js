@@ -59,7 +59,7 @@ document.addEventListener('DOMContentLoaded', () => {
         playerLabel.textContent = `PLAYER ${playerKey === 'p1' ? '1' : '2'} のAIモデル`;
         options.innerHTML = '';
         const selected = playerAiModelId(playerKey);
-        Object.values(AI_MODEL_CATALOG).forEach(model => {
+        Object.values(AI_MODEL_CATALOG).filter(model => aiModelAvailable(model.id)).forEach(model => {
             const button = document.createElement('button');
             button.type = 'button';
             button.className = `ai-model-option${model.id === selected ? ' selected' : ''}`;
@@ -195,6 +195,7 @@ document.addEventListener('DOMContentLoaded', () => {
         gameSettings.debugEnabled = Boolean(enabled);
         saveGameSettings();
         applyDebugModeUi();
+        updateAiModelBadges();
     }
 
     if (modeTitle) {

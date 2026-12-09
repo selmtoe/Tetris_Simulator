@@ -29,17 +29,24 @@ const AI_MODEL_CATALOG = Object.freeze({
         description: '自作エンジン（ai-v3）のDAG探索。自己対局で学習した重み。',
         workerUrl: './simulator/workers/v3ai-worker.js?v=integer-ai-1'
     }),
-    'ga-v1': Object.freeze({
-        id: 'ga-v1',
-        name: 'GA v1（相手盤面・対戦用）',
-        shortName: 'GA v1',
-        description: '相手の盤面・HOLD・見えるNEXTを参照する学習個体。2P対戦専用。',
-        requiresOpponent: true
+    'ren-ai': Object.freeze({
+        id: 'ren-ai',
+        name: 'REN AI（実験・デバッグ専用）',
+        shortName: 'REN AI',
+        description: '自作エンジン（ai-v3）＋学習した「REN積み込み開始」判断（予測+2以上で開始）。3万ノード固定。デバッグモードでのみ選択可。',
+        workerUrl: './simulator/workers/ren-ai-worker.js?v=ren-ai-1',
+        debugOnly: true,
+        sendsOpponent: true
     })
 });
 
+function aiModelAvailable(modelId) {
+    const model = AI_MODEL_CATALOG[modelId];
+    return Boolean(model) && (!model.debugOnly || gameSettings.debugEnabled === true);
+}
+
 function normalizeAiModelId(modelId) {
-    return Object.prototype.hasOwnProperty.call(AI_MODEL_CATALOG, modelId)
+    return Object.prototype.hasOwnProperty.call(AI_MODEL_CATALOG, modelId) && aiModelAvailable(modelId)
         ? modelId
         : 'cold-clear';
 }
@@ -51,7 +58,7 @@ function playerAiModelId(playerId) {
 
 function aiStartBlockReason(mode, playerOneIsAi, modelId) {
     return mode === '1P' && playerOneIsAi && AI_MODEL_CATALOG[normalizeAiModelId(modelId)].requiresOpponent
-        ? 'GA v1は相手の盤面を評価する2P対戦専用AIです。MODEを2Pに切り替えるか、1PではCold Clearを選んでください。'
+        ? `${AI_MODEL_CATALOG[normalizeAiModelId(modelId)].name}は2P対戦専用AIです。MODEを2Pに切り替えてください。`
         : '';
 }
 
