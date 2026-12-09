@@ -92,6 +92,7 @@ pub fn seed_quality(code: i32) -> i32 {
     }
 }
 
+#[derive(Clone)]
 pub struct SideSummary { pub max_h: f32, pub holes: f32, pub incoming: f32, pub b2b: f32, pub ren: f32, pub hf4: f32 }
 
 pub fn side_summary(b: &Board, b2b: bool, ren: i32, incoming: u32) -> SideSummary {

@@ -18,15 +18,18 @@ pub struct SB { pub board: Board, pub queue: Vec<Piece>, pub hold: Option<Piece>
 #[derive(Clone, Copy)]
 struct Edge { mv: Move, rv: i32, atk: i32, child: u32 }
 
+#[derive(Clone)]
 enum Kids { Known(Vec<Edge>), Spec(Vec<(Piece, Vec<Edge>)>) }
 
 /// Compact node: children lists and extra parents live in side arenas (`kids`, `xparents`).
+#[derive(Clone)]
 struct Node { val: i32, spike: i32, kids: u32, p_first: u32, p_extra: u32, depth: u16, death: bool }
 const NONE: u32 = u32::MAX;
 impl Node {
     #[inline] fn new(val: i32, depth: u16) -> Node { Node { val, spike: 0, kids: NONE, p_first: NONE, p_extra: NONE, depth, death: false } }
 }
 
+#[derive(Clone)]
 pub struct NnCtx { pub mlp: std::sync::Arc<crate::nn::Mlp>, pub scale: f32, pub opp: crate::features::SideSummary, pub root_pending: u32 }
 
 /// Identity hasher for keys that already are 64-bit hashes (the SipHash board key).
@@ -140,10 +143,12 @@ fn advance_s(sb: &mut S, mv: &Move) -> (u32, u32, bool, bool) {
     (lines, info.attack, info.b2b_bonus, info.pc)
 }
 
+#[derive(Clone)]
 struct Child { mv: Move, key: u64, sv: i32, rv: i32, atk: i32 }
 
 /// Per-expansion cache of non-hold move lists for one board (chance nodes reuse the
 /// same board for every possible next piece).
+#[derive(Clone)]
 struct GenCache { v: [Vec<Move>; 7], valid: u8 }
 impl GenCache {
     fn new() -> GenCache { GenCache { v: Default::default(), valid: 0 } }
@@ -159,6 +164,7 @@ impl GenCache {
     }
 }
 
+#[derive(Clone)]
 pub struct CcSearch {
     nodes: Vec<Node>, kids: Vec<Kids>, xparents: Vec<Vec<u32>>, maps: Vec<KeyMap>, root: SB, root_s: S, pub w: StdW, rng: Rng, pub nn: Option<NnCtx>,
     // reusable scratch buffers
@@ -479,6 +485,92 @@ impl CcSearch {
 
     pub fn node_count(&self) -> usize { self.nodes.len() }
 
+    /// Keep the tree for the next decision: the move `mv` was played from the root and `new_root` is the real
+    /// position now (one more piece revealed at the end of the queue). Keeps the subtree under that move;
+    /// chance nodes whose piece is now known become plain nodes for it; values, keys and parent links are
+    /// rebuilt for the new root. Returns false (tree unusable, caller searches fresh) when the real position
+    /// is not the one this move leads to (garbage rose, another bot played, ...).
+    pub fn reroot(&mut self, mv: &Move, new_root: SB, w: StdW) -> bool {
+        let k0 = self.nodes[0].kids;
+        if k0 == NONE { return false; }
+        let child = match &self.kids[k0 as usize] {
+            Kids::Known(edges) => match edges.iter().find(|e| e.mv == *mv) { Some(e) => e.child, None => return false },
+            Kids::Spec(_) => return false,
+        };
+        if self.nodes[child as usize].death { return false; }
+        let mut pred = self.root.clone();
+        advance(&mut pred, mv);
+        let nq = pred.queue.len();
+        if new_root.board != pred.board || new_root.hold != pred.hold || new_root.b2b != pred.b2b || new_root.ren != pred.ren
+            || new_root.queue.len() != nq + 1 || new_root.queue[..nq] != pred.queue[..]
+            || new_root.bag != bag_after_push(pred.bag, new_root.queue[nq]) || new_root.queue.len() >= QN { return false; }
+        // breadth-first from the child with the real states (depth grows by one per edge, so parents come first)
+        let need_spec = |s: &S| s.qlen == 0 || (s.hold.is_none() && s.qlen < 2);
+        let n_old = self.nodes.len();
+        let mut remap = vec![NONE; n_old];
+        let mut order: Vec<u32> = vec![child];
+        let mut states: Vec<S> = vec![S::from_sb(&new_root)];
+        remap[child as usize] = 0;
+        let mut new_kids: Vec<Option<Kids>> = Vec::new();
+        let mut i = 0;
+        while i < order.len() {
+            let old = order[i];
+            let s = states[i];
+            let ki = self.nodes[old as usize].kids;
+            let mut visit = |cid: u32, c: S, order: &mut Vec<u32>, states: &mut Vec<S>| -> u32 {
+                if remap[cid as usize] == NONE { remap[cid as usize] = order.len() as u32; order.push(cid); states.push(c); }
+                remap[cid as usize]
+            };
+            let nk = if ki == NONE { None } else {
+                match &self.kids[ki as usize] {
+                    Kids::Known(es) => Some(Kids::Known(es.iter().map(|e| { let mut c = s; advance_s(&mut c, &e.mv); Edge { child: visit(e.child, c, &mut order, &mut states), ..*e } }).collect())),
+                    Kids::Spec(gs) if need_spec(&s) => Some(Kids::Spec(gs.iter().map(|(p, es)| {
+                        let mut c0 = s; c0.push(*p); c0.bag = bag_after_push(s.bag, *p);
+                        (*p, es.iter().map(|e| { let mut c = c0; advance_s(&mut c, &e.mv); Edge { child: visit(e.child, c, &mut order, &mut states), ..*e } }).collect())
+                    }).collect())),
+                    Kids::Spec(gs) => {
+                        // the piece this chance node guessed is now known: keep only its group
+                        let known = s.q[s.qlen as usize - 1];
+                        gs.iter().find(|(p, _)| *p == known).map(|(_, es)| Kids::Known(es.iter().map(|e| {
+                            let mut c = s; advance_s(&mut c, &e.mv); Edge { child: visit(e.child, c, &mut order, &mut states), ..*e } }).collect()))
+                    }
+                }
+            };
+            new_kids.push(nk);
+            i += 1;
+        }
+        let cd = self.nodes[child as usize].depth;
+        let mut nodes: Vec<Node> = Vec::with_capacity(order.len().max(1 << 16));
+        let mut kids: Vec<Kids> = Vec::with_capacity(order.len());
+        let mut maps: Vec<KeyMap> = vec![KeyMap::default()];
+        for (j, &old) in order.iter().enumerate() {
+            let o = &self.nodes[old as usize];
+            let mut n = Node::new(o.val, o.depth - cd);
+            n.spike = o.spike; n.death = o.death;
+            if let Some(k) = new_kids[j].take() { n.kids = kids.len() as u32; kids.push(k); }
+            let d = n.depth as usize;
+            while maps.len() <= d { maps.push(KeyMap::default()); }
+            if j > 0 { maps[d].insert(key_s(&states[j]), j as u32); }
+            nodes.push(n);
+        }
+        self.nodes = nodes; self.kids = kids; self.maps = maps; self.xparents.clear();
+        let mut links: Vec<(u32, u32)> = Vec::new();
+        for (j, n) in self.nodes.iter().enumerate() {
+            if n.kids == NONE { continue; }
+            match &self.kids[n.kids as usize] {
+                Kids::Known(es) => for e in es { links.push((e.child, j as u32)); },
+                Kids::Spec(gs) => for (_, es) in gs { for e in es { links.push((e.child, j as u32)); } },
+            }
+        }
+        for (c, p) in links { self.add_parent(c, p); }
+        // values bottom-up (children before parents), with the known pieces
+        for j in (0..self.nodes.len()).rev() { self.recompute(j as u32); }
+        self.root_s = S::from_sb(&new_root);
+        self.root = new_root;
+        self.w = w;
+        true
+    }
+
     /// Candidates best-first: (move, value, spike, attack, board after).
     pub fn candidates(&self) -> Vec<(Move, i32, i32, i32, Board)> {
         let mut out = Vec::new();
@@ -515,9 +607,16 @@ pub fn rerank_ren(cands: &mut Vec<(Move, i32, i32, i32, Board)>, root: &SB, wr: 
 }
 
 #[derive(Clone)]
-pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label: String, pub mlp: Option<std::sync::Arc<crate::nn::Mlp>>, pub nn_scale: f32 }
+pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label: String, pub mlp: Option<std::sync::Arc<crate::nn::Mlp>>, pub nn_scale: f32,
+    /// V3_REUSE=1: the tree of the last decision and the move played (kept for the next decision)
+    pub keep: Option<Box<(CcSearch, Move)>>, pub reuse: bool }
 
-impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0 } } }
+impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on() } } }
+
+fn reuse_on() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| crate::cfg::var("V3_REUSE").map_or(false, |x| x == "1"))
+}
 
 pub fn root_from_view(v: &View) -> SB {
     let me = v.me;
@@ -536,13 +635,24 @@ pub fn root_from_view(v: &View) -> SB {
 impl Bot for CcStyleBot {
     fn box_clone(&self) -> Box<dyn Bot> { Box::new(self.clone()) }
     fn name(&self) -> String { self.label.clone() }
-    fn seed_game(&mut self, seed: u64) { self.seed = seed; }
+    fn seed_game(&mut self, seed: u64) { self.seed = seed; self.keep = None; }
+    fn reset(&mut self) { self.keep = None; }
     fn choose(&mut self, v: &View) -> Option<Move> {
+        let m = self.choose_inner(v);
+        match (m, self.keep.as_mut()) { (Some(mv), Some(k)) => k.1 = mv, _ => self.keep = None }
+        m
+    }
+}
+
+impl CcStyleBot {
+    fn choose_inner(&mut self, v: &View) -> Option<Move> {
         self.seed = self.seed.wrapping_add(1);
         let mut w = self.w.clone();
         let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
         w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
-        let mut s = CcSearch::new(root_from_view(v), w, self.seed);
+        let kept = self.keep.take().and_then(|b| { let (mut s, mv) = *b; if s.reroot(&mv, root_from_view(v), w.clone()) { Some(s) } else { None } });
+        if crate::cfg::var("V3_REUSE_DBG").is_ok() { eprintln!("REUSE {} kept {}", self.label, kept.as_ref().map_or(0, |s| s.node_count())); }
+        let mut s = kept.unwrap_or_else(|| CcSearch::new(root_from_view(v), w, self.seed));
         if let Some(m) = &self.mlp {
             let opp = crate::features::side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
             s.nn = Some(NnCtx { mlp: m.clone(), scale: self.nn_scale, opp, root_pending: v.me.pending });
@@ -550,10 +660,11 @@ impl Bot for CcStyleBot {
         let mut fails = 0;
         while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
         let mut cands = s.candidates();
+        self.keep = if self.reuse { cands.first().map(|c| Box::new((s, c.0))) } else { None };
         if cands.is_empty() && !self.w.tall_ok {
             // every move was pruned by the height-22 safety margin, but the sim only ends the game when the
             // spawn area is blocked: search again with the sim's rule instead of giving up
-            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale };
+            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse };
             b.w.tall_ok = true;
             return b.choose(v);
         }
