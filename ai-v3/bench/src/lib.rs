@@ -215,6 +215,47 @@ pub mod switch {
             Some((l[0].clone(), l[1].clone(), l[2].clone(), l[3][0]))
         }).as_ref()
     }
+    /// REN-start predictor (V3_PRED = text file from train/export_pred.py): MLP over [t s, n, xf(8), side features];
+    /// returns 12 * (p_win - p_loss) of "start the stack now" (futures of V3_OWIN after the decision).
+    pub struct PredModel { pub n_in: usize, pub keep: Vec<usize>, pub mu: Vec<f32>, pub sd: Vec<f32>, pub layers: Vec<(usize, usize, Vec<f32>, Vec<f32>)> }
+    impl PredModel {
+        pub fn load(path: &str) -> PredModel {
+            let t = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("V3_PRED {path}: {e}"));
+            let mut l = t.lines();
+            let mut nums = |l: Option<&str>| -> Vec<f32> { l.unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect() };
+            let n_in = nums(l.next())[0] as usize;
+            let keep: Vec<usize> = nums(l.next()).iter().map(|&x| x as usize).collect();
+            let (mu, sd) = (nums(l.next()), nums(l.next()));
+            let mut layers = Vec::new();
+            while let Some(h) = l.next() {
+                if h.trim().is_empty() { continue; }
+                let d: Vec<usize> = h.split_whitespace().map(|x| x.parse().unwrap()).collect();
+                let (w, b) = (nums(l.next()), nums(l.next()));
+                assert!(w.len() == d[0] * d[1] && b.len() == d[0]);
+                layers.push((d[0], d[1], w, b));
+            }
+            PredModel { n_in, keep, mu, sd, layers }
+        }
+        /// softmax(win, loss, draw) of the raw input -> 12 * (p_win - p_loss)
+        pub fn predict(&self, raw: &[f32]) -> f32 {
+            assert_eq!(raw.len(), self.n_in, "V3_PRED input size");
+            let mut x: Vec<f32> = self.keep.iter().enumerate().map(|(j, &i)| (raw[i] - self.mu[j]) / self.sd[j]).collect();
+            for (li, (o, n, w, b)) in self.layers.iter().enumerate() {
+                let mut y = b.clone();
+                for r in 0..*o { for c in 0..*n { y[r] += w[r * n + c] * x[c]; } }
+                if li + 1 < self.layers.len() { for v in y.iter_mut() { *v = v.max(0.0); } }
+                x = y;
+            }
+            let m = x.iter().cloned().fold(f32::MIN, f32::max);
+            let e: Vec<f32> = x.iter().map(|v| (v - m).exp()).collect();
+            let z: f32 = e.iter().sum();
+            12.0 * (e[0] - e[1]) / z
+        }
+    }
+    pub fn pred_model() -> Option<&'static PredModel> {
+        static M: std::sync::OnceLock<Option<PredModel>> = std::sync::OnceLock::new();
+        M.get_or_init(|| v3core::cfg::var("V3_PRED").ok().map(|p| PredModel::load(&p))).as_ref()
+    }
     pub struct Switch {
         pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32, pub sp: u32, pub force: Vec<u32>,
@@ -239,6 +280,40 @@ pub mod switch {
                      restarts: self.restarts, e_max: self.e_max, last_end: self.last_end, force_stop: self.force_stop, at: self.at, target: self.target,
                      max_pieces: self.max_pieces, max_h: self.max_h, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone() }
+        }
+        /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
+        fn pick_well(&self, me: &v3core::game::PlayerState) -> i8 {
+                        // choose among the allowed wells (V3_WELLS, default "3"): most room = height cap - well floor
+                        let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                        let edge_cap: i32 = v3core::cfg::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
+                        let cap = |w: i32| if (2..=4).contains(&w) { self.max_h } else { edge_cap.min(self.max_h) };
+                        let hfw = |w: i32| if v3core::cfg::var("V3_TRIG_HF").is_ok() { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { 0 };
+                        // V3_WCHOOSE=1: pick the well by terrain: standing fuel rows, then how far the sides tower over the 4 well columns
+                        let wch = v3core::cfg::var("V3_WCHOOSE").map_or(false, |x| x == "1");
+                        let soft = |w: i32| if wch { let h = me.board.heights(); let top = (w..w + 4).map(|x| h[x as usize]).max().unwrap_or(0);
+                            (0..10).filter(|&x| x < w || x >= w + 4).map(|x| (h[x as usize] - top).clamp(0, 8)).sum::<i32>() } else { 0 };
+                        let hfw2 = |w: i32| if wch { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { hfw(w) };
+                        let best = wells.iter().copied().max_by_key(|&w| (hfw2(w), soft(w), cap(w) - v3core::features::well_floor(&me.board, w), -(w - 3).abs())).unwrap_or(3);
+                        best as i8
+        }
+        /// Decision features of starting the stack now in well w: [xf (8)] as recorded with V3_XF.
+        fn xf_now(v: &View, w: i32) -> Vec<f32> {
+            let me = v.me;
+            let h = me.board.heights();
+            let top = (w..w + 4).map(|x| h[x as usize]).max().unwrap_or(0);
+            let soft: i32 = (0..10).filter(|&x| x < w || x >= w + 4).map(|x| (h[x as usize] - top).clamp(0, 8)).sum();
+            let ofc = opp_forecast(v, 15, 2, v.now as u64 ^ 0x0ff5);
+            vec![w as f32, plan_floor(&me.board, 4, Some(w)).hf as f32, soft as f32, ofc, v.opp.board.height_max() as f32,
+                 me.total_incoming() as f32, v.opp.total_incoming() as f32, v3core::features::well_floor(&me.board, w) as f32]
+        }
+        fn side_now(v: &View) -> Vec<f32> {
+            let me = v.me;
+            let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+            let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
+            let mut f = [0f32; NF];
+            let bag = v3core::ccsearch::root_from_view(v).bag;
+            features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+            f.to_vec()
         }
         fn choose_inner(&mut self, v: &View) -> Option<Move> {
             let me = v.me;
@@ -270,7 +345,7 @@ pub mod switch {
             });
             // model trigger (V3_TMODEL = ridge model from situ_export.py): in the wider set (floor <= V3_TMODEL_FLOOR, incoming <= V3_TMODEL_INC)
             // start stacking when the predicted win gain over normal play is above V3_TMODEL_THR
-            let trig = trig || (self.mode == Mode::Normal && self.at.is_none() && self.n >= 15 && (self.last_end == 0 || self.n >= self.last_end + v3core::cfg::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10))
+            let mut trig = trig || (self.mode == Mode::Normal && self.at.is_none() && self.n >= 15 && (self.last_end == 0 || self.n >= self.last_end + v3core::cfg::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10))
                 && tmodel().map_or(false, |m| {
                     let fl: i32 = v3core::cfg::var("V3_TMODEL_FLOOR").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
                     let inc: u32 = v3core::cfg::var("V3_TMODEL_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(4);
@@ -298,6 +373,16 @@ pub mod switch {
                     let spaced = last_c.map_or(true, |c| self.n >= c + cgap) && (self.last_end == 0 || self.n >= self.last_end + rgap);
                     if self.n >= cmin && spaced && me.pending + me.total_incoming() <= max_inc && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr) {
                         self.info.lock().unwrap().cand.push((self.n, v.now));
+                        // V3_PRED: start the stack at this candidate when the predicted 12 * (p_win - p_loss) >= V3_PRED_THR
+                        if let Some(m) = pred_model() {
+                            let thr: f32 = v3core::cfg::var("V3_PRED_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(2.0);
+                            let w = self.pick_well(me) as i32;
+                            let mut x = vec![v.now as f32 / 1000.0, self.n as f32];
+                            x.extend(Self::xf_now(v, w)); x.extend(Self::side_now(v));
+                            let e = m.predict(&x);
+                            if v3core::cfg::var("V3_PREDLOG").is_ok() { eprintln!("PRED g{} n{} t{} well {} -> {:+.2}", self.gseed, self.n, v.now, w, e); }
+                            if e >= thr { trig = true; }
+                        }
                     }
                 }
             }
@@ -323,20 +408,7 @@ pub mod switch {
                 self.mode = Mode::Stack; self.sp = 0;
                 self.stack.w.st_well = match v3core::cfg::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
                     Some(w) => w,
-                    None => {
-                        // choose among the allowed wells (V3_WELLS, default "3"): most room = height cap - well floor
-                        let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                        let edge_cap: i32 = v3core::cfg::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
-                        let cap = |w: i32| if (2..=4).contains(&w) { self.max_h } else { edge_cap.min(self.max_h) };
-                        let hfw = |w: i32| if v3core::cfg::var("V3_TRIG_HF").is_ok() { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { 0 };
-                        // V3_WCHOOSE=1: pick the well by terrain: standing fuel rows, then how far the sides tower over the 4 well columns
-                        let wch = v3core::cfg::var("V3_WCHOOSE").map_or(false, |x| x == "1");
-                        let soft = |w: i32| if wch { let h = me.board.heights(); let top = (w..w + 4).map(|x| h[x as usize]).max().unwrap_or(0);
-                            (0..10).filter(|&x| x < w || x >= w + 4).map(|x| (h[x as usize] - top).clamp(0, 8)).sum::<i32>() } else { 0 };
-                        let hfw2 = |w: i32| if wch { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { hfw(w) };
-                        let best = wells.iter().copied().max_by_key(|&w| (hfw2(w), soft(w), cap(w) - v3core::features::well_floor(&me.board, w), -(w - 3).abs())).unwrap_or(3);
-                        best as i8
-                    }
+                    None => self.pick_well(me),
                 };
                 if !(2..=4).contains(&(self.stack.w.st_well as i32)) {
                     let edge_cap: i32 = v3core::cfg::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
@@ -346,13 +418,7 @@ pub mod switch {
                 if v3core::cfg::var("V3_XF").is_ok() {
                     // extra decision features: chosen well, its standing fuel rows, how far the sides tower over it,
                     // opponent attack forecast over 15 of our pieces, opponent max height, garbage on its way to each side
-                    let w = self.stack.w.st_well as i32;
-                    let h = me.board.heights();
-                    let top = (w..w + 4).map(|x| h[x as usize]).max().unwrap_or(0);
-                    let soft: i32 = (0..10).filter(|&x| x < w || x >= w + 4).map(|x| (h[x as usize] - top).clamp(0, 8)).sum();
-                    let ofc = opp_forecast(v, 15, 2, v.now as u64 ^ 0x0ff5);
-                    let xf = vec![w as f32, plan_floor(&me.board, 4, Some(w)).hf as f32, soft as f32, ofc, v.opp.board.height_max() as f32,
-                                  me.total_incoming() as f32, v.opp.total_incoming() as f32, v3core::features::well_floor(&me.board, w) as f32];
+                    let xf = Self::xf_now(v, self.stack.w.st_well as i32);
                     self.info.lock().unwrap().xf = xf;
                 }
             }
