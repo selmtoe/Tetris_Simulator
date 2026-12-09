@@ -9,6 +9,7 @@
 //! rows: seed,side,n,t,futures,stack_w,stack_l,stack_d,stack_maxren,stack_fuel,stack_sent_diff,decided,xf...,features...
 //! The REN branch is played only V3_OWIN ms (default 60000) past the decision; the decision = more wins than losses.
 //! (rows since V3_OMARGIN: after stack_d come short_w,short_l = wins/losses within V3_OSHORT ms of the decision)
+//! (rows since V3_OMAXL+dt: after short_w,short_l comes dt = decided futures as +secs/-secs after the decision, ';'-joined, '_' if none)
 //! games: seed,side,never_result,never_sent_diff,oracle_result,oracle_sent_diff,decisions,stacks,oracle_time_ms
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -110,6 +111,7 @@ fn main() {
                 // win the game, or did we die? (no-REN play mostly survives; draws = neither within the window)
                 let (mut sw, mut sl, mut sd) = (0, 0, 0);
                 let (mut w2, mut l2) = (0, 0);
+                let mut dts: Vec<String> = Vec::new(); // decided futures: +secs (win) / -secs (loss) after the decision
                 let (mut mr, mut fu, mut sdf) = (0f32, 0f32, 0f32);
                 let mut feats: Vec<f32> = Vec::new();
                 let mut fs = force.clone(); fs.push(n);
@@ -125,6 +127,7 @@ fn main() {
                         eprintln!("CHECK ok seed{seed} n{n} f{f}");
                     }
                     match outcome(&rr, side) { 1 => sw += 1, -1 => sl += 1, _ => sd += 1 }
+                    match outcome(&rr, side) { 1 => dts.push(format!("+{:.1}", (rr.time_ms - t) as f32 / 1000.0)), -1 => dts.push(format!("-{:.1}", (rr.time_ms - t) as f32 / 1000.0)), _ => {} }
                     if rr.time_ms <= t + short { match outcome(&rr, side) { 1 => w2 += 1, -1 => l2 += 1, _ => {} } }
                     mr += rr.max_ren[side] as f32; fu += ri.fuel_reached as f32; sdf += sdiff(&rr, side) as f32;
                     if feats.is_empty() { feats = ri.xf.iter().chain(ri.f.iter()).copied().collect(); }
@@ -132,9 +135,9 @@ fn main() {
                 let take = sw - sl >= margin && sw > 0 && sl <= maxl;
                 let nf = futures as f32;
                 let fstr: Vec<String> = feats.iter().map(|x| format!("{x:.4}")).collect();
-                let line = format!("{seed},{side},{n},{t},{futures},{sw},{sl},{sd},{w2},{l2},{:.2},{:.2},{:.2},{},{}
+                let line = format!("{seed},{side},{n},{t},{futures},{sw},{sl},{sd},{w2},{l2},{},{:.2},{:.2},{:.2},{},{}
 ",
-                    mr / nf, fu / nf, sdf / nf, take as u8, fstr.join(","));
+                    if dts.is_empty() { "_".to_string() } else { dts.join(";") }, mr / nf, fu / nf, sdf / nf, take as u8, fstr.join(","));
                 rows.lock().unwrap().write_all(line.as_bytes()).unwrap();
                 eprintln!("seed{seed} n{n} stack {sw}-{sl}-{sd} -> {}", if take { "STACK" } else { "no" });
                 if take { force.push(n); } else { cur = Some((r, bi)); }
