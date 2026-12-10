@@ -712,7 +712,7 @@ impl CcStyleBot {
             let wl = well.unwrap_or(3);
             let holes = |b: &Board| if hf { crate::features::side_holes_above_floor(b, wl) } else { crate::eval::board_features(b).holes };
             let (h0, i0) = (holes(&b0), crate::features::plan_floor(&b0, 4, well).intrude);
-            let tmp_ok = self.w.st_hollow != 0;
+            let tmp_ok = self.w.st_hollow != 0 && crate::cfg::var("V3_TMPOK").map_or(true, |x| x != "0");
             let bad = |b: &Board| (!tmp_ok && holes(b) > h0) || crate::features::plan_floor(b, 4, well).intrude > i0;
             // V3_WELLFIRST=1: keeping the REN well open comes first: a move that adds cells to the well columns above
             // the root well floor (other than making a clean 3/6-cell seed) is worse than any side hole
