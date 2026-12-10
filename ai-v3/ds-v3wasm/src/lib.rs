@@ -51,7 +51,10 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("V3_TIMECAP", "600000"),
     ("V3_OWIN", "30000"),
     ("V3_REND", "0.5"),
-    ("V3_TRIG_GAP", "10"),
+    // the learned predictor judges every piece: no rule pre-filter (gap, piece count, well floor, incoming)
+    ("V3_TRIG_GAP", "0"),
+    // after a REN ends, return to normal play and keep judging (otherwise the switch stops after one REN)
+    ("V3_RETRIG", "1"),
     ("V3_HOLEFLOOR", "1"),
     ("V3_DEFICIT", "150"),
     ("V3_FLAT", "1"),
@@ -59,10 +62,10 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("V3_WELLS", "0,1,2,3,4,5,6"),
     ("V3_WCHOOSE", "1"),
     ("V3_XF", "1"),
-    ("V3_CANDTHR", "10"),
-    ("V3_CAND_INC", "4"),
-    ("V3_CAND_GAP", "30"),
-    ("V3_CAND_MIN", "20"),
+    ("V3_CANDTHR", "99"),
+    ("V3_CAND_INC", "999"),
+    ("V3_CAND_GAP", "0"),
+    ("V3_CAND_MIN", "0"),
     ("V3_PRED_THR", "2"),
     ("V3_SEEDQ", "0"),
 ];
