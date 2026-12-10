@@ -315,6 +315,13 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
                 // seed strength from the seed table; cells above the fuel top in side columns that hold a hole
                 // (garbage hole) bury that hole deeper and make that side taller: penalise them
                 v += w.st_seed3 * crate::features::seed_quality(p.res) / 50;
+                // V3_STRICT_W=x: inside the search, every hollow and every row the garbage-hole column stands above the
+                // lowest side column costs x, so the stacker plans around dead ends instead of meeting them at the root
+                let sw = strict_w();
+                if sw != 0 {
+                    let wl = if w.st_well >= 0 { w.st_well as i32 } else { p.s };
+                    v -= sw * (crate::features::hollows(b0) + crate::features::hole_col_excess(b0, wl));
+                }
                 if w.st_balance != 0 && p.s >= 1 && p.s <= 5 {
                     // fuel rows need both sides; the stop comes from the higher side: keep the two tops level
                     let colh = |x: i32| (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
@@ -364,3 +371,5 @@ fn attack_hint(lines: u32, spin: Spin, ren_after: i32, pc: bool) -> i32 {
     let base = match spin { Spin::Full => [0, 2, 4, 6, 6][lines as usize], _ => [0, 0, 1, 2, 4][lines as usize] };
     base + COMBO_TABLE[(ren_after.max(0) as usize).min(11)]
 }
+
+fn strict_w() -> i32 { static W: std::sync::OnceLock<i32> = std::sync::OnceLock::new(); *W.get_or_init(|| crate::cfg::var("V3_STRICT_W").ok().and_then(|x| x.parse().ok()).unwrap_or(0)) }
