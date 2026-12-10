@@ -143,7 +143,8 @@ pub mod switch {
         s.w.ren_root = e("V3_SREN", 0); s.w.ren_k = e("V3_SRENK", 8) as u8; // REN-expectation rerank while stacking
         s.w.st_holefloor = e("V3_HOLEFLOOR", 0) == 1;
         s.w.st_balance = -e("V3_BALANCE", 0);
-        s.w.st_deficit = -e("V3_DEFICIT", 0); // per missing side cell below that side's top
+        s.w.st_deficit = -e("V3_DEFICIT", 0);
+        s.w.st_hollow = -e("V3_SHOLLOW", 0); s.w.st_step = -e("V3_SSTEP", 0); s.w.st_hcx = -e("V3_SHCX", 0); // per missing side cell below that side's top
         s.w.st_ren = e("V3_STREN", 300); s.w.st_ren_k = e("V3_STRENK", 6) as u8; // rerank by REN length if started right after
         // a tall stack is the point: soften the height terms
         // building high on the sides is the point of stacking (danger is handled by the stop rules):
@@ -524,6 +525,11 @@ pub mod switch {
                 } else {
                     i.stack_pieces += 1; self.sp += 1;
                     drop(i);
+                    // root values of the shape terms; a reused search tree was scored with the old ones
+                    let h0 = v3core::features::hollows(&me.board);
+                    let hc = v3core::features::garbage_hole(&me.board, me.gmask, self.stack.w.st_well as i32).map_or(-1, |x| x as i8);
+                    if h0 != self.stack.w.st_h0 || hc != self.stack.w.st_hc { self.stack.keep = None; }
+                    self.stack.w.st_h0 = h0; self.stack.w.st_hc = hc;
                     let m = self.stack.choose(v);
                     // V3_STRICT=1: no hollow-free move that keeps the garbage-hole column lowest -> do not stack on:
                     // start the REN if one can start, else back to normal play
