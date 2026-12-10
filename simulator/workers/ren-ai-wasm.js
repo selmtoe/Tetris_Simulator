@@ -127,7 +127,7 @@ class V3WasmBridge {
         if (!this.movePtr) throw new Error('v3 WASM move buffer allocation failed.');
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-1') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-2') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
@@ -173,6 +173,11 @@ class V3WasmBridge {
 
     nodeCount(handle) {
         return handle ? this.exports.v3_node_count(handle) >>> 0 : 0;
+    }
+
+    /** 0 normal, 1 stacking, 2 REN, 3 normal after a REN (0 if the module has no v3_mode). */
+    mode(handle) {
+        return handle && this.exports.v3_mode ? this.exports.v3_mode(handle) >>> 0 : 0;
     }
 
     /** Run one decision. Returns a Cold Clear shaped move or null when nothing fits. */

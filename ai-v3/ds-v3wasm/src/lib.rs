@@ -690,6 +690,13 @@ pub unsafe extern "C" fn v3_destroy(bot: *mut V3Bot) {
     }
 }
 
+/// The switch's mode after the last decision: 0 normal, 1 stacking, 2 REN, 3 normal after a REN.
+#[no_mangle]
+pub unsafe extern "C" fn v3_mode(bot: *const V3Bot) -> u32 {
+    if bot.is_null() { return 0; }
+    (*bot).bot.info.lock().map(|i| i.mode_now as u32).unwrap_or(0)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn v3_reset(bot: *mut V3Bot) {
     if !bot.is_null() {

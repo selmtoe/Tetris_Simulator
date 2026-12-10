@@ -10,7 +10,7 @@
 
 'use strict';
 
-importScripts('./v3-wasm.js?v=v3-2');
+importScripts('./v3-wasm.js?v=v3-3');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own10` (10k nodes). The simulator's Cold Clear node limits are much
@@ -59,7 +59,7 @@ function postAnalysis(data) {
     const move = bridge.analyze(bot, data);
     self.postMessage({
         type: 'debug',
-        message: `${reset ? 'Tree RESET' : 'Tree REUSED'} (v3 REN AI); node budget=${botNodes}`
+        message: `${reset ? 'Tree RESET' : 'Tree REUSED'} (v3 REN AI); node budget=${botNodes}; mode=${['normal', 'STACK', 'REN', 'normal (after REN)'][bridge.mode(bot)] || '?'}`
     });
     self.postMessage({
         type: 'decisionWork',
