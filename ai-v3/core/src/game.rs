@@ -59,6 +59,7 @@ pub struct PlayerState {
     pub prev_ren: i32, pub max_ren: i32, pub tspins: u32, pub tetrises: u32, pub ren_hist: [u32; 16],
     pub last_pieces_ms: Vec<u32>, // time per piece (recent)
     pub seen: Vec<Piece>,    // every piece drawn so far, in order (public information)
+    pub gmask: u64,          // bit y = board row y is a garbage row that rose (kept through line clears)
     bag: Bag,
 }
 
@@ -71,7 +72,7 @@ impl PlayerState {
         seen.extend_from_slice(&queue);
         PlayerState { board: Board::default(), current, queue, hold: None, b2b: false, ren: -1, pending: 0,
                       incoming: Vec::new(), ready_at: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0, prev_ren: -1, max_ren: -1, tspins: 0, tetrises: 0, ren_hist: [0; 16],
-                      last_pieces_ms: Vec::new(), seen, bag }
+                      last_pieces_ms: Vec::new(), seen, gmask: 0, bag }
     }
     pub fn total_incoming(&self) -> u32 { self.pending + self.incoming.iter().map(|g| g.lines).sum::<u32>() }
     fn confirm(&mut self, t: u32) {
@@ -94,6 +95,8 @@ impl PlayerState {
         for k in 0..n { if k > 0 && rng.chance(rules::HOLE_CHANGE) { h = rng.below(10) as u8; } holes.push(h); }
         self.received += n;
         self.pending = 0;
+        let n64 = (n as u64).min(40);
+        self.gmask = ((self.gmask << n64) | ((1u64 << n64) - 1)) & ((1u64 << 40) - 1);
         if !self.board.rise(&holes) { self.alive = false; }
     }
     fn advance_piece(&mut self) {
@@ -146,7 +149,9 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
         if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH lock out {:?}", pl); }
         st.alive = false;
     }
+    let full = st.board.full_rows_after(pl.piece, pl.rot, pl.x as i32, pl.y as i32);
     let lines = st.board.place(pl.piece, pl.rot, pl.x as i32, pl.y as i32);
+    if full != 0 { st.gmask = crate::board::compact_mask(st.gmask, full); }
     let info = rules::score_lock(lines, pl.spin, &st.board, &mut st.b2b, &mut st.ren);
     st.pieces += 1;
     st.cleared += lines;

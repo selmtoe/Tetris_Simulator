@@ -726,7 +726,8 @@ impl CcStyleBot {
             // V3_STRICT=1: moves that make a hollow or raise the garbage-hole column above the lowest side column go last
             // judged on the end of each move's best line (temporary overhangs that the search fills again are fine)
             let pv = |m: &Move| pvs.iter().find(|p| p.0 == *m).map(|p| p.1);
-            let sbad = |c: &(Move, i32, i32, i32, Board)| strict && crate::features::strict_bad(&b0, &pv(&c.0).unwrap_or(c.4), wl);
+            let hc = crate::features::garbage_hole(&b0, v.me.gmask, wl);
+            let sbad = |c: &(Move, i32, i32, i32, Board)| strict && crate::features::strict_bad(&b0, &pv(&c.0).unwrap_or(c.4), wl, hc);
             cands.sort_by_key(|c| (sbad(c), fills(&c.4), bad(&c.4)));
             self.strict_fail = strict && cands.first().map_or(false, |c| sbad(c));
             if self.w.st_ren != 0 {

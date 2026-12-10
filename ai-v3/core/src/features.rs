@@ -223,57 +223,63 @@ pub fn side_holes_above_floor(b: &Board, well: i32) -> i32 {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Strict stacking rules (V3_STRICT): no new hollows anywhere, and the column above the garbage
-// hole (下穴) is the lowest of all stacked side columns, so the REN can run through the garbage.
+// Strict stacking rules (V3_STRICT): no new hollow cell anywhere, and the column above the latest
+// garbage hole (下穴) is the lowest of all stacked side columns, so the REN can run through the garbage.
 
-/// All covered empty cells (any column).
-pub fn hollows(b: &Board) -> i32 {
-    let mut n = 0;
+/// Covered empty cells, per row (bit x of entry y).
+pub fn hollow_mask(b: &Board) -> [u16; 40] {
+    let mut m = [0u16; 40];
     for x in 0..10 {
         let mut seen = false;
         for y in (0..40).rev() {
-            if b.rows[y] >> x & 1 != 0 { seen = true; } else if seen { n += 1; }
+            if b.rows[y] >> x & 1 != 0 { seen = true; } else if seen { m[y] |= 1 << x; }
         }
     }
-    n
+    m
 }
 
-/// The garbage hole the REN meets first: among the bottom rows with exactly 9 cells (garbage-like),
-/// the topmost one whose empty cell is outside the 4-wide well at `well`. (column, row)
-pub fn garbage_hole(b: &Board, well: i32) -> Option<(i32, i32)> {
-    let mut out = None;
-    for y in 0..40 {
-        let r = b.rows[y];
-        if r.count_ones() != 9 { break; }
-        let x = (!r & crate::board::FULL).trailing_zeros() as i32;
-        if x < well || x >= well + 4 { out = Some((x, y as i32)); }
-    }
-    out
+/// All covered empty cells (any column).
+pub fn hollows(b: &Board) -> i32 { hollow_mask(b).iter().map(|r| r.count_ones() as i32).sum() }
+
+/// The latest garbage hole: the empty column of the topmost garbage row (from the game's garbage-row mask).
+/// None when there is no garbage or that hole lies inside the 4-wide well at `well` (the REN runs through it).
+pub fn garbage_hole(b: &Board, gmask: u64, well: i32) -> Option<i32> {
+    if gmask == 0 { return None; }
+    let y = 63 - gmask.leading_zeros() as usize;
+    if y >= 40 { return None; }
+    let empty = !b.rows[y] & crate::board::FULL;
+    if empty.count_ones() != 1 { return None; }
+    let x = empty.trailing_zeros() as i32;
+    if x >= well && x < well + 4 { None } else { Some(x) }
 }
 
-/// How far the garbage-hole column stands above the lowest other side column (0 = rule kept).
-pub fn hole_col_excess(b: &Board, well: i32) -> i32 {
-    let Some((hc, _)) = garbage_hole(b, well) else { return 0 };
+/// How far the garbage-hole column `hc` stands above the lowest other side column (0 = rule kept).
+pub fn hole_col_excess(b: &Board, well: i32, hc: Option<i32>) -> i32 {
+    let Some(hc) = hc else { return 0 };
     let h = b.heights();
     let m = (0..10).filter(|&x| (x < well || x >= well + 4) && x != hc).map(|x| h[x as usize]).min().unwrap_or(0);
     (h[hc as usize] - m).max(0)
 }
 
-/// Both side tops flat (each side's columns, the garbage-hole column excluded, at one height), and the
-/// garbage hole still open (nothing stacked on it).
-pub fn sides_flat_hole_open(b: &Board, well: i32) -> bool {
+/// Both side tops flat (each side's columns, the garbage-hole column excluded, at one height) and the
+/// garbage-hole column kept lowest.
+pub fn sides_flat_rule_kept(b: &Board, well: i32, hc: Option<i32>) -> bool {
+    if hole_col_excess(b, well, hc) > 0 { return false; }
     let h = b.heights();
-    let gh = garbage_hole(b, well);
-    if let Some((hc, y)) = gh { if h[hc as usize] > y { return false; } }
-    let skip = gh.map_or(-1, |g| g.0);
+    let skip = hc.unwrap_or(-1);
     let flat = |r: std::ops::Range<i32>| { let v: Vec<i32> = r.filter(|&x| x != skip).map(|x| h[x as usize]).collect(); v.windows(2).all(|p| p[0] == p[1]) };
     flat(0..well) && flat(well + 4..10)
 }
 
-/// A stacking move from `b0` to `b` breaks the strict rules: a new hollow, or the garbage-hole column
-/// rising above the lowest side column (or further above it when it already was).
-pub fn strict_bad(b0: &Board, b: &Board, well: i32) -> bool {
-    // V3_STRICT_PARTS: "h" = hollows only, "x" = garbage-hole column only, default both
+/// A stacking line from `b0` to `b` breaks the strict rules: a covered empty cell that was not covered before
+/// (by position, when no line was cleared; by count otherwise), or the garbage-hole column rising above the
+/// lowest side column (or further above it when it already was). V3_STRICT_PARTS: "h" hollows only, "x" hole column only.
+pub fn strict_bad(b0: &Board, b: &Board, well: i32, hc: Option<i32>) -> bool {
     let parts = crate::cfg::var("V3_STRICT_PARTS").unwrap_or_else(|_| "hx".into());
-    (parts.contains('h') && hollows(b) > hollows(b0)) || (parts.contains('x') && hole_col_excess(b, well) > hole_col_excess(b0, well))
+    let cells = |b: &Board| b.rows.iter().map(|r| r.count_ones() as i32).sum::<i32>();
+    let new_hollow = if (cells(b) - cells(b0)) % 4 == 0 && cells(b) >= cells(b0) {
+        let (m0, m1) = (hollow_mask(b0), hollow_mask(b));
+        (0..40).any(|y| m1[y] & !m0[y] != 0)
+    } else { hollows(b) > hollows(b0) };
+    (parts.contains('h') && new_hollow) || (parts.contains('x') && hole_col_excess(b, well, hc) > hole_col_excess(b0, well, hc))
 }

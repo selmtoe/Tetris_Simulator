@@ -127,6 +127,16 @@ impl Board {
         self.clear_lines()
     }
 
+    /// Rows (bit y) that would be full after placing the piece (before clearing).
+    pub fn full_rows_after(&self, p: Piece, rot: u8, x: i32, y: i32) -> u64 {
+        let mut b = *self;
+        for &(dx, dy) in CELLS.get(p, rot) {
+            let (cx, cy) = (x + dx as i32, y + dy as i32);
+            if (0..H).contains(&cy) { b.rows[cy as usize] |= 1 << cx; }
+        }
+        (0..40).filter(|&r| b.rows[r] == FULL).fold(0u64, |m, r| m | 1 << r)
+    }
+
     pub fn clear_lines(&mut self) -> u32 {
         let mut w = 0usize;
         let mut n = 0;
@@ -196,4 +206,11 @@ mod tests {
         let mut c = b;
         assert_eq!(c.place(Piece::T, 2, 2, 1), 2);
     }
+}
+
+/// Drop the bits of `cleared` rows from a per-row mask and close the gaps (rows above move down).
+pub fn compact_mask(mask: u64, cleared: u64) -> u64 {
+    let mut out = 0u64; let mut w = 0;
+    for r in 0..40 { if cleared >> r & 1 == 1 { continue; } if mask >> r & 1 == 1 { out |= 1 << w; } w += 1; }
+    out
 }

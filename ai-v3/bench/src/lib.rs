@@ -474,7 +474,7 @@ pub mod switch {
                 // V3_FIRE=1: fire at a flat moment (side tops flat, garbage hole open, REN startable) when stacking
                 // V3_FIREGAP more pieces would, with the opponent's forecast attack, reach the height cap
                 let fire = v3core::cfg::var("V3_FIRE").map_or(false, |x| x == "1") && p.hf >= 1
-                    && v3core::features::sides_flat_hole_open(&me.board, self.stack.w.st_well as i32) && {
+                    && v3core::features::sides_flat_rule_kept(&me.board, self.stack.w.st_well as i32, v3core::features::garbage_hole(&me.board, me.gmask, self.stack.w.st_well as i32)) && {
                         let gap: f32 = v3core::cfg::var("V3_FIREGAP").ok().and_then(|x| x.parse().ok()).unwrap_or(3.0);
                         let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
                         let ko = (gap * avg(me) / avg(v.opp).max(1.0)).round().clamp(1.0, 40.0) as usize;
@@ -501,8 +501,8 @@ pub mod switch {
                         i.stop_f = f.to_vec();
                     }
                     self.mode = Mode::Ren;
-                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK END n{} fuel {} well {} seeds {} intrude {} pending {} incoming {}
-{:?}", self.n, p.hf, p.s, p.seeds, p.intrude, me.pending, me.total_incoming(), me.board); }
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK END reason {} n{} fuel {} well {} seeds {} intrude {} pending {} incoming {}
+{:?}", reason, self.n, p.hf, p.s, p.seeds, p.intrude, me.pending, me.total_incoming(), me.board); }
                 } else {
                     i.stack_pieces += 1; self.sp += 1;
                     drop(i);
@@ -519,8 +519,8 @@ pub mod switch {
                                 let can = ren_exec_best(v, wl).map_or(false, |b| b.0 >= 1.0);
                                 if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STRICT STOP n{} fuel {} -> {} hollow {}->{} excess {}->{} cur {:?} hold {:?} q {:?} hole {:?}
 {:?}", self.n, p.hf, if can { "ren" } else { "normal" },
-                                    v3core::features::hollows(&me.board), v3core::features::hollows(&st.board), v3core::features::hole_col_excess(&me.board, wl), v3core::features::hole_col_excess(&st.board, wl),
-                                    me.current, me.hold, &me.queue, v3core::features::garbage_hole(&me.board, wl), me.board); }
+                                    v3core::features::hollows(&me.board), v3core::features::hollows(&st.board), v3core::features::hole_col_excess(&me.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)), v3core::features::hole_col_excess(&st.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)),
+                                    me.current, me.hold, &me.queue, v3core::features::garbage_hole(&me.board, me.gmask, wl), me.board); }
                                 if can {
                                     let mut i = self.info.lock().unwrap();
                                     i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 12;

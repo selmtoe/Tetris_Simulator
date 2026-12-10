@@ -320,7 +320,7 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
                 let sw = strict_w();
                 if sw != 0 {
                     let wl = if w.st_well >= 0 { w.st_well as i32 } else { p.s };
-                    v -= sw * (crate::features::hollows(b0) + crate::features::hole_col_excess(b0, wl));
+                    let _ = wl; v -= sw * crate::features::hollows(b0);
                 }
                 if w.st_balance != 0 && p.s >= 1 && p.s <= 5 {
                     // fuel rows need both sides; the stop comes from the higher side: keep the two tops level
