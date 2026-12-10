@@ -524,6 +524,9 @@ fn player_state(p: &SnapPlayer, seen: &[Piece]) -> PlayerState {
     ps.board = Board { rows: p.rows };
     ps.current = p.current.unwrap_or(Piece::I);
     ps.queue = p.queue.clone();
+    // the REN executor keys on the REN counter (start / continue / end) and attack on B2B
+    ps.ren = p.ren;
+    ps.b2b = p.b2b;
     // `PlayerState` has no `can_hold` flag (the native engine allows holding every piece). The
     // simulator forbids a second hold until the next spawn, so when the snapshot says
     // `canHold: false` we pretend the hold slot already contains the current piece: then the
@@ -615,6 +618,15 @@ impl V3Bot {
         })?;
         self.last_nodes = self.nodes;
         Some(to_sim(&mv, (mv.inputs as u32).max(1)))
+    }
+
+    /// Same as `analyze` but returns the engine move (native harness: plays the worker's view in a native match).
+    pub fn choose_native(&mut self, snap: &Snapshot) -> Option<Move> {
+        snap.me.current?;
+        self.update_seen(&snap.me);
+        self.decisions = self.decisions.saturating_add(1);
+        let (me, opp) = view_for(snap, &self.seen);
+        self.bot.choose(&View { me: &me, opp: &opp, now: snap.now })
     }
 
     pub fn reset(&mut self) {
