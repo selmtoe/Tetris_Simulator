@@ -328,12 +328,12 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
                 }
                 if w.st_hollow != 0 || w.st_step != 0 || w.st_hcx != 0 {
                     let wl = if w.st_well >= 0 { w.st_well as i32 } else { p.s };
-                    if w.st_hollow != 0 { v += w.st_hollow * (crate::features::hollows(b0) - w.st_h0).max(0); }
+                    if w.st_hollow != 0 { v += w.st_hollow * (crate::features::side_holes_above_floor(b0, wl) - w.st_h0).max(0); }
                     let hh = b0.heights();
                     let hc = w.st_hc as i32;
                     if w.st_step != 0 {
                         for (a, z) in [(0, wl), (wl + 4, 10)] {
-                            let cols: Vec<i32> = (a.max(0)..z.min(10)).filter(|&x| x != hc).map(|x| hh[x as usize]).collect();
+                            let cols: Vec<i32> = (a.max(0)..z.min(10)).map(|x| hh[x as usize]).collect();
                             v += w.st_step * cols.windows(2).map(|q| ((q[0] - q[1]).abs() - 1).max(0)).sum::<i32>();
                         }
                     }

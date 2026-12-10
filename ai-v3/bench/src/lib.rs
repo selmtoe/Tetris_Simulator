@@ -154,6 +154,17 @@ pub mod switch {
         // holes inside the fuel stack ruin the REN: make them very expensive (V3_HOLEX, default 5x)
         let hx: i32 = v3core::cfg::var("V3_HOLEX").ok().and_then(|x| x.parse().ok()).unwrap_or(5);
         s.w.cavity_cells *= hx; s.w.overhang_cells *= hx; s.w.covered_cells *= hx;
+        if s.w.st_hollow != 0 {
+            // the generic hole terms scan down to row 0: covering the garbage hole (下穴) under fuel, which every fuel
+            // row over a side-column hole must do, would cost ~1000 per garbage row. st_hollow counts the real thing.
+            s.w.cavity_cells = 0; s.w.cavity_cells_sq = 0; s.w.overhang_cells = 0; s.w.overhang_cells_sq = 0;
+            s.w.covered_cells = 0; s.w.covered_cells_sq = 0;
+        }
+        if v3core::cfg::var("V3_PURESTACK").map_or(false, |x| x == "1") {
+            // no T-slot bonus (it scores a board with phantom T-spins cleared), no T penalty, minis and PCs cost like clears
+            s.w.tslot = [0; 4]; s.w.wasted_t = 0;
+            s.w.mini = [0, s.w.mini[1] - 3 * k, s.w.mini[2] - 3 * k]; s.w.perfect_clear = -3 * k;
+        }
         if v3core::cfg::var("V3_FLAT").is_ok() { s.w.bumpiness /= 4; s.w.bumpiness_sq /= 4; s.w.well_depth = 0; s.w.row_transitions /= 2; }
         s.label = format!("stack{k}");
         s
@@ -263,7 +274,7 @@ pub mod switch {
         M.get_or_init(|| v3core::cfg::var("V3_PRED").ok().map(|p| PredModel::load(&p))).as_ref()
     }
     pub struct Switch {
-        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32,
+        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32, pub max_h0: i32,
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32, pub sp: u32, pub force: Vec<u32>,
     }
     impl Bot for Switch {
@@ -284,7 +295,7 @@ pub mod switch {
         pub fn fork(&self) -> Switch {
             Switch { normal: self.normal.box_clone(), stack: self.stack.clone(), renner: self.renner.clone(), ren_started: self.ren_started, ren_wait: self.ren_wait,
                      restarts: self.restarts, e_max: self.e_max, last_end: self.last_end, force_stop: self.force_stop, at: self.at, target: self.target,
-                     max_pieces: self.max_pieces, max_h: self.max_h, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
+                     max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone() }
         }
         /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
@@ -417,6 +428,8 @@ pub mod switch {
                     Some(w) => w,
                     None => self.pick_well(me),
                 };
+                // the cap is per stack: an edge well lowers it for this stack only
+                self.max_h = self.max_h0;
                 if !(2..=4).contains(&(self.stack.w.st_well as i32)) {
                     let edge_cap: i32 = v3core::cfg::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
                     self.max_h = self.max_h.min(edge_cap);
@@ -491,7 +504,7 @@ pub mod switch {
                     let hh = me.board.heights();
                     let side_max = (0..10).filter(|&x| x < wl || x >= wl + 4).map(|x| hh[x as usize]).max().unwrap_or(0);
                     let proj = side_max as f32 + me.total_incoming() as f32 + fc + (gap * 4.0 / 6.0).ceil();
-                    let hc = if v3core::cfg::var("V3_STRICT").map_or(false, |x| x == "1") { v3core::features::garbage_hole(&me.board, me.gmask, wl) } else { None };
+                    let hc = v3core::features::garbage_hole(&me.board, me.gmask, wl);
                     let flat = v3core::features::sides_flat_rule_kept(&me.board, wl, hc);
                     let flatten = proj >= self.max_h as f32 - margin;
                     if flatten && i.flat_save.is_none() {
@@ -526,7 +539,7 @@ pub mod switch {
                     i.stack_pieces += 1; self.sp += 1;
                     drop(i);
                     // root values of the shape terms; a reused search tree was scored with the old ones
-                    let h0 = v3core::features::hollows(&me.board);
+                    let h0 = v3core::features::side_holes_above_floor(&me.board, self.stack.w.st_well as i32);
                     let hc = v3core::features::garbage_hole(&me.board, me.gmask, self.stack.w.st_well as i32).map_or(-1, |x| x as i8);
                     if h0 != self.stack.w.st_h0 || hc != self.stack.w.st_hc { self.stack.keep = None; }
                     self.stack.w.st_h0 = h0; self.stack.w.st_hc = hc;
@@ -630,7 +643,7 @@ pub mod switch {
         let st = stacker(&base, k);
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
-        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h,
+        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), info: info.clone() }, info)
     }
 
