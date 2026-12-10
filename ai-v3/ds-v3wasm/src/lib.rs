@@ -214,6 +214,7 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         target,
         max_pieces: 60,
         max_h,
+        max_h0: max_h,
         mode: bench::switch::Mode::Normal,
         n: 0,
         gseed: 0,

@@ -56,6 +56,8 @@ function v3WritePlayer(view, bytes, offset, player) {
             for (let x = 0; x < 10; x++) {
                 if (v3CellFilled(row[x])) bits |= 1 << x;
             }
+            // bit 15: a garbage row (has 'G' cells), so the AI knows where the latest garbage hole is
+            if (row.indexOf('G') >= 0) bits |= 0x8000;
         }
         view.setUint16(o, bits, true);
         o += 2;
@@ -127,7 +129,7 @@ class V3WasmBridge {
         if (!this.movePtr) throw new Error('v3 WASM move buffer allocation failed.');
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-4') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-5') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);

@@ -10,7 +10,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-4');
+importScripts('./ren-ai-wasm.js?v=ren-ai-5');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own10` (10k nodes). The simulator's Cold Clear node limits are much
