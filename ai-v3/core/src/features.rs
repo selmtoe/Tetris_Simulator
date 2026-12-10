@@ -273,5 +273,7 @@ pub fn sides_flat_hole_open(b: &Board, well: i32) -> bool {
 /// A stacking move from `b0` to `b` breaks the strict rules: a new hollow, or the garbage-hole column
 /// rising above the lowest side column (or further above it when it already was).
 pub fn strict_bad(b0: &Board, b: &Board, well: i32) -> bool {
-    hollows(b) > hollows(b0) || hole_col_excess(b, well) > hole_col_excess(b0, well)
+    // V3_STRICT_PARTS: "h" = hollows only, "x" = garbage-hole column only, default both
+    let parts = crate::cfg::var("V3_STRICT_PARTS").unwrap_or_else(|_| "hx".into());
+    (parts.contains('h') && hollows(b) > hollows(b0)) || (parts.contains('x') && hole_col_excess(b, well) > hole_col_excess(b0, well))
 }
