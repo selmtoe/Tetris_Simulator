@@ -163,7 +163,9 @@ pub mod switch {
 
     /// What happened at the branch point (side features) and during stacking.
     #[derive(Clone, Default)]
-    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)>, pub ofc: f32, pub xf: Vec<f32> }
+    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)>, pub ofc: f32, pub xf: Vec<f32>,
+        /// V3_FIRE flatten phase: the stacker's (bumpiness, bumpiness_sq, st_balance) before it was switched to flattening
+        pub flat_save: Option<(i32, i32, i32)> }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
@@ -409,6 +411,7 @@ pub mod switch {
                 if self.at.map_or(true, |a| a == self.n) { i.t = v.now; i.f = f.to_vec(); }
                 drop(i);
                 self.mode = Mode::Stack; self.sp = 0;
+                { let mut i = self.info.lock().unwrap(); if let Some((b1, b2, bal)) = i.flat_save.take() { self.stack.w.bumpiness = b1; self.stack.w.bumpiness_sq = b2; self.stack.w.st_balance = bal; self.stack.keep = None; } }
                 self.stack.w.st_well = match v3core::cfg::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
                     Some(w) => w,
                     None => self.pick_well(me),
@@ -471,26 +474,41 @@ pub mod switch {
                 let e = if egoal < 99.0 || edrop < 99.0 || v3core::cfg::var("V3_ELOG").is_ok() { ren_exec_best(v, self.stack.w.st_well as i32).map_or(0.0, |b| b.0) } else { 0.0 };
                 if e > self.e_max { self.e_max = e; }
                 if v3core::cfg::var("V3_ELOG").is_ok() { eprintln!("ELOG n{} fuel {} h {} e {:.2} emax {:.2} inc {}", self.n, p.hf, h, e, self.e_max, me.total_incoming() + me.pending); }
-                // V3_FIRE=1: fire at a flat moment (side tops flat, garbage hole open, REN startable) when stacking
-                // V3_FIREGAP more pieces would, with the opponent's forecast attack, reach the height cap
-                let fire = v3core::cfg::var("V3_FIRE").map_or(false, |x| x == "1") && p.hf >= 1
-                    && v3core::features::sides_flat_rule_kept(&me.board, self.stack.w.st_well as i32, v3core::features::garbage_hole(&me.board, me.gmask, self.stack.w.st_well as i32)) && {
-                        let gap: f32 = v3core::cfg::var("V3_FIREGAP").ok().and_then(|x| x.parse().ok()).unwrap_or(3.0);
-                        let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
-                        let ko = (gap * avg(me) / avg(v.opp).max(1.0)).round().clamp(1.0, 40.0) as usize;
-                        let fc = opp_forecast(v, ko, 2, v.now as u64 ^ 0xf17e);
-                        let wl = self.stack.w.st_well as i32;
-                        let hh = me.board.heights();
-                        let side_max = (0..10).filter(|&x| x < wl || x >= wl + 4).map(|x| hh[x as usize]).max().unwrap_or(0);
-                        let proj = side_max as f32 + me.total_incoming() as f32 + fc + (gap * 4.0 / 6.0).ceil();
-                        if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("FIRECHK n{} fuel {} side_max {} inc {} fc {:.1} proj {:.1} cap {}", self.n, p.hf, side_max, me.total_incoming(), fc, proj, self.max_h); }
-                        proj >= self.max_h as f32
-                    };
+                // V3_FIRE=1: forecast the height V3_FIREGAP pieces ahead (our stacking + garbage on its way + the opponent's
+                // forecast attack). While that is below the cap minus V3_FLATMARGIN rows, keep stacking normally. Inside the
+                // margin the stacker switches to flattening (side tops level, both sides even); fire at the first flat
+                // moment (garbage-hole column rule kept when V3_STRICT) once the forecast reaches the cap.
+                let fire_on = v3core::cfg::var("V3_FIRE").map_or(false, |x| x == "1");
+                let mut fire = false;
+                if fire_on {
+                    let gap: f32 = v3core::cfg::var("V3_FIREGAP").ok().and_then(|x| x.parse().ok()).unwrap_or(3.0);
+                    let margin: f32 = v3core::cfg::var("V3_FLATMARGIN").ok().and_then(|x| x.parse().ok()).unwrap_or(3.0);
+                    let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
+                    let ko = (gap * avg(me) / avg(v.opp).max(1.0)).round().clamp(1.0, 40.0) as usize;
+                    let fc = opp_forecast(v, ko, 2, v.now as u64 ^ 0xf17e);
+                    let wl = self.stack.w.st_well as i32;
+                    let hh = me.board.heights();
+                    let side_max = (0..10).filter(|&x| x < wl || x >= wl + 4).map(|x| hh[x as usize]).max().unwrap_or(0);
+                    let proj = side_max as f32 + me.total_incoming() as f32 + fc + (gap * 4.0 / 6.0).ceil();
+                    let hc = if v3core::cfg::var("V3_STRICT").map_or(false, |x| x == "1") { v3core::features::garbage_hole(&me.board, me.gmask, wl) } else { None };
+                    let flat = v3core::features::sides_flat_rule_kept(&me.board, wl, hc);
+                    let flatten = proj >= self.max_h as f32 - margin;
+                    if flatten && i.flat_save.is_none() {
+                        i.flat_save = Some((self.stack.w.bumpiness, self.stack.w.bumpiness_sq, self.stack.w.st_balance));
+                        let fb: i32 = v3core::cfg::var("V3_FLATW").ok().and_then(|x| x.parse().ok()).unwrap_or(4);
+                        self.stack.w.bumpiness *= fb; self.stack.w.bumpiness_sq *= fb;
+                        self.stack.w.st_balance = -v3core::cfg::var("V3_FLATBAL").ok().and_then(|x| x.parse().ok()).unwrap_or(300);
+                        self.stack.keep = None;
+                    }
+                    fire = p.hf >= 1 && flat && proj >= self.max_h as f32;
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("FIRECHK n{} fuel {} side_max {} inc {} fc {:.1} proj {:.1} cap {} flat {} flatten {} fire {}", self.n, p.hf, side_max, me.total_incoming(), fc, proj, self.max_h, flat, flatten, fire); }
+                }
                 let reason = if abort_ren { 10 } else if fire { 11 } else if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
                     else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
                     else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
                 if reason != 0 {
+                    if let Some((b1, b2, bal)) = i.flat_save.take() { self.stack.w.bumpiness = b1; self.stack.w.bumpiness_sq = b2; self.stack.w.st_balance = bal; self.stack.keep = None; }
                     i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = reason;
                     {
                         let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
