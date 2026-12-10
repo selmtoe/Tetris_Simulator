@@ -516,7 +516,10 @@ pub mod switch {
                             let wl = self.stack.w.st_well as i32;
                             if v3core::features::strict_bad(&me.board, &st.board, wl) {
                                 let can = ren_exec_best(v, wl).map_or(false, |b| b.0 >= 1.0);
-                                if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STRICT STOP n{} fuel {} -> {}", self.n, p.hf, if can { "ren" } else { "normal" }); }
+                                if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STRICT STOP n{} fuel {} -> {} hollow {}->{} excess {}->{} cur {:?} hold {:?} q {:?} hole {:?}
+{:?}", self.n, p.hf, if can { "ren" } else { "normal" },
+                                    v3core::features::hollows(&me.board), v3core::features::hollows(&st.board), v3core::features::hole_col_excess(&me.board, wl), v3core::features::hole_col_excess(&st.board, wl),
+                                    me.current, me.hold, &me.queue, v3core::features::garbage_hole(&me.board, wl), me.board); }
                                 if can {
                                     let mut i = self.info.lock().unwrap();
                                     i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 12;
