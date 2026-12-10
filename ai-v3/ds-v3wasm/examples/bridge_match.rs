@@ -10,7 +10,7 @@ fn snap_player(p: &PlayerState) -> v3::SnapPlayer {
     for (i, r) in p.board.rows.iter().take(40).enumerate() { rows[i] = *r; }
     v3::SnapPlayer { rows, current: Some(p.current), queue: p.queue.clone(), hold: p.hold, can_hold: true, b2b: p.b2b, ren: p.ren,
         incoming: p.total_incoming(), pieces: p.pieces,
-        avg_piece_ms: if p.last_pieces_ms.is_empty() { 0 } else { p.last_pieces_ms.iter().sum::<u32>() / p.last_pieces_ms.len() as u32 } }
+        avg_piece_ms: if p.last_pieces_ms.is_empty() { 0 } else { p.last_pieces_ms.iter().sum::<u32>() / p.last_pieces_ms.len() as u32 }, gmask: p.gmask }
 }
 impl Bot for BridgeBot {
     fn name(&self) -> String { "bridge".into() }

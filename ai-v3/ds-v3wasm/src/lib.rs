@@ -250,6 +250,8 @@ pub struct SnapPlayer {
     pub incoming: u32,
     pub pieces: u32,
     pub avg_piece_ms: u32,
+    /// garbage rows (bit y = row y bottom-up), from bit 15 of each wire row
+    pub gmask: u64,
 }
 
 impl Default for SnapPlayer {
@@ -265,6 +267,7 @@ impl Default for SnapPlayer {
             incoming: 0,
             pieces: 0,
             avg_piece_ms: 0,
+            gmask: 0,
         }
     }
 }
@@ -322,8 +325,12 @@ impl<'a> Reader<'a> {
 
 fn read_player(r: &mut Reader<'_>) -> Option<SnapPlayer> {
     let mut rows = [0u16; 40];
+    let (mut gmask, mut y_i) = (0u64, 0u32);
     for y in rows.iter_mut() {
-        *y = r.u16()? & 0x03ff;
+        let raw = r.u16()?;
+        *y = raw & 0x03ff;
+        if raw & 0x8000 != 0 { gmask |= 1u64 << (y_i); }
+        y_i += 1;
     }
     let current = r.piece()?;
     let n = r.u8()? as usize;
@@ -354,6 +361,7 @@ fn read_player(r: &mut Reader<'_>) -> Option<SnapPlayer> {
         incoming,
         pieces,
         avg_piece_ms,
+        gmask,
     })
 }
 
@@ -383,7 +391,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
 
 fn write_player(out: &mut Vec<u8>, p: &SnapPlayer) {
     for y in 0..40 {
-        out.extend_from_slice(&(p.rows[y] & 0x03ff).to_le_bytes());
+        out.extend_from_slice(&((p.rows[y] & 0x03ff) | if p.gmask >> y & 1 != 0 { 0x8000 } else { 0 }).to_le_bytes());
     }
     out.push(p.current.map_or(0, |c| c.to_char() as u8));
     out.push(p.queue.len().min(255) as u8);
@@ -527,6 +535,8 @@ fn player_state(p: &SnapPlayer, seen: &[Piece]) -> PlayerState {
     // the REN executor keys on the REN counter (start / continue / end) and attack on B2B
     ps.ren = p.ren;
     ps.b2b = p.b2b;
+    // risen garbage rows: the stacker keeps the latest garbage hole (下穴) open and its column lowest
+    ps.gmask = p.gmask;
     // `PlayerState` has no `can_hold` flag (the native engine allows holding every piece). The
     // simulator forbids a second hold until the next spawn, so when the snapshot says
     // `canHold: false` we pretend the hold slot already contains the current piece: then the

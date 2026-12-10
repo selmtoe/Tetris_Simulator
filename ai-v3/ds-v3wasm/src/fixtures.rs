@@ -48,6 +48,7 @@ fn player(
         incoming,
         pieces,
         avg_piece_ms: 250,
+        gmask: 0,
     }
 }
 
@@ -89,6 +90,7 @@ pub fn all() -> Vec<Fixture> {
                     incoming: 0,
                     pieces: 40,
                     avg_piece_ms: 250,
+        gmask: 0,
                 }),
                 now: 5500,
                 seed: 0x2222,
@@ -121,6 +123,7 @@ pub fn all() -> Vec<Fixture> {
                     incoming: 0,
                     pieces: 41,
                     avg_piece_ms: 250,
+        gmask: 0,
                 }),
                 now: 11800,
                 seed: 0x3333,

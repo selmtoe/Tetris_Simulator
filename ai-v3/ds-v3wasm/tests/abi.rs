@@ -43,6 +43,7 @@ fn snap_player(p: &PlayerState) -> SnapPlayer {
         incoming: p.total_incoming(),
         pieces: p.pieces,
         avg_piece_ms: avg_ms(p),
+        gmask: p.gmask,
     }
 }
 
@@ -410,3 +411,13 @@ fn embedded_theta_matches_bench_file_theta() {
 }
 
 
+
+/// Garbage rows travel in bit 15 of each wire row and come back as the same gmask.
+#[test]
+fn gmask_round_trip() {
+    let mut s = v3::Snapshot { me: SnapPlayer::default(), opp: None, now: 0, seed: 1 };
+    s.me.rows[0] = 0b1111111011; s.me.rows[1] = 0b1101111111; s.me.gmask = 0b11;
+    let d = v3::decode_snapshot(&v3::encode_snapshot(&s)).unwrap();
+    assert_eq!(d.me.gmask, 0b11);
+    assert_eq!(d.me.rows[0], 0b1111111011);
+}
