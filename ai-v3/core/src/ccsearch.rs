@@ -698,7 +698,10 @@ impl CcStyleBot {
             let fills = |b: &Board| { if !wellfirst { return false; } let c = wc(b); if c <= wc0 { return false; }
                 let p = crate::features::plan_floor(b, 4, Some(wl)); !((p.seeds == 3 || p.seeds == 6) && c == p.seeds) };
             let bad = |b: &Board| fills(b) || bad(b);
-            cands.sort_by_key(|c| (fills(&c.4), bad(&c.4)));
+            // V3_STRICT=1: moves that make a hollow or raise the garbage-hole column above the lowest side column go last
+            let strict = crate::cfg::var("V3_STRICT").map_or(false, |x| x == "1");
+            let sbad = |b: &Board| strict && crate::features::strict_bad(&b0, b, wl);
+            cands.sort_by_key(|c| (sbad(&c.4), fills(&c.4), bad(&c.4)));
             if self.w.st_ren != 0 {
                 // rerank the best clean moves by how long a REN started right after them would run
                 let k = cands.iter().take(self.w.st_ren_k as usize).take_while(|c| !bad(&c.4)).count();

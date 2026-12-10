@@ -471,7 +471,22 @@ pub mod switch {
                 let e = if egoal < 99.0 || edrop < 99.0 || v3core::cfg::var("V3_ELOG").is_ok() { ren_exec_best(v, self.stack.w.st_well as i32).map_or(0.0, |b| b.0) } else { 0.0 };
                 if e > self.e_max { self.e_max = e; }
                 if v3core::cfg::var("V3_ELOG").is_ok() { eprintln!("ELOG n{} fuel {} h {} e {:.2} emax {:.2} inc {}", self.n, p.hf, h, e, self.e_max, me.total_incoming() + me.pending); }
-                let reason = if abort_ren { 10 } else if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
+                // V3_FIRE=1: fire at a flat moment (side tops flat, garbage hole open, REN startable) when stacking
+                // V3_FIREGAP more pieces would, with the opponent's forecast attack, reach the height cap
+                let fire = v3core::cfg::var("V3_FIRE").map_or(false, |x| x == "1") && p.hf >= 1
+                    && v3core::features::sides_flat_hole_open(&me.board, self.stack.w.st_well as i32) && {
+                        let gap: f32 = v3core::cfg::var("V3_FIREGAP").ok().and_then(|x| x.parse().ok()).unwrap_or(3.0);
+                        let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
+                        let ko = (gap * avg(me) / avg(v.opp).max(1.0)).round().clamp(1.0, 40.0) as usize;
+                        let fc = opp_forecast(v, ko, 2, v.now as u64 ^ 0xf17e);
+                        let wl = self.stack.w.st_well as i32;
+                        let hh = me.board.heights();
+                        let side_max = (0..10).filter(|&x| x < wl || x >= wl + 4).map(|x| hh[x as usize]).max().unwrap_or(0);
+                        let proj = side_max as f32 + me.total_incoming() as f32 + fc + (gap * 4.0 / 6.0).ceil();
+                        if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("FIRECHK n{} fuel {} side_max {} inc {} fc {:.1} proj {:.1} cap {}", self.n, p.hf, side_max, me.total_incoming(), fc, proj, self.max_h); }
+                        proj >= self.max_h as f32
+                    };
+                let reason = if abort_ren { 10 } else if fire { 11 } else if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
                     else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
                     else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
@@ -492,8 +507,32 @@ pub mod switch {
                     i.stack_pieces += 1; self.sp += 1;
                     drop(i);
                     let m = self.stack.choose(v);
+                    // V3_STRICT=1: no hollow-free move that keeps the garbage-hole column lowest -> do not stack on:
+                    // start the REN if one can start, else back to normal play
+                    if v3core::cfg::var("V3_STRICT").map_or(false, |x| x == "1") {
+                        if let Some(mv) = &m {
+                            let mut st = me.clone();
+                            v3core::game::apply_move(&mut st, mv, v.now);
+                            let wl = self.stack.w.st_well as i32;
+                            if v3core::features::strict_bad(&me.board, &st.board, wl) {
+                                let can = ren_exec_best(v, wl).map_or(false, |b| b.0 >= 1.0);
+                                if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STRICT STOP n{} fuel {} -> {}", self.n, p.hf, if can { "ren" } else { "normal" }); }
+                                if can {
+                                    let mut i = self.info.lock().unwrap();
+                                    i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 12;
+                                    drop(i);
+                                    self.mode = Mode::Ren;
+                                } else {
+                                    self.mode = Mode::Normal; self.last_end = self.n.max(1);
+                                    return self.normal.choose(v);
+                                }
+                            }
+                        }
+                    }
+                    if self.mode == Mode::Stack {
                     // keep the normal bot's per-move seed stream in step is not needed after the branch
                     return m;
+                    }
                 }
             }
             if self.mode == Mode::Ren {
