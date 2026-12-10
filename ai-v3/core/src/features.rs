@@ -209,6 +209,19 @@ pub fn well_floor(b: &Board, well: i32) -> i32 {
 
 /// Covered empty cells in the side columns (outside the well) at or above the well floor.
 /// Holes below the floor sit under the REN and never matter for fuel.
+/// Covered empty cells in the side columns at or above row `y0` (a fixed floor, so filling the well cannot hide them).
+pub fn side_holes_from(b: &Board, well: i32, y0: i32) -> i32 {
+    let mut n = 0;
+    for x in 0..10 {
+        if x >= well && x < well + 4 { continue; }
+        let mut seen = false;
+        for y in (y0.max(0) as usize..40).rev() {
+            if b.rows[y] >> x & 1 != 0 { seen = true; } else if seen { n += 1; }
+        }
+    }
+    n
+}
+
 pub fn side_holes_above_floor(b: &Board, well: i32) -> i32 {
     let wf = well_floor(b, well) as usize;
     let mut n = 0;

@@ -38,7 +38,7 @@ pub struct StdW {
     /// stacker shape terms (0 = off): per covered empty cell more than the root had (st_h0), per row beyond 1 of a
     /// step between neighbouring side columns (garbage-hole column st_hc left out), per row the garbage-hole column
     /// stands above the lowest other side column
-    pub st_hollow: i32, pub st_step: i32, pub st_hcx: i32, pub st_h0: i32, pub st_hc: i8,
+    pub st_hollow: i32, pub st_step: i32, pub st_hcx: i32, pub st_h0: i32, pub st_hc: i8, pub st_g0: i32,
     /// normal play: per standing fuel row of the best centre 4-wide well (capped at valley_cap)
     pub valley: i32, pub valley_cap: i32,
     /// normal play: per cell the columns outside the best well window (width wcol_w, any position) stand above the window top (each capped at wcol_cap)
@@ -54,7 +54,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false, st_balance: 0, st_hollow: 0, st_step: 0, st_hcx: 0, st_h0: 0, st_hc: -1, valley: 0, valley_cap: 8, wcol: 0, wcol_w: 3, wcol_cap: 8 }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false, st_balance: 0, st_hollow: 0, st_step: 0, st_hcx: 0, st_h0: 0, st_hc: -1, st_g0: 0, valley: 0, valley_cap: 8, wcol: 0, wcol_w: 3, wcol_cap: 8 }
     }
 }
 
@@ -328,7 +328,7 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
                 }
                 if w.st_hollow != 0 || w.st_step != 0 || w.st_hcx != 0 {
                     let wl = if w.st_well >= 0 { w.st_well as i32 } else { p.s };
-                    if w.st_hollow != 0 { v += w.st_hollow * (crate::features::side_holes_above_floor(b0, wl) - w.st_h0).max(0); }
+                    if w.st_hollow != 0 { v += w.st_hollow * (crate::features::side_holes_from(b0, wl, w.st_g0) - w.st_h0).max(0); }
                     let hh = b0.heights();
                     let hc = w.st_hc as i32;
                     if w.st_step != 0 {

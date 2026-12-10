@@ -154,7 +154,7 @@ pub mod switch {
         // holes inside the fuel stack ruin the REN: make them very expensive (V3_HOLEX, default 5x)
         let hx: i32 = v3core::cfg::var("V3_HOLEX").ok().and_then(|x| x.parse().ok()).unwrap_or(5);
         s.w.cavity_cells *= hx; s.w.overhang_cells *= hx; s.w.covered_cells *= hx;
-        if s.w.st_hollow != 0 {
+        if s.w.st_hollow != 0 && v3core::cfg::var("V3_KEEPHOLES").map_or(true, |x| x != "1") {
             // the generic hole terms scan down to row 0: covering the garbage hole (下穴) under fuel, which every fuel
             // row over a side-column hole must do, would cost ~1000 per garbage row. st_hollow counts the real thing.
             s.w.cavity_cells = 0; s.w.cavity_cells_sq = 0; s.w.overhang_cells = 0; s.w.overhang_cells_sq = 0;
@@ -539,10 +539,11 @@ pub mod switch {
                     i.stack_pieces += 1; self.sp += 1;
                     drop(i);
                     // root values of the shape terms; a reused search tree was scored with the old ones
-                    let h0 = v3core::features::side_holes_above_floor(&me.board, self.stack.w.st_well as i32);
+                    let g0 = v3core::features::well_floor(&me.board, self.stack.w.st_well as i32);
+                    let h0 = v3core::features::side_holes_from(&me.board, self.stack.w.st_well as i32, g0);
                     let hc = v3core::features::garbage_hole(&me.board, me.gmask, self.stack.w.st_well as i32).map_or(-1, |x| x as i8);
-                    if h0 != self.stack.w.st_h0 || hc != self.stack.w.st_hc { self.stack.keep = None; }
-                    self.stack.w.st_h0 = h0; self.stack.w.st_hc = hc;
+                    if h0 != self.stack.w.st_h0 || hc != self.stack.w.st_hc || g0 != self.stack.w.st_g0 { self.stack.keep = None; }
+                    self.stack.w.st_h0 = h0; self.stack.w.st_hc = hc; self.stack.w.st_g0 = g0;
                     let m = self.stack.choose(v);
                     // V3_STRICT=1: no hollow-free move that keeps the garbage-hole column lowest -> do not stack on:
                     // start the REN if one can start, else back to normal play
