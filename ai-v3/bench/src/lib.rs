@@ -514,7 +514,8 @@ pub mod switch {
                             let mut st = me.clone();
                             v3core::game::apply_move(&mut st, mv, v.now);
                             let wl = self.stack.w.st_well as i32;
-                            if v3core::features::strict_bad(&me.board, &st.board, wl) {
+                            // the stacker found no move whose best line ends clean within the known pieces
+                            if self.stack.strict_fail {
                                 let can = ren_exec_best(v, wl).map_or(false, |b| b.0 >= 1.0);
                                 if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STRICT STOP n{} fuel {} -> {} hollow {}->{} excess {}->{} cur {:?} hold {:?} q {:?} hole {:?}
 {:?}", self.n, p.hf, if can { "ren" } else { "normal" },

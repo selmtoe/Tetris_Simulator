@@ -591,6 +591,26 @@ impl CcSearch {
         }
         out
     }
+
+    /// The board at the end of the best line after root move `mv`, following the best known child while the
+    /// pieces are known (stops at the first unknown piece). None = `mv` is not a live root edge.
+    pub fn pv_board(&self, mv: &Move) -> Option<Board> {
+        let k0 = self.nodes[0].kids;
+        let Some(Kids::Known(edges)) = (if k0 == NONE { None } else { Some(&self.kids[k0 as usize]) }) else { return None };
+        let e = edges.iter().find(|e| e.mv == *mv && self.edge_val(e).is_some())?;
+        let mut sb = self.root.clone();
+        advance(&mut sb, &e.mv);
+        let mut node = e.child;
+        loop {
+            let k = self.nodes[node as usize].kids;
+            if k == NONE { break; }
+            let Kids::Known(es) = &self.kids[k as usize] else { break };
+            let Some(b) = es.iter().filter(|e| self.edge_val(e).is_some()).max_by_key(|e| self.edge_val(e).unwrap().0) else { break };
+            advance(&mut sb, &b.mv);
+            node = b.child;
+        }
+        Some(sb.board)
+    }
 }
 
 /// Root-only REN look-ahead: for the top `k` candidates add `wr * expected REN attack` after the move
@@ -614,9 +634,11 @@ pub fn rerank_ren(cands: &mut Vec<(Move, i32, i32, i32, Board)>, root: &SB, wr: 
 #[derive(Clone)]
 pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label: String, pub mlp: Option<std::sync::Arc<crate::nn::Mlp>>, pub nn_scale: f32,
     /// V3_REUSE=1: the tree of the last decision and the move played (kept for the next decision)
-    pub keep: Option<Box<(CcSearch, Move)>>, pub reuse: bool }
+    pub keep: Option<Box<(CcSearch, Move)>>, pub reuse: bool,
+    /// V3_STRICT stacker: the move just chosen has no clean best line (hollow / garbage-hole column) within the known pieces
+    pub strict_fail: bool }
 
-impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on() } } }
+impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false } } }
 
 fn reuse_check() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -669,11 +691,14 @@ impl CcStyleBot {
         let mut fails = 0;
         while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
         let mut cands = s.candidates();
+        self.strict_fail = false;
+        let strict = self.w.st_floor && crate::cfg::var("V3_STRICT").map_or(false, |x| x == "1");
+        let pvs: Vec<(Move, Board)> = if strict { cands.iter().map(|c| (c.0, s.pv_board(&c.0).unwrap_or(c.4))).collect() } else { Vec::new() };
         self.keep = if self.reuse { cands.first().map(|c| Box::new((s, c.0))) } else { None };
         if cands.is_empty() && !self.w.tall_ok {
             // every move was pruned by the height-22 safety margin, but the sim only ends the game when the
             // spawn area is blocked: search again with the sim's rule instead of giving up
-            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse };
+            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false };
             b.w.tall_ok = true;
             return b.choose(v);
         }
@@ -699,9 +724,11 @@ impl CcStyleBot {
                 let p = crate::features::plan_floor(b, 4, Some(wl)); !((p.seeds == 3 || p.seeds == 6) && c == p.seeds) };
             let bad = |b: &Board| fills(b) || bad(b);
             // V3_STRICT=1: moves that make a hollow or raise the garbage-hole column above the lowest side column go last
-            let strict = crate::cfg::var("V3_STRICT").map_or(false, |x| x == "1");
-            let sbad = |b: &Board| strict && crate::features::strict_bad(&b0, b, wl);
-            cands.sort_by_key(|c| (sbad(&c.4), fills(&c.4), bad(&c.4)));
+            // judged on the end of each move's best line (temporary overhangs that the search fills again are fine)
+            let pv = |m: &Move| pvs.iter().find(|p| p.0 == *m).map(|p| p.1);
+            let sbad = |c: &(Move, i32, i32, i32, Board)| strict && crate::features::strict_bad(&b0, &pv(&c.0).unwrap_or(c.4), wl);
+            cands.sort_by_key(|c| (sbad(c), fills(&c.4), bad(&c.4)));
+            self.strict_fail = strict && cands.first().map_or(false, |c| sbad(c));
             if self.w.st_ren != 0 {
                 // rerank the best clean moves by how long a REN started right after them would run
                 let k = cands.iter().take(self.w.st_ren_k as usize).take_while(|c| !bad(&c.4)).count();
