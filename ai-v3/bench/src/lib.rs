@@ -310,7 +310,11 @@ pub mod switch {
                         let soft = |w: i32| if wch { let h = me.board.heights(); let top = (w..w + 4).map(|x| h[x as usize]).max().unwrap_or(0);
                             (0..10).filter(|&x| x < w || x >= w + 4).map(|x| (h[x as usize] - top).clamp(0, 8)).sum::<i32>() } else { 0 };
                         let hfw2 = |w: i32| if wch { v3core::features::plan_floor(&me.board, 4, Some(w)).hf } else { hfw(w) };
-                        let best = wells.iter().copied().max_by_key(|&w| (hfw2(w), soft(w), cap(w) - v3core::features::well_floor(&me.board, w), -(w - 3).abs())).unwrap_or(3);
+                        // V3_WELLHOLE=1: first prefer a well that contains the latest garbage hole (the REN then runs on through the garbage)
+                        let wh = v3core::cfg::var("V3_WELLHOLE").map_or(false, |x| x == "1");
+                        let gh = v3core::features::garbage_hole(&me.board, me.gmask, -10).unwrap_or(-10);
+                        let inw = |w: i32| wh && gh >= w && gh < w + 4;
+                        let best = wells.iter().copied().max_by_key(|&w| (inw(w), hfw2(w), soft(w), cap(w) - v3core::features::well_floor(&me.board, w), -(w - 3).abs())).unwrap_or(3);
                         best as i8
         }
         /// Decision features of starting the stack now in well w: [xf (8)] as recorded with V3_XF.
@@ -445,7 +449,8 @@ pub mod switch {
             self.n += 1;
             if self.mode == Mode::Stack {
                 let p = plan_floor(&me.board, 4, Some(self.stack.w.st_well as i32));
-                let h = me.board.height_max() as i32 + me.pending as i32;
+                // V3_STOPALL=1: the height stop also counts garbage still on its way (not yet confirmed)
+                let h = me.board.height_max() as i32 + if v3core::cfg::var("V3_STOPALL").map_or(false, |x| x == "1") { me.total_incoming() } else { me.pending } as i32;
                 // V3_SABORT=x: every 2 stacked pieces, forecast the opponent's attack over the rest of the stack
                 // (V3_OSIM_K minus pieces stacked, at least 4); with the garbage already on its way, if it is above x
                 // the stack is abandoned: start the REN now if at least V3_SABORT_FUEL rows stand, else back to normal play
