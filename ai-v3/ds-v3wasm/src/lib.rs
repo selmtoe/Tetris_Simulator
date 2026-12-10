@@ -68,6 +68,8 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("V3_CAND_MIN", "0"),
     ("V3_PRED_THR", "2"),
     ("V3_SEEDQ", "0"),
+    // prefer a well that contains the latest garbage hole (1800 paired seeds: 101 vs 77 discordant wins)
+    ("V3_WELLHOLE", "1"),
 ];
 
 static INIT: std::sync::Once = std::sync::Once::new();

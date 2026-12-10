@@ -34,7 +34,7 @@ const AI_MODEL_CATALOG = Object.freeze({
         name: 'REN AI（実験・デバッグ専用）',
         shortName: 'REN AI',
         description: '自作エンジン（ai-v3）＋学習した「REN積み込み開始」判断（予測+2以上で開始）。3万ノード固定。デバッグモードでのみ選択可。',
-        workerUrl: './simulator/workers/ren-ai-worker.js?v=ren-ai-5',
+        workerUrl: './simulator/workers/ren-ai-worker.js?v=ren-ai-6',
         debugOnly: true,
         sendsOpponent: true
     })
