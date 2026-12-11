@@ -70,6 +70,11 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("V3_SEEDQ", "0"),
     // prefer a well that contains the latest garbage hole (1800 paired seeds: 101 vs 77 discordant wins)
     ("V3_WELLHOLE", "1"),
+    // REN stacking under pressure (V3_PLAN): forecast + pending/incoming rise inside the stacker's search, which
+    // also decides when to fire; parameters from the stage-1 CMA-ES on the opponent drill (runs/cma1/snap-030.json:
+    // +1.09 drill score vs the height-cap stop over 300 held-out episodes, deaths 9.0% -> 4.7%)
+    ("V3_PLAN", "1"),
+    ("V3_PLANW", "fc_scale=0.501;knee=12;cap=20;w_overcap=-76;hcx_unk=-2;step_risk=-1;fire_hcx=-1599;fire_unk=-92;fire_hollow=-1014;fire_danger=-25;vuln_ms=860;min_hf=4"),
 ];
 
 static INIT: std::sync::Once = std::sync::Once::new();
@@ -83,6 +88,7 @@ pub fn install_settings() {
         // the predictor and the opponent forecast's tuned theta travel inline (no file system)
         v3core::cfg::set("V3_PRED", Some(&format!("inline:{PRED_TXT}")));
         v3core::cfg::set("V3_OSIM_SPEC", Some(&format!("2#theta={}", THETA_JSON.trim())));
+        v3core::cfg::set("V3_FC_THETA", Some(THETA_JSON.trim()));
     });
 }
 

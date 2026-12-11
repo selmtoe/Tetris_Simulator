@@ -268,7 +268,9 @@ pub mod switch {
         if pw.fc != 0 {
             let f = FC.with(|c| {
                 let mut c = c.borrow_mut();
-                let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta=runs/tune5/theta_snap_0850.json;ren=20;pc=0", pw.fc_nodes)));
+                // V3_FC_THETA: the opponent weights (a path, or an inline JSON array where there is no file system)
+                let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
+                let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
                 fc.forecast(v, 2500)
             });
             for (t, l) in f { let l = (l as f32 * pw.fc_scale).round() as u32; if l > 0 { ev.push((ply(t), l)); } }

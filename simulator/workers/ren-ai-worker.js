@@ -10,7 +10,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-6');
+importScripts('./ren-ai-wasm.js?v=ren-ai-7');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own10` (10k nodes). The simulator's Cold Clear node limits are much
@@ -30,11 +30,12 @@ const ready = V3WasmBridge.load().then(value => {
     return value;
 });
 
-// The REN AI's start predictor was trained with 30k-node play on both sides, so the budget is fixed
-// at 30k (the simulator's node limit does not apply).
-const V3_FIXED_NODES = 30000;
+// The REN AI follows the simulator's AI node limit like Cold Clear (default 120k). (Its start predictor
+// and stacking parameters were tuned at 30k nodes; a larger budget searches deeper with the same weights.)
+const V3_DEFAULT_NODES = 120000;
 function nodesFor(data) {
-    return V3_FIXED_NODES;
+    const n = Math.floor(Number(data.nodeLimit));
+    return Number.isFinite(n) && n > 0 ? Math.min(Math.max(n, 5000), 2000000) : V3_DEFAULT_NODES;
 }
 
 function seedFor(data) {
