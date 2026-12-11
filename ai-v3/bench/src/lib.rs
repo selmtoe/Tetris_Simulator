@@ -179,7 +179,9 @@ pub mod switch {
     #[derive(Clone, Default)]
     pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)>, pub ofc: f32, pub xf: Vec<f32>,
         /// V3_FIRE flatten phase: the stacker's (bumpiness, bumpiness_sq, st_balance) before it was switched to flattening
-        pub flat_save: Option<(i32, i32, i32)> }
+        pub flat_save: Option<(i32, i32, i32)>,
+        /// every V3_PLAN stacking decision: (decision index, time, abort features); stacks started, stacks aborted
+        pub sdec: Vec<(u32, u32, Vec<f32>)>, pub starts: u32, pub aborts: u32 }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
@@ -201,12 +203,17 @@ pub mod switch {
             let o = v.opp;
             // same opponent position as last time (it has not locked since): same forecast, already timed
             let key = {
+                let bag = v3core::ccsearch::root_from_view(&View { me: o, opp: v.me, now: v.now }).bag;
                 let mut k = (o.pieces as u64) ^ (o.total_incoming() as u64) << 20 ^ (o.ready_at as u64) << 32 ^ (o.current as u64) << 60;
+                k ^= (o.b2b as u64) << 13 ^ ((o.ren + 2) as u64) << 15 ^ (bag as u64) << 24 ^ (o.last_lock as u64).rotate_left(41);
                 for r in o.board.rows.iter() { k = k.rotate_left(5) ^ *r as u64; }
                 for q in o.queue.iter().chain(o.hold.iter()) { k = k.rotate_left(3) ^ (*q as u64 + 1); }
                 k
             };
-            if self.key == Some(key) { return self.last.iter().copied().filter(|e| e.0 > v.now).collect(); }
+            // the cached line is independent of `now` (cut at a fixed time after the opponent's next move), so a fork
+            // that hits the cache gets exactly what a fresh computation would give
+            let pick = |ev: &Vec<(u32, u32)>| ev.iter().copied().filter(|e| e.0 > v.now && e.0 <= v.now + horizon_ms).collect::<Vec<_>>();
+            if self.key == Some(key) { return pick(&self.last); }
             let ov = View { me: o, opp: v.me, now: v.now };
             let root = v3core::ccsearch::root_from_view(&ov);
             let seed = (o.pieces as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (o.board.rows.iter().fold(0u64, |a, r| a.rotate_left(7) ^ *r as u64));
@@ -216,18 +223,19 @@ pub mod switch {
             let mut sb = root;
             // a clearing lock leaves ready_at stale until its 750 ms delay ends
             let mut t = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::LINE_CLEAR_MS) } else { o.ready_at };
+            let t_end = t + 8000;
             let mut ev = Vec::new();
             for m in s.pv_moves() {
                 let t_lock = t + m.time_ms;
-                if t_lock + 1000 > v.now + horizon_ms { break; }
+                if t_lock + 1000 > t_end { break; }
                 let before = sb.inc;
                 let (lines, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
                 let sent = atk.saturating_sub(before - sb.inc);
                 if sent > 0 { ev.push((t_lock + 1000, sent)); }
                 t = t_lock + if lines > 0 { v3core::rules::LINE_CLEAR_MS } else { 0 };
             }
-            self.key = Some(key); self.last = ev.clone();
-            ev.into_iter().filter(|e| e.0 > v.now).collect()
+            self.key = Some(key); self.last = ev;
+            pick(&self.last)
         }
     }
 
@@ -366,6 +374,11 @@ pub mod switch {
             12.0 * (e[0] - e[1]) / z
         }
     }
+    /// V3_ABORT: abort model (same format as V3_PRED, input = Switch::abort_feats); abort when its output >= V3_ABORT_THR
+    pub fn abort_model() -> Option<&'static PredModel> {
+        static M: std::sync::OnceLock<Option<PredModel>> = std::sync::OnceLock::new();
+        M.get_or_init(|| v3core::cfg::var("V3_ABORT").ok().map(|p| PredModel::load(&p))).as_ref()
+    }
     pub fn pred_model() -> Option<&'static PredModel> {
         static M: std::sync::OnceLock<Option<PredModel>> = std::sync::OnceLock::new();
         M.get_or_init(|| v3core::cfg::var("V3_PRED").ok().map(|p| PredModel::load(&p))).as_ref()
@@ -373,6 +386,8 @@ pub mod switch {
     pub struct Switch {
         pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32, pub max_h0: i32,
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32, pub sp: u32, pub force: Vec<u32>,
+        /// abort the stack (hand the game to the normal bot) at these decisions; V3_PRED_THR override for this game
+        pub abort_at: Vec<u32>, pub pred_thr: Option<f32>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -393,7 +408,7 @@ pub mod switch {
             Switch { normal: self.normal.box_clone(), stack: self.stack.clone(), renner: self.renner.clone(), ren_started: self.ren_started, ren_wait: self.ren_wait,
                      restarts: self.restarts, e_max: self.e_max, last_end: self.last_end, force_stop: self.force_stop, at: self.at, target: self.target,
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
-                     gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone() }
+                     gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr }
         }
         /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
         fn pick_well(&self, me: &v3core::game::PlayerState) -> i8 {
@@ -423,6 +438,26 @@ pub mod switch {
             let ofc = opp_forecast(v, 15, 2, v.now as u64 ^ 0x0ff5);
             vec![w as f32, plan_floor(&me.board, 4, Some(w)).hf as f32, soft as f32, ofc, v.opp.board.height_max() as f32,
                  me.total_incoming() as f32, v.opp.total_incoming() as f32, v3core::features::well_floor(&me.board, w) as f32]
+        }
+        /// Features of an abort decision (V3_PLAN stacking): [t, n, sp, well, fuel, side_max, spawn_h, hole_col_excess,
+        /// known hole, pending, incoming, plan rise within 2/4/8/16 slots, moves alive, stop value - best, fire_now,
+        /// opponent height, opponent incoming] + side_now (NF).
+        fn abort_feats(&self, v: &View, p: &v3core::features::Plan) -> Vec<f32> {
+            let me = v.me;
+            let wl = self.stack.w.st_well as i32;
+            let h = me.board.heights();
+            let side_max = (0..10).filter(|&x| x < wl || x >= wl + 4).map(|x| h[x as usize]).max().unwrap_or(0);
+            let spawn_h = (3..=6).map(|x| h[x as usize]).max().unwrap_or(0);
+            let hc = v3core::features::garbage_hole(&me.board, me.gmask, wl);
+            let hcx = v3core::features::hole_col_excess(&me.board, wl, hc);
+            let rise = |k: u8| self.stack.plan.as_ref().map_or(0u32, |pl| pl.ev.iter().filter(|e| e.0 <= k).map(|e| e.1 as u32).sum()) as f32;
+            let (alive, rf, best) = self.stack.pdiag;
+            let gap = if best <= v3core::ccsearch::NO_FIRE || rf <= v3core::ccsearch::NO_FIRE { -30.0 } else { ((rf - best) as f32 / 1000.0).clamp(-30.0, 30.0) };
+            let mut x = vec![v.now as f32 / 1000.0, self.n as f32, self.sp as f32, wl as f32, p.hf as f32, side_max as f32, spawn_h as f32, hcx as f32,
+                             hc.is_some() as u8 as f32, me.pending as f32, me.total_incoming() as f32, rise(2), rise(4), rise(8), rise(16),
+                             (alive as f32).min(50.0), gap, self.stack.fire_now as u8 as f32, v.opp.board.height_max() as f32, v.opp.total_incoming() as f32];
+            x.extend(Self::side_now(v));
+            x
         }
         fn side_now(v: &View) -> Vec<f32> {
             let me = v.me;
@@ -493,7 +528,7 @@ pub mod switch {
                         self.info.lock().unwrap().cand.push((self.n, v.now));
                         // V3_PRED: start the stack at this candidate when the predicted 12 * (p_win - p_loss) >= V3_PRED_THR
                         if let Some(m) = pred_model() {
-                            let thr: f32 = v3core::cfg::var("V3_PRED_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(2.0);
+                            let thr: f32 = self.pred_thr.unwrap_or_else(|| v3core::cfg::var("V3_PRED_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(2.0));
                             let w = self.pick_well(me) as i32;
                             let mut x = vec![v.now as f32 / 1000.0, self.n as f32];
                             x.extend(Self::xf_now(v, w)); x.extend(Self::side_now(v));
@@ -523,7 +558,7 @@ pub mod switch {
                 let mut i = self.info.lock().unwrap();
                 if self.at.map_or(true, |a| a == self.n) { i.t = v.now; i.f = f.to_vec(); }
                 drop(i);
-                self.mode = Mode::Stack; self.sp = 0;
+                self.mode = Mode::Stack; self.sp = 0; self.info.lock().unwrap().starts += 1;
                 { let mut i = self.info.lock().unwrap(); if let Some((b1, b2, bal)) = i.flat_save.take() { self.stack.w.bumpiness = b1; self.stack.w.bumpiness_sq = b2; self.stack.w.st_balance = bal; self.stack.keep = None; } }
                 self.stack.w.st_well = match v3core::cfg::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
                     Some(w) => w,
@@ -651,6 +686,25 @@ pub mod switch {
                     self.stack.w.st_h0 = h0; self.stack.w.st_hc = hc; self.stack.w.st_g0 = g0;
                     self.stack.plan = if plan_on { Some(build_plan(v, self.stack.w.st_well as i32)) } else { None };
                     let m = self.stack.choose(v);
+                    if plan_on {
+                        // abort features for this decision (the stacker's own diagnostics included), then the abort itself
+                        let d = self.n - 1;
+                        let af = self.abort_feats(v, &p);
+                        let model_abort = abort_model().map_or(false, |am| {
+                            let thr: f32 = v3core::cfg::var("V3_ABORT_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                            am.predict(&af) >= thr
+                        });
+                        let forced = self.abort_at.contains(&d);
+                        self.info.lock().unwrap().sdec.push((d, v.now, af));
+                        if forced || model_abort {
+                            let mut i = self.info.lock().unwrap();
+                            i.stack_pieces -= 1; self.sp -= 1; i.aborts += 1;
+                            drop(i);
+                            if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} fuel {} -> normal", self.n, p.hf); }
+                            self.mode = Mode::Normal; self.last_end = self.n.max(1);
+                            return self.normal.choose(v);
+                        }
+                    }
                     if plan_on && self.stack.fire_now {
                         let mut i = self.info.lock().unwrap();
                         i.stack_pieces -= 1; self.sp -= 1; // this piece starts the REN instead
@@ -759,7 +813,7 @@ pub mod switch {
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
-                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), info: info.clone() }, info)
+                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, info: info.clone() }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

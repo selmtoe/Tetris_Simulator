@@ -789,9 +789,11 @@ pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label:
     pub strict_fail: bool,
     /// V3_PLAN stacker: garbage schedule + stop value for the next decision (set by the caller before choose),
     /// and the answer: the root's stop value beats every move (or no move survives) -> fire now
-    pub plan: Option<StackPlan>, pub fire_now: bool }
+    pub plan: Option<StackPlan>, pub fire_now: bool,
+    /// V3_PLAN diagnostics of the last decision: (moves that survive, root stop value, best move value)
+    pub pdiag: (u32, i32, i32) }
 
-impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false, plan: None, fire_now: false } } }
+impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false, plan: None, fire_now: false, pdiag: (0, 0, 0) } } }
 
 fn reuse_check() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -851,6 +853,7 @@ impl CcStyleBot {
             // fire when stopping here is worth at least the best move (dead moves are gone already)
             let rf = s.root_fire();
             self.fire_now = cands.is_empty() || (rf > NO_FIRE && rf >= cands[0].1);
+            self.pdiag = (cands.len() as u32, rf, cands.first().map_or(NO_FIRE, |c| c.1));
             if crate::cfg::var("V3_PLANDBG").is_ok() { eprintln!("PLAN root_fire {} best {:?} fire {} ev {:?}", rf, cands.first().map(|c| c.1), self.fire_now, self.plan.as_ref().map(|p| p.ev.clone())); }
         }
         if self.plan.is_some() {
@@ -865,7 +868,7 @@ impl CcStyleBot {
         if cands.is_empty() && !self.w.tall_ok {
             // every move was pruned by the height-22 safety margin, but the sim only ends the game when the
             // spawn area is blocked: search again with the sim's rule instead of giving up
-            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false, plan: None, fire_now: false };
+            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false, plan: None, fire_now: false, pdiag: (0, 0, 0) };
             b.w.tall_ok = true;
             return b.choose(v);
         }

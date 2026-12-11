@@ -1,0 +1,138 @@
+//! Abort-decision data ("compromise": stop the REN stack and hand the game to the normal bot) + full-match bench.
+//! abortfork <me> <opp> <seeds> <seed0> <K> <threads> <stride> <max_per_stack> <rows.csv> <games.csv>
+//! For each seed the main game is played with the production switch (V3_PLAN, V3_PRED start, optional V3_ABORT model).
+//! Every V3_PLAN stacking decision is recorded (Switch::abort_feats). Moments are picked by what is known at the time
+//! only: stacked pieces sp = 1, 1 + stride, 1 + 2 stride, ... (sp counts this piece), at most max_per_stack per stack (no selection on the outcome). At each moment
+//! the game is forked K times with the unseen pieces and garbage holes redrawn (same redraw for both branches):
+//!   A = abort here (normal bot from this decision on), B = continue the stack. Both are played to the game's end
+//!   (cap V3_AF_CAP ms after the decision, default 90000).
+//! K = 0 or max_per_stack = 0: bench only (games.csv).
+//! V3_AF_DIV=1: seeds with i % 5 < 2 start with V3_PRED_THR 0 (wider start states); column `div`.
+//! V3_AF_CHECK=1: also replay the first future of each moment from the start and assert it equals the fork.
+//! rows: seed,side,d,t,sp,K,res  (res = K entries "a/b/ta/tb/bm" joined by ';': outcomes -1/0/1, end times (ms after the
+//!       decision), mode of branch B at its end (0 normal,1 stack,2 ren,3 done)), then the abort features
+//! games: seed,side,result,sent_diff,mode_end,starts,aborts,max_ren,time_ms,div
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use bench::make_bot;
+use bench::switch::{make_switch, BranchInfo, Switch};
+use v3core::game::{match_run, match_start, run_match, Bot, MatchConfig, MatchState, MatchResult};
+
+type Pre = ([Box<dyn Bot>; 2], MatchState);
+
+fn sw_of(b: &mut Box<dyn Bot>) -> &mut Switch { b.as_any_mut().and_then(|a| a.downcast_mut::<Switch>()).expect("switch") }
+
+fn new_bots(me: &str, opp: &str, side: usize, thr: Option<f32>) -> ([Box<dyn Bot>; 2], Arc<Mutex<BranchInfo>>) {
+    let max_h: i32 = v3core::cfg::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+    let (mut sw, info) = make_switch(me, 600, 99, None, max_h);
+    sw.pred_thr = thr;
+    let o = make_bot(opp);
+    (if side == 0 { [Box::new(sw), o] } else { [o, Box::new(sw)] }, info)
+}
+fn prefix(me: &str, opp: &str, seed: u64, side: usize, thr: Option<f32>, t: u32) -> Pre {
+    let (mut bots, _) = new_bots(me, opp, side, thr);
+    let cfg = MatchConfig { seed, ..Default::default() };
+    let mut st = match_start(&mut bots, &cfg);
+    assert!(match_run(&mut bots, &cfg, &mut st, Some(t)).is_none(), "game ended before the moment");
+    (bots, st)
+}
+fn advance(mut pre: Pre, seed: u64, t: u32) -> Pre {
+    let cfg = MatchConfig { seed, ..Default::default() };
+    assert!(match_run(&mut pre.0, &cfg, &mut pre.1, Some(t)).is_none(), "game ended before the moment");
+    pre
+}
+fn branch(pre: &Pre, seed: u64, side: usize, abort_at: Option<u32>, reseed: (u32, u64), cap: u32) -> (MatchResult, BranchInfo) {
+    let mut bots: [Box<dyn Bot>; 2] = [pre.0[0].box_clone(), pre.0[1].box_clone()];
+    let info = { let sw = sw_of(&mut bots[side]); if let Some(d) = abort_at { sw.abort_at = vec![d]; } sw.info.clone() };
+    let mut st = pre.1.clone();
+    st.reseed = Some(reseed);
+    let mut cfg = MatchConfig { seed, ..Default::default() };
+    cfg.time_cap_ms = cfg.time_cap_ms.min(cap);
+    let r = match_run(&mut bots, &cfg, &mut st, None).unwrap();
+    let i = info.lock().unwrap().clone();
+    (r, i)
+}
+fn play(me: &str, opp: &str, seed: u64, side: usize, thr: Option<f32>, abort_at: Option<u32>, reseed: Option<(u32, u64)>, cap: Option<u32>) -> (MatchResult, BranchInfo) {
+    let (mut bots, info) = new_bots(me, opp, side, thr);
+    if let Some(d) = abort_at { sw_of(&mut bots[side]).abort_at = vec![d]; }
+    let mut cfg = MatchConfig { seed, reseed, ..Default::default() };
+    if let Some(c) = cap { cfg.time_cap_ms = cfg.time_cap_ms.min(c); }
+    let r = run_match(&mut bots, &cfg);
+    let i = info.lock().unwrap().clone();
+    (r, i)
+}
+fn outcome(r: &MatchResult, side: usize) -> i32 { match r.winner { Some(w) if w == side => 1, Some(_) => -1, None => 0 } }
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    assert!(a.len() >= 11, "usage: abortfork <me> <opp> <seeds> <seed0> <K> <threads> <stride> <max_per_stack> <rows.csv> <games.csv>");
+    let (me, opp) = (a[1].clone(), a[2].clone());
+    let seeds: u64 = a[3].parse().unwrap(); let seed0: u64 = a[4].parse().unwrap();
+    let k: u64 = a[5].parse().unwrap(); let threads: usize = a[6].parse().unwrap();
+    let stride: u32 = a[7].parse::<u32>().unwrap().max(1); let max_ps: usize = a[8].parse().unwrap();
+    let capms: u32 = v3core::cfg::var("V3_AF_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(90_000);
+    let div = v3core::cfg::var("V3_AF_DIV").map_or(false, |x| x == "1");
+    let check = v3core::cfg::var("V3_AF_CHECK").map_or(false, |x| x == "1");
+    // resume: seeds already in games.csv are skipped (rows of an unfinished seed are dropped by the reader: a seed's
+    // rows are written before its games line)
+    let done: std::collections::HashSet<u64> = std::fs::read_to_string(&a[10]).unwrap_or_default().lines()
+        .filter(|l| l.ends_with(|c: char| c.is_ascii_digit())).filter_map(|l| l.split(',').next()?.parse().ok()).collect();
+    let rows = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[9]).unwrap()));
+    let games = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[10]).unwrap()));
+    let next = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(done);
+    let mut hs = Vec::new();
+    for _ in 0..threads {
+        let (me, opp, next, rows, games, done) = (me.clone(), opp.clone(), next.clone(), rows.clone(), games.clone(), done.clone());
+        hs.push(std::thread::spawn(move || loop {
+            let i = next.fetch_add(1, Ordering::SeqCst) as u64;
+            if i >= seeds { break; }
+            let seed = seed0 + i;
+            if done.contains(&seed) { continue; }
+            let side = (i % 2) as usize;
+            let dv = div && i % 5 < 2;
+            let thr = if dv { Some(0.0) } else { None };
+            let (r, info) = play(&me, &opp, seed, side, thr, None, None, None);
+            // moments: sp = 1, 1 + stride, ... (sp counts the piece being placed), at most max_ps per stack
+            let mut moments: Vec<(u32, u32, u32, Vec<f32>)> = Vec::new();
+            if k > 0 && max_ps > 0 {
+                let mut in_stack = 0usize;
+                for (d, t, f) in &info.sdec {
+                    let sp = f[2] as u32;
+                    if sp <= 1 { in_stack = 0; }
+                    if (sp + stride - 1) % stride == 0 && in_stack < max_ps { moments.push((*d, *t, sp, f.clone())); in_stack += 1; }
+                }
+            }
+            let mut out = String::new();
+            let mut kept: Option<Pre> = None;
+            for (d, t, sp, f) in &moments {
+                let pre = match kept.take() { Some(p) => advance(p, seed, *t), None => prefix(&me, &opp, seed, side, thr, *t) };
+                let mut res: Vec<String> = Vec::new();
+                for fi in 0..k {
+                    let rs = (*t + 1, seed.wrapping_mul(1_000_003) ^ (*d as u64) << 20 ^ fi ^ 0xab0e_0000_0000);
+                    let cap = *t + capms;
+                    let (ra, _) = branch(&pre, seed, side, Some(*d), rs, cap);
+                    let (rb, ib) = branch(&pre, seed, side, None, rs, cap);
+                    if check && fi == 0 {
+                        let (ca, _) = play(&me, &opp, seed, side, thr, Some(*d), Some(rs), Some(cap));
+                        let (cb, _) = play(&me, &opp, seed, side, thr, None, Some(rs), Some(cap));
+                        assert!(ca.winner == ra.winner && ca.time_ms == ra.time_ms && ca.sent == ra.sent, "abort fork differs from replay: seed{seed} d{d}");
+                        assert!(cb.winner == rb.winner && cb.time_ms == rb.time_ms && cb.sent == rb.sent, "continue fork differs from replay: seed{seed} d{d}");
+                        eprintln!("CHECK ok seed{seed} d{d}");
+                    }
+                    res.push(format!("{}/{}/{}/{}/{}", outcome(&ra, side), outcome(&rb, side), ra.time_ms.saturating_sub(*t), rb.time_ms.saturating_sub(*t), ib.mode_now));
+                }
+                let fs: Vec<String> = f.iter().map(|x| format!("{x:.3}")).collect();
+                out.push_str(&format!("{seed},{side},{d},{t},{sp},{k},{},{}\n", res.join(";"), fs.join(",")));
+                kept = Some(pre);
+            }
+            rows.lock().unwrap().write_all(out.as_bytes()).unwrap();
+            let sd = r.sent[side] as i32 - r.sent[1 - side] as i32;
+            let line = format!("{seed},{side},{},{sd},{},{},{},{},{},{}\n", outcome(&r, side), info.mode_now, info.starts, info.aborts, r.max_ren[side], r.time_ms, dv as u8);
+            games.lock().unwrap().write_all(line.as_bytes()).unwrap();
+            eprintln!("GAME seed{seed} res {} mode_end {} starts {} aborts {} moments {}", outcome(&r, side), info.mode_now, info.starts, info.aborts, moments.len());
+        }));
+    }
+    for h in hs { h.join().unwrap(); }
+}

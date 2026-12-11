@@ -232,6 +232,8 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         // Newer bench revisions can force stacking at specific decisions; the brief's
         // `switch:600:99:-1:20|...` spec uses the `at`/trigger path only.
         force: Vec::new(),
+        abort_at: Vec::new(),
+        pred_thr: None,
         info,
     }
 }
