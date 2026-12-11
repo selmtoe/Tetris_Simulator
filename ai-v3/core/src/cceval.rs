@@ -45,6 +45,71 @@ pub struct StdW {
     pub wcol: i32, pub wcol_w: i32, pub wcol_cap: i32,
 }
 
+impl StdW {
+    /// The integer weight called `k` (tslotN / clearN / tspinN / miniN for array entries), for tuning by name.
+    pub fn named_mut(&mut self, k: &str) -> Option<&mut i32> {
+        Some(match k {
+            "back_to_back" => &mut self.back_to_back,
+            "bumpiness" => &mut self.bumpiness,
+            "bumpiness_sq" => &mut self.bumpiness_sq,
+            "row_transitions" => &mut self.row_transitions,
+            "height" => &mut self.height,
+            "top_half" => &mut self.top_half,
+            "top_quarter" => &mut self.top_quarter,
+            "jeopardy" => &mut self.jeopardy,
+            "cavity_cells" => &mut self.cavity_cells,
+            "cavity_cells_sq" => &mut self.cavity_cells_sq,
+            "overhang_cells" => &mut self.overhang_cells,
+            "overhang_cells_sq" => &mut self.overhang_cells_sq,
+            "covered_cells" => &mut self.covered_cells,
+            "covered_cells_sq" => &mut self.covered_cells_sq,
+            "well_depth" => &mut self.well_depth,
+            "max_well_depth" => &mut self.max_well_depth,
+            "b2b_clear" => &mut self.b2b_clear,
+            "perfect_clear" => &mut self.perfect_clear,
+            "combo_garbage" => &mut self.combo_garbage,
+            "wasted_t" => &mut self.wasted_t,
+            "st_hf" => &mut self.st_hf,
+            "st_intrude" => &mut self.st_intrude,
+            "st_seed3" => &mut self.st_seed3,
+            "st_holecol" => &mut self.st_holecol,
+            "st_ren" => &mut self.st_ren,
+            "st_deficit" => &mut self.st_deficit,
+            "st_balance" => &mut self.st_balance,
+            "st_hollow" => &mut self.st_hollow,
+            "st_step" => &mut self.st_step,
+            "st_hcx" => &mut self.st_hcx,
+            "tslot1" => &mut self.tslot[1],
+            "tslot2" => &mut self.tslot[2],
+            "tslot3" => &mut self.tslot[3],
+            "clear1" => &mut self.clear[1],
+            "clear2" => &mut self.clear[2],
+            "clear3" => &mut self.clear[3],
+            "clear4" => &mut self.clear[4],
+            "tspin1" => &mut self.tspin[1],
+            "tspin2" => &mut self.tspin[2],
+            "tspin3" => &mut self.tspin[3],
+            "mini1" => &mut self.mini[1],
+            "mini2" => &mut self.mini[2],
+            _ => return None,
+        })
+    }
+    /// Every name `named_mut` knows.
+    pub fn names() -> &'static [&'static str] {
+        &["back_to_back", "bumpiness", "bumpiness_sq", "row_transitions", "height", "top_half", "top_quarter", "jeopardy", "cavity_cells", "cavity_cells_sq", "overhang_cells", "overhang_cells_sq", "covered_cells", "covered_cells_sq", "well_depth", "max_well_depth", "b2b_clear", "perfect_clear", "combo_garbage", "wasted_t", "st_hf", "st_intrude", "st_seed3", "st_holecol", "st_ren", "st_deficit", "st_balance", "st_hollow", "st_step", "st_hcx", "tslot1", "tslot2", "tslot3", "clear1", "clear2", "clear3", "clear4", "tspin1", "tspin2", "tspin3", "mini1", "mini2"]
+    }
+    /// Apply "name=value;name=value" (unknown names are reported).
+    pub fn apply_named(&mut self, spec: &str) {
+        for kv in spec.split(';').filter(|x| !x.trim().is_empty()) {
+            let Some((k, v)) = kv.split_once('=') else { continue };
+            match (self.named_mut(k.trim()), v.trim().parse::<f64>()) {
+                (Some(r), Ok(x)) => *r = x.round() as i32,
+                _ => eprintln!("apply_named: bad entry {kv}"),
+            }
+        }
+    }
+}
+
 impl Default for StdW {
     fn default() -> Self {
         StdW { back_to_back: 52, bumpiness: -24, bumpiness_sq: -7, row_transitions: -5, height: -39,

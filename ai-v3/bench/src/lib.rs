@@ -166,6 +166,8 @@ pub mod switch {
             s.w.mini = [0, s.w.mini[1] - 3 * k, s.w.mini[2] - 3 * k]; s.w.perfect_clear = -3 * k;
         }
         if v3core::cfg::var("V3_FLAT").is_ok() { s.w.bumpiness /= 4; s.w.bumpiness_sq /= 4; s.w.well_depth = 0; s.w.row_transitions /= 2; }
+        // V3_SW="name=value;...": override any stacker weight by name (the drill tuner sets these)
+        if let Ok(spec) = v3core::cfg::var("V3_SW") { s.w.apply_named(&spec); }
         s.label = format!("stack{k}");
         s
     }
