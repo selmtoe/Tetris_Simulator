@@ -21,7 +21,7 @@ ENV = dict(V3_REUSE="1", V3_TIMECAP="600000", V3_HOLEFLOOR="1", V3_DEFICIT="150"
            V3_WELLS="0,1,2,3,4,5,6", V3_WCHOOSE="1", V3_WELLHOLE="1", V3_TMPOK="0")
 FIXED = {"st_hf"}
 NEW_SCALE = {"st_hollow": 300, "st_step": 150, "st_hcx": 300, "st_balance": 150}
-A0, A_OFF, C0 = 0.6, 10, 1.0
+A0, A_OFF, C0 = 0.15, 10, 0.6
 VAL_EVERY, VAL_N, VAL_SEED = 20, 220, 2_000_000
 
 
