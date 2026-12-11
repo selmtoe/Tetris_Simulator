@@ -101,10 +101,14 @@ impl StdW {
     /// Apply "name=value;name=value" (unknown names are reported).
     pub fn apply_named(&mut self, spec: &str) {
         for kv in spec.split(';').filter(|x| !x.trim().is_empty()) {
-            let Some((k, v)) = kv.split_once('=') else { continue };
-            match (self.named_mut(k.trim()), v.trim().parse::<f64>()) {
-                (Some(r), Ok(x)) => *r = x.round() as i32,
-                _ => eprintln!("apply_named: bad entry {kv}"),
+            let ok = match kv.split_once('=') {
+                Some((k, v)) => match (self.named_mut(k.trim()), v.trim().parse::<f64>()) { (Some(r), Ok(x)) => { *r = x.round() as i32; true } _ => false },
+                None => false,
+            };
+            // a typo would silently tune nothing: fail loudly (native only; the wasm build keeps going)
+            if !ok {
+                #[cfg(not(target_arch = "wasm32"))] panic!("apply_named: bad entry {kv}");
+                #[cfg(target_arch = "wasm32")] eprintln!("apply_named: bad entry {kv}");
             }
         }
     }

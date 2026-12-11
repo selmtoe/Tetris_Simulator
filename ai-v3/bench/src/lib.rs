@@ -95,9 +95,9 @@ pub mod rec {
 pub fn apply_theta(w: &mut v3core::cceval::StdW, path: &str) {
     // `theta=` may be an inline JSON array (a wasm host has no file system) or a file path
     let inline = path.trim_start().starts_with('[');
-    let s = if inline { path.to_string() } else { std::fs::read_to_string(path).unwrap_or_default() };
+    let s = if inline { path.to_string() } else { std::fs::read_to_string(path).unwrap_or_else(|e| panic!("theta file {path}: {e}")) };
     let t: Vec<f64> = s.split(|c: char| c == '[' || c == ']' || c == ',').filter_map(|x| x.trim().parse().ok()).collect();
-    if t.len() < 25 { eprintln!("theta file too short"); return; }
+    if t.len() < 25 { panic!("theta {path}: too short"); }
     let g = |i: usize| t[i].round() as i32;
     w.back_to_back = g(0); w.bumpiness = g(1); w.bumpiness_sq = g(2); w.row_transitions = g(3); w.height = g(4);
     w.top_half = g(5); w.top_quarter = g(6); w.jeopardy = g(7); w.cavity_cells = g(8); w.overhang_cells = g(9);
