@@ -188,6 +188,44 @@ pub mod switch {
     /// sent them) over its next `k` pieces. The opponent is played forward by a small search (V3_OSIM_SPEC, default
     /// own2 with the tuned theta) from its real board, hold and preview; unknown pieces come from its 7-bag.
     /// Mean over `samples` continuations.
+    /// Timed opponent-attack forecast: one search on the opponent's position with the opponent's own weights
+    /// (`spec`, e.g. "5#theta=...;ren=20;pc=0" = 5k nodes), then its best line over the known pieces (current +
+    /// preview + hold) is played out with the real timing: each move takes its input time, a clearing move adds the
+    /// 750 ms clear delay, and whatever it sends (after cancelling its own incoming) confirms on our side 1000 ms after
+    /// the lock. Returns (confirm_at_ms, lines) events with confirm_at <= now + horizon_ms. Deterministic per position.
+    #[derive(Clone)]
+    pub struct OppFc { pub nodes: usize, pub w: v3core::cceval::StdW, key: Option<(u32, u32, u32)>, last: Vec<(u32, u32)> }
+    impl OppFc {
+        pub fn new(spec: &str) -> OppFc { let b = crate::make_own(spec); OppFc { nodes: b.nodes, w: b.w.clone(), key: None, last: Vec::new() } }
+        pub fn forecast(&mut self, v: &View, horizon_ms: u32) -> Vec<(u32, u32)> {
+            let o = v.opp;
+            // same opponent position as last time (it has not locked since): same forecast, already timed
+            let key = (o.pieces, o.total_incoming(), o.ready_at);
+            if self.key == Some(key) { return self.last.iter().copied().filter(|e| e.0 > v.now).collect(); }
+            let ov = View { me: o, opp: v.me, now: v.now };
+            let root = v3core::ccsearch::root_from_view(&ov);
+            let seed = (o.pieces as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (o.board.rows.iter().fold(0u64, |a, r| a.rotate_left(7) ^ *r as u64));
+            let mut s = v3core::ccsearch::CcSearch::new(root.clone(), self.w.clone(), seed);
+            let mut fails = 0;
+            while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+            let mut sb = root;
+            // a clearing lock leaves ready_at stale until its 750 ms delay ends
+            let mut t = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::LINE_CLEAR_MS) } else { o.ready_at };
+            let mut ev = Vec::new();
+            for m in s.pv_moves() {
+                let t_lock = t + m.time_ms;
+                if t_lock + 1000 > v.now + horizon_ms { break; }
+                let before = sb.inc;
+                let (lines, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
+                let sent = atk.saturating_sub(before - sb.inc);
+                if sent > 0 { ev.push((t_lock + 1000, sent)); }
+                t = t_lock + if lines > 0 { v3core::rules::LINE_CLEAR_MS } else { 0 };
+            }
+            self.key = Some(key); self.last = ev.clone();
+            ev.into_iter().filter(|e| e.0 > v.now).collect()
+        }
+    }
+
     pub fn opp_forecast(v: &View, k: usize, samples: usize, seed: u64) -> f32 {
         static W: std::sync::OnceLock<(usize, v3core::cceval::StdW)> = std::sync::OnceLock::new();
         let (nodes, w) = W.get_or_init(|| {

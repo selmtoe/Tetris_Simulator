@@ -592,6 +592,21 @@ impl CcSearch {
         out
     }
 
+    /// The principal line: best live root move, then the best known child while the pieces are known.
+    pub fn pv_moves(&self) -> Vec<Move> {
+        let mut out = Vec::new();
+        let mut node = 0u32;
+        loop {
+            let k = self.nodes[node as usize].kids;
+            if k == NONE { break; }
+            let Kids::Known(es) = &self.kids[k as usize] else { break };
+            let Some(b) = es.iter().filter(|e| self.edge_val(e).is_some()).max_by_key(|e| self.edge_val(e).unwrap().0) else { break };
+            out.push(b.mv);
+            node = b.child;
+        }
+        out
+    }
+
     /// The board at the end of the best line after root move `mv`, following the best known child while the
     /// pieces are known (stops at the first unknown piece). None = `mv` is not a live root edge.
     pub fn pv_board(&self, mv: &Move) -> Option<Board> {

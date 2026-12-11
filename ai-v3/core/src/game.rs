@@ -50,6 +50,7 @@ pub struct PlayerState {
     pub pending: u32,        // confirmed garbage (rises at the next lock)
     pub incoming: Vec<Incoming>, // unconfirmed, oldest first
     pub ready_at: u32,       // time the current piece becomes controllable
+    pub last_lock: u32,      // time of the last lock (public: both boards are visible)
     pub alive: bool,
     pub pieces: u32,
     pub sent: u32,
@@ -71,7 +72,7 @@ impl PlayerState {
         let mut seen = vec![current];
         seen.extend_from_slice(&queue);
         PlayerState { board: Board::default(), current, queue, hold: None, b2b: false, ren: -1, pending: 0,
-                      incoming: Vec::new(), ready_at: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0, prev_ren: -1, max_ren: -1, tspins: 0, tetrises: 0, ren_hist: [0; 16],
+                      incoming: Vec::new(), ready_at: 0, last_lock: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0, prev_ren: -1, max_ren: -1, tspins: 0, tetrises: 0, ren_hist: [0; 16],
                       last_pieces_ms: Vec::new(), seen, gmask: 0, bag }
     }
     pub fn total_incoming(&self) -> u32 { self.pending + self.incoming.iter().map(|g| g.lines).sum::<u32>() }
@@ -143,6 +144,7 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
     }
     debug_assert_eq!(st.current, mv.pl.piece);
     let t_lock = t_start + mv.time_ms;
+    st.last_lock = t_lock;
     let pl = mv.pl;
     // lock out (PPT): a piece that locks with every cell at row 21 or above (y >= 20) ends the game
     if crate::rules::lock_out(&pl) {
