@@ -29,10 +29,13 @@ def summ(d, tag):
               f" fuel={sum(x['fuel'] for x in v) / max(1, n):5.2f} die_stack={sum(x['dph'] == 1 for x in v) / max(1, n):5.1%}"
               f" die_ren={sum(x['dph'] == 2 for x in v) / max(1, n):5.1%} die_after={sum(x['dph'] == 3 for x in v) / max(1, n):5.1%}"
               f" kill={sum(x['oph'] in (2, 3) for x in v) / max(1, n):5.1%} ren>=13={sum(x['ren'] >= 13 for x in v) / max(1, n):5.1%}")
-a = load(sys.argv[1]); summ(a, "A")
-if len(sys.argv) > 2:
+def main():
+  a = load(sys.argv[1]); summ(a, "A")
+  if len(sys.argv) > 2:
     b = load(sys.argv[2]); summ(b, "B")
     com = [s for s in a if s in b and a[s]["sc"] is not None and b[s]["sc"] is not None]
     dd = [b[s]["sc"] - a[s]["sc"] for s in com]
     m = sum(dd) / len(dd); sd = math.sqrt(sum((x - m) ** 2 for x in dd) / (len(dd) - 1))
     print(f"paired B-A: {m:+.2f} (se {sd / math.sqrt(len(dd)):.2f}, z {m / (sd / math.sqrt(len(dd)) + 1e-9):+.2f}) over {len(dd)} seeds")
+
+if __name__ == "__main__": main()

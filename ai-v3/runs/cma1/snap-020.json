@@ -1,0 +1,13 @@
+{
+ "planw": "fc_scale=0.497;knee=14;cap=20;w_overcap=-74;hcx_unk=-3;step_risk=-3;fire_hcx=-923;fire_unk=-115;fire_hollow=-843;fire_danger=-19;vuln_ms=993;min_hf=5",
+ "gen": 19,
+ "val": {
+  "score": 15.91833333333329,
+  "vs_b6": 0.495166666666667,
+  "se": 0.6979124829073089,
+  "die": 0.08666666666666667,
+  "ren": 11.533333333333333,
+  "ren13": 0.5366666666666666,
+  "kill": 0.39
+ }
+}

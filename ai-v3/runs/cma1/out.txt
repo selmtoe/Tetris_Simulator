@@ -1,0 +1,4 @@
+gen 26 best 16.29 mean 15.14 sigma 0.458 904s pair +1.73 smooth5 None
+gen 27 best 16.19 mean 14.90 sigma 0.444 1372s pair +1.40 smooth5 None
+gen 28 best 17.28 mean 15.49 sigma 0.422 810s pair -0.20 smooth5 None
+gen 29 best 16.92 mean 15.96 sigma 0.405 581s pair +1.21 smooth5 None VAL {'score': 16.51016666666664, 'vs_b6': 1.0869999999999995, 'se': 0.6340594408901583, 'die': 0.04666666666666667, 'ren': 11.84, 'ren13': 0.49333333333333335, 'kill': 0.33666666666666667}

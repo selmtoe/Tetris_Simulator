@@ -1,0 +1,26 @@
+gen 0 best 14.94 mean 13.13 sigma 0.469 192s
+gen 1 best 15.05 mean 13.49 sigma 0.483 200s
+gen 2 best 17.29 mean 15.15 sigma 0.500 205s
+gen 3 best 17.47 mean 14.97 sigma 0.533 208s
+gen 4 best 15.80 mean 13.95 sigma 0.537 204s VAL {'score': 15.257666666666642, 'vs_b6': -0.16550000000000017, 'se': 0.6804132247057773, 'die': 0.056666666666666664, 'ren': 11.26, 'ren13': 0.46, 'kill': 0.2833333333333333}
+gen 5 best 16.57 mean 15.37 sigma 0.566 213s
+gen 6 best 16.41 mean 15.63 sigma 0.636 212s
+gen 7 best 17.73 mean 15.72 sigma 0.648 217s
+gen 8 best 16.52 mean 15.18 sigma 0.678 212s
+gen 9 best 17.31 mean 15.33 sigma 0.647 214s VAL {'score': 15.278666666666634, 'vs_b6': -0.14450000000000002, 'se': 0.6740660446934669, 'die': 0.08, 'ren': 11.383333333333333, 'ren13': 0.47, 'kill': 0.31666666666666665}
+gen 10 best 17.51 mean 15.39 sigma 0.623 220s
+gen 11 best 17.09 mean 15.76 sigma 0.598 211s
+gen 12 best 17.87 mean 16.41 sigma 0.606 212s
+gen 13 best 17.89 mean 16.03 sigma 0.580 210s
+gen 14 best 17.47 mean 15.86 sigma 0.577 213s VAL {'score': 16.699999999999946, 'vs_b6': 1.2768333333333337, 'se': 0.689219433853068, 'die': 0.07, 'ren': 11.853333333333333, 'ren13': 0.57, 'kill': 0.4066666666666667}
+gen 15 best 17.67 mean 16.14 sigma 0.573 425s
+gen 16 best 16.28 mean 15.52 sigma 0.576 417s
+gen 17 best 17.06 mean 15.63 sigma 0.575 416s
+gen 18 best 17.33 mean 16.27 sigma 0.578 416s
+gen 19 best 16.97 mean 16.07 sigma 0.570 418s VAL {'score': 15.91833333333329, 'vs_b6': 0.495166666666667, 'se': 0.6979124829073089, 'die': 0.08666666666666667, 'ren': 11.533333333333333, 'ren13': 0.5366666666666666, 'kill': 0.39}
+gen 20 best 17.18 mean 15.74 sigma 0.564 430s
+gen 21 best 16.59 mean 15.74 sigma 0.578 482s
+gen 22 best 17.34 mean 16.24 sigma 0.574 475s
+gen 23 best 17.55 mean 16.54 sigma 0.579 841s
+gen 24 best 16.99 mean 16.09 sigma 0.547 749s VAL {'score': 16.520666666666628, 'vs_b6': 1.0975000000000001, 'se': 0.6557262190146375, 'die': 0.06666666666666667, 'ren': 11.9, 'ren13': 0.56, 'kill': 0.35333333333333333}
+gen 25 best 17.02 mean 15.92 sigma 0.483 776s

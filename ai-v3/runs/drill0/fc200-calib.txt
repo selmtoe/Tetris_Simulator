@@ -1,0 +1,12 @@
+nodes   2k  H 1000ms  rows  4461  actual_new  0.00  MAE  0.04  bias +0.04  miss>=4  0.0%  false>=4  0.9%  | predict-0 MAE  0.00
+nodes   2k  H 1500ms  rows  4452  actual_new  0.46  MAE  0.58  bias +0.53  miss>=4  0.6%  false>=4 12.8%  | predict-0 MAE  0.46
+nodes   2k  H 2000ms  rows  4441  actual_new  0.96  MAE  0.90  bias +0.85  miss>=4  0.6%  false>=4 19.7%  | predict-0 MAE  0.96
+nodes   2k  H 2500ms  rows  4418  actual_new  1.52  MAE  1.05  bias +0.83  miss>=4  2.4%  false>=4 20.2%  | predict-0 MAE  1.52
+nodes   5k  H 1000ms  rows  4461  actual_new  0.00  MAE  0.03  bias +0.03  miss>=4  0.0%  false>=4  0.7%  | predict-0 MAE  0.00
+nodes   5k  H 1500ms  rows  4452  actual_new  0.46  MAE  0.52  bias +0.47  miss>=4  0.5%  false>=4 11.4%  | predict-0 MAE  0.46
+nodes   5k  H 2000ms  rows  4441  actual_new  0.96  MAE  0.87  bias +0.81  miss>=4  0.5%  false>=4 19.0%  | predict-0 MAE  0.96
+nodes   5k  H 2500ms  rows  4418  actual_new  1.52  MAE  1.07  bias +0.90  miss>=4  1.7%  false>=4 21.4%  | predict-0 MAE  1.52
+nodes  10k  H 1000ms  rows  4461  actual_new  0.00  MAE  0.03  bias +0.03  miss>=4  0.0%  false>=4  0.7%  | predict-0 MAE  0.00
+nodes  10k  H 1500ms  rows  4452  actual_new  0.46  MAE  0.47  bias +0.40  miss>=4  0.9%  false>=4 10.1%  | predict-0 MAE  0.46
+nodes  10k  H 2000ms  rows  4441  actual_new  0.96  MAE  0.87  bias +0.80  miss>=4  0.8%  false>=4 18.9%  | predict-0 MAE  0.96
+nodes  10k  H 2500ms  rows  4418  actual_new  1.52  MAE  1.07  bias +0.86  miss>=4  2.3%  false>=4 21.1%  | predict-0 MAE  1.52
