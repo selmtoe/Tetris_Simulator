@@ -194,13 +194,18 @@ pub mod switch {
     /// 750 ms clear delay, and whatever it sends (after cancelling its own incoming) confirms on our side 1000 ms after
     /// the lock. Returns (confirm_at_ms, lines) events with confirm_at <= now + horizon_ms. Deterministic per position.
     #[derive(Clone)]
-    pub struct OppFc { pub nodes: usize, pub w: v3core::cceval::StdW, key: Option<(u32, u32, u32)>, last: Vec<(u32, u32)> }
+    pub struct OppFc { pub nodes: usize, pub w: v3core::cceval::StdW, key: Option<u64>, last: Vec<(u32, u32)> }
     impl OppFc {
         pub fn new(spec: &str) -> OppFc { let b = crate::make_own(spec); OppFc { nodes: b.nodes, w: b.w.clone(), key: None, last: Vec::new() } }
         pub fn forecast(&mut self, v: &View, horizon_ms: u32) -> Vec<(u32, u32)> {
             let o = v.opp;
             // same opponent position as last time (it has not locked since): same forecast, already timed
-            let key = (o.pieces, o.total_incoming(), o.ready_at);
+            let key = {
+                let mut k = (o.pieces as u64) ^ (o.total_incoming() as u64) << 20 ^ (o.ready_at as u64) << 32 ^ (o.current as u64) << 60;
+                for r in o.board.rows.iter() { k = k.rotate_left(5) ^ *r as u64; }
+                for q in o.queue.iter().chain(o.hold.iter()) { k = k.rotate_left(3) ^ (*q as u64 + 1); }
+                k
+            };
             if self.key == Some(key) { return self.last.iter().copied().filter(|e| e.0 > v.now).collect(); }
             let ov = View { me: o, opp: v.me, now: v.now };
             let root = v3core::ccsearch::root_from_view(&ov);
@@ -224,6 +229,56 @@ pub mod switch {
             self.key = Some(key); self.last = ev.clone();
             ev.into_iter().filter(|e| e.0 > v.now).collect()
         }
+    }
+
+    /// V3_PLAN parameters ("k=v;..." in V3_PLANW; defaults below).
+    #[derive(Clone, Debug)]
+    pub struct PlanW { pub fc_scale: f32, pub knee: i32, pub cap: i32, pub w_overcap: i32, pub hcx_unk: i32, pub step_risk: i32,
+                       pub fire_hcx: i32, pub fire_unk: i32, pub fire_hollow: i32, pub fire_danger: i32, pub vuln_ms: i32, pub fc_nodes: i32, pub fc: i32, pub min_hf: i32 }
+    pub fn plan_w() -> &'static PlanW {
+        static W: std::sync::OnceLock<PlanW> = std::sync::OnceLock::new();
+        W.get_or_init(|| {
+            let mut w = PlanW { fc_scale: 1.0, knee: 14, cap: 18, w_overcap: -120, hcx_unk: -35, step_risk: -25,
+                                fire_hcx: -700, fire_unk: -100, fire_hollow: -1200, fire_danger: -250, vuln_ms: 1800, fc_nodes: 5, fc: 1, min_hf: 6 };
+            if let Ok(t) = v3core::cfg::var("V3_PLANW") {
+                for kv in t.split(';').filter(|x| !x.trim().is_empty()) {
+                    let (k, x) = kv.split_once('=').unwrap_or_else(|| panic!("V3_PLANW: bad entry {kv}"));
+                    let x: f32 = x.trim().parse().unwrap_or_else(|_| panic!("V3_PLANW: bad value {kv}"));
+                    let r = x.round() as i32;
+                    match k.trim() { "fc_scale" => w.fc_scale = x, "knee" => w.knee = r, "cap" => w.cap = r, "w_overcap" => w.w_overcap = r,
+                        "hcx_unk" => w.hcx_unk = r, "step_risk" => w.step_risk = r, "fire_hcx" => w.fire_hcx = r, "fire_unk" => w.fire_unk = r,
+                        "fire_hollow" => w.fire_hollow = r, "fire_danger" => w.fire_danger = r, "vuln_ms" => w.vuln_ms = r,
+                        "fc_nodes" => w.fc_nodes = r, "fc" => w.fc = r, "min_hf" => w.min_hf = r, _ => panic!("V3_PLANW: unknown key {k}") }
+                }
+            }
+            w
+        })
+    }
+    thread_local! { static FC: std::cell::RefCell<Option<OppFc>> = std::cell::RefCell::new(None); }
+    /// The garbage schedule for this decision: pending (rises after our next lock), incoming at its confirm time,
+    /// and the opponent forecast (scaled), in our lock slots (average piece time of our recent pieces).
+    pub fn build_plan(v: &View, well: i32) -> v3core::ccsearch::StackPlan {
+        let pw = plan_w();
+        let me = v.me;
+        let slot = if me.last_pieces_ms.is_empty() { 250.0 } else { (me.last_pieces_ms.iter().sum::<u32>() as f32 / me.last_pieces_ms.len() as f32).clamp(150.0, 400.0) };
+        let ply = |t: u32| (((t.saturating_sub(v.now)) as f32 / slot).ceil() as i32).clamp(1, 60) as u8;
+        let mut ev: Vec<(u8, u32)> = Vec::new();
+        if me.pending > 0 { ev.push((1, me.pending)); }
+        for g in &me.incoming { ev.push((ply(g.confirm_at), g.lines)); }
+        if pw.fc != 0 {
+            let f = FC.with(|c| {
+                let mut c = c.borrow_mut();
+                let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta=runs/tune5/theta_snap_0850.json;ren=20;pc=0", pw.fc_nodes)));
+                fc.forecast(v, 2500)
+            });
+            for (t, l) in f { let l = (l as f32 * pw.fc_scale).round() as u32; if l > 0 { ev.push((ply(t), l)); } }
+        }
+        ev.sort();
+        let mut merged: Vec<(u8, u8)> = Vec::new();
+        for (p, l) in ev { match merged.last_mut() { Some(m) if m.0 == p => m.1 = (m.1 as u32 + l).min(40) as u8, _ => merged.push((p, l.min(40) as u8)) } }
+        v3core::ccsearch::StackPlan { ev: merged, clear_slots: (750.0 / slot).round() as u8, well, knee: pw.knee, cap: pw.cap, w_overcap: pw.w_overcap,
+            hcx_unk: pw.hcx_unk, step_risk: pw.step_risk, fire: true, fire_hcx: pw.fire_hcx, fire_unk: pw.fire_unk, fire_hollow: pw.fire_hollow,
+            fire_danger: pw.fire_danger, vuln_slots: (pw.vuln_ms as f32 / slot).round() as u8, min_hf: pw.min_hf }
     }
 
     pub fn opp_forecast(v: &View, k: usize, samples: usize, seed: u64) -> f32 {
@@ -566,6 +621,9 @@ pub mod switch {
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
                     else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
                     else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
+                // V3_PLAN=1: the stacker's own search decides when to fire (only the piece cap stays)
+                let plan_on = v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1");
+                let reason = if plan_on { if reason == 3 { 3 } else { 0 } } else { reason };
                 if reason != 0 {
                     if let Some((b1, b2, bal)) = i.flat_save.take() { self.stack.w.bumpiness = b1; self.stack.w.bumpiness_sq = b2; self.stack.w.st_balance = bal; self.stack.keep = None; }
                     i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = reason;
@@ -589,7 +647,16 @@ pub mod switch {
                     let hc = v3core::features::garbage_hole(&me.board, me.gmask, self.stack.w.st_well as i32).map_or(-1, |x| x as i8);
                     if h0 != self.stack.w.st_h0 || hc != self.stack.w.st_hc || g0 != self.stack.w.st_g0 { self.stack.keep = None; }
                     self.stack.w.st_h0 = h0; self.stack.w.st_hc = hc; self.stack.w.st_g0 = g0;
+                    self.stack.plan = if plan_on { Some(build_plan(v, self.stack.w.st_well as i32)) } else { None };
                     let m = self.stack.choose(v);
+                    if plan_on && self.stack.fire_now {
+                        let mut i = self.info.lock().unwrap();
+                        i.stack_pieces -= 1; self.sp -= 1; // this piece starts the REN instead
+                        i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 13;
+                        drop(i);
+                        self.mode = Mode::Ren;
+                        if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("PLAN FIRE n{} fuel {} pending {} incoming {}\n{:?}", self.n, p.hf, me.pending, me.total_incoming(), me.board); }
+                    }
                     // V3_STRICT=1: no hollow-free move that keeps the garbage-hole column lowest -> do not stack on:
                     // start the REN if one can start, else back to normal play
                     if v3core::cfg::var("V3_STRICT").map_or(false, |x| x == "1") {

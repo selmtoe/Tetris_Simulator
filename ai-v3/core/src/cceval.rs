@@ -320,7 +320,9 @@ pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i
         let Some((r, x, y)) = find_slot(&b, &h) else { break };
         if !b.fits(Piece::T, r, x, y) { break; }
         let mut c = b;
-        let lines = c.place(Piece::T, r, x, y);
+        // solid stand-in garbage rows (search-time rise) are full already: do not count them as cleared
+        let solid = b.rows.iter().take_while(|&&r| r == crate::board::FULL).count() as u32;
+        let lines = c.place(Piece::T, r, x, y) - solid;
         v += w.tslot[(lines as usize).min(3)];
         if lines >= 2 { b = c; h = heights_top(&b, 40); } else { break; }
     }

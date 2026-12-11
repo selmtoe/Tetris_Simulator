@@ -114,7 +114,11 @@ impl Board {
 
     /// `place` for a board without full rows: only rows touched by the piece can clear.
     #[inline]
-    pub fn place_clean(&mut self, p: Piece, rot: u8, x: i32, y: i32) -> u32 {
+    pub fn place_clean(&mut self, p: Piece, rot: u8, x: i32, y: i32) -> u32 { self.place_clean_from(p, rot, x, y, 0) }
+
+    /// `place_clean` over a board whose bottom `y0` rows are solid stand-in rows (never cleared).
+    #[inline]
+    pub fn place_clean_from(&mut self, p: Piece, rot: u8, x: i32, y: i32, y0: usize) -> u32 {
         let mut any_full = false;
         for &(dx, dy) in CELLS.get(p, rot) {
             let (cx, cy) = (x + dx as i32, y + dy as i32);
@@ -124,7 +128,7 @@ impl Board {
             }
         }
         if !any_full { return 0; }
-        self.clear_lines()
+        self.clear_lines_from(y0)
     }
 
     /// Rows (bit y) that would be full after placing the piece (before clearing).
@@ -137,10 +141,13 @@ impl Board {
         (0..40).filter(|&r| b.rows[r] == FULL).fold(0u64, |m, r| m | 1 << r)
     }
 
-    pub fn clear_lines(&mut self) -> u32 {
-        let mut w = 0usize;
+    pub fn clear_lines(&mut self) -> u32 { self.clear_lines_from(0) }
+
+    /// Clear full rows at or above row `y0` (rows below stay: solid stand-in garbage rows).
+    pub fn clear_lines_from(&mut self, y0: usize) -> u32 {
+        let mut w = y0;
         let mut n = 0;
-        for r in 0..40 {
+        for r in y0..40 {
             let row = self.rows[r];
             if row == FULL { n += 1; continue; }
             self.rows[w] = row;
@@ -152,6 +159,18 @@ impl Board {
 
     /// Push `n` garbage rows with the given hole columns (holes[0] is the top new row).
     /// Returns false if a block was pushed out of the top (death by rise).
+    /// Raise the board by n completely filled rows (a stand-in for garbage whose hole column is not known yet).
+    /// false = something was pushed out of the top (top out).
+    pub fn shift_up_solid(&mut self, n: usize) -> bool {
+        if n == 0 { return true; }
+        let mut alive = n < 40;
+        for k in 0..n.min(40) { if self.rows[39 - k] != 0 { alive = false; } }
+        let n = n.min(40);
+        for r in (n..40).rev() { self.rows[r] = self.rows[r - n]; }
+        for r in 0..n { self.rows[r] = FULL; }
+        alive
+    }
+
     pub fn rise(&mut self, holes: &[u8]) -> bool {
         let n = holes.len();
         if n == 0 { return true; }

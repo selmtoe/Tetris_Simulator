@@ -23,10 +23,11 @@ enum Kids { Known(Vec<Edge>), Spec(Vec<(Piece, Vec<Edge>)>) }
 
 /// Compact node: children lists and extra parents live in side arenas (`kids`, `xparents`).
 #[derive(Clone)]
-struct Node { val: i32, spike: i32, kids: u32, p_first: u32, p_extra: u32, depth: u16, death: bool }
+struct Node { val: i32, spike: i32, kids: u32, p_first: u32, p_extra: u32, depth: u16, death: bool,
+              fire: i32, closed: bool } // StackPlan: stop value here (NO_FIRE = none); solved (nothing left to expand)
 const NONE: u32 = u32::MAX;
 impl Node {
-    #[inline] fn new(val: i32, depth: u16) -> Node { Node { val, spike: 0, kids: NONE, p_first: NONE, p_extra: NONE, depth, death: false } }
+    #[inline] fn new(val: i32, depth: u16) -> Node { Node { val, spike: 0, kids: NONE, p_first: NONE, p_extra: NONE, depth, death: false, fire: NO_FIRE, closed: false } }
 }
 
 #[derive(Clone)]
@@ -43,19 +44,44 @@ impl std::hash::Hasher for IdHasher {
 type IdBuild = std::hash::BuildHasherDefault<IdHasher>;
 type KeyMap = HashMap<u64, u32, IdBuild>;
 
+/// Search-time garbage plan for the REN stacker (V3_PLAN): when and how much garbage rises into our board
+/// (exact pending/incoming + forecast opponent attack), and the "fire here" stop value.
+/// `ev`: (ply, lines), ply = number of our locks after which it rises (1 = right after the next lock); a clearing
+/// lock counts 1 + clear_slots (the 750 ms clear delay). Garbage rises as solid rows (hole column unknown).
+#[derive(Clone, Debug)]
+pub struct StackPlan {
+    pub ev: Vec<(u8, u8)>, pub clear_slots: u8,
+    pub well: i32,
+    pub knee: i32,          // fuel rows beyond which a row is worth st_hf/3 (2 rows), then 0
+    pub cap: i32,           // projected height (board + garbage still to rise) knee
+    pub w_overcap: i32,     // * max(0, h_proj - cap)^2
+    pub hcx_unk: i32,       // after a rise with no known garbage hole: * sum over sides of (h - min side h)
+    pub step_risk: i32,     // added to every move's reward * fuel rows before the move
+    pub fire: bool,         // add the "fire here" stop value
+    pub fire_hcx: i32,      // stop value: * garbage-hole column excess (known hole)
+    pub fire_unk: i32,      // stop value: * unknown-hole excess sum (after a rise, no known hole)
+    pub fire_hollow: i32,   // stop value: * new side hollows
+    pub fire_danger: i32,   // stop value: * max(0, spawn_h + rise during the first two clears - 15)^2
+    pub vuln_slots: u8,     // slots after firing during which the garbage still rises uncancelled
+    pub min_hf: i32,        // no stop value below this many fuel rows (unless no move survives)
+}
+pub const NO_FIRE: i32 = i32::MIN / 4;
+
 /// Maximum queue length handled by the internal fixed-size search board.
 const QN: usize = 32;
 
 /// Internal copyable search board (same content as `SB`, queue in a fixed array).
 #[derive(Clone, Copy)]
-struct S { board: Board, q: [Piece; QN], qlen: u8, hold: Option<Piece>, b2b: bool, ren: i32, bag: u8, inc: u32, clean: bool }
+struct S { board: Board, q: [Piece; QN], qlen: u8, hold: Option<Piece>, b2b: bool, ren: i32, bag: u8, inc: u32, clean: bool,
+           // StackPlan state (all 0 without a plan): slots elapsed, next event, lines left in it, solid rows risen
+           slots: u8, ev_i: u8, ev_rem: u8, vrise: u8 }
 
 impl S {
     fn from_sb(sb: &SB) -> S {
         assert!(sb.queue.len() < QN, "ccsearch: queue longer than {}", QN - 1);
         let mut q = [Piece::I; QN];
         q[..sb.queue.len()].copy_from_slice(&sb.queue);
-        S { board: sb.board, q, qlen: sb.queue.len() as u8, hold: sb.hold, b2b: sb.b2b, ren: sb.ren, bag: sb.bag, inc: sb.inc, clean: !sb.board.rows.contains(&crate::board::FULL) }
+        S { board: sb.board, q, qlen: sb.queue.len() as u8, hold: sb.hold, b2b: sb.b2b, ren: sb.ren, bag: sb.bag, inc: sb.inc, clean: !sb.board.rows.contains(&crate::board::FULL), slots: 0, ev_i: 0, ev_rem: 0, vrise: 0 }
     }
     #[inline] fn queue(&self) -> &[Piece] { &self.q[..self.qlen as usize] }
     #[inline] fn push(&mut self, p: Piece) { self.q[self.qlen as usize] = p; self.qlen += 1; }
@@ -97,7 +123,7 @@ fn sip_round(v: &mut [u64; 4]) {
 /// Checked against `key_s_ref` in the tests below.
 #[inline]
 fn key_s(s: &S) -> u64 {
-    let mut buf = [0u8; 8 + 80 + 8 + 1 + 8 + QN + 1 + 1 + 4 + 8];
+    let mut buf = [0u8; 8 + 80 + 8 + 1 + 8 + QN + 1 + 1 + 4 + 4 + 8];
     let mut n = 0usize;
     buf[0..8].copy_from_slice(&40u64.to_ne_bytes()); n += 8;
     for &r in s.board.rows.iter() { buf[n..n + 2].copy_from_slice(&r.to_ne_bytes()); n += 2; }
@@ -112,6 +138,7 @@ fn key_s(s: &S) -> u64 {
     buf[n] = s.bag; n += 1;
     buf[n] = s.b2b as u8; n += 1;
     buf[n..n + 4].copy_from_slice(&s.ren.min(12).to_ne_bytes()); n += 4;
+    if (s.slots | s.ev_i | s.ev_rem | s.vrise) != 0 { buf[n] = s.slots; buf[n + 1] = s.ev_i; buf[n + 2] = s.ev_rem; buf[n + 3] = s.vrise; n += 4; }
     let mut v = [0x736f6d6570736575u64, 0x646f72616e646f6d, 0x6c7967656e657261, 0x7465646279746573];
     let words = n / 8;
     for i in 0..words {
@@ -127,6 +154,43 @@ fn key_s(s: &S) -> u64 {
     v[0] ^ v[1] ^ v[2] ^ v[3]
 }
 
+/// advance_s plus the StackPlan: cancel scheduled garbage with the attack, move the clock, raise what is due.
+/// Returns (lines, attack, b2b_bonus, pc, rose, alive).
+#[inline]
+fn advance_p(sb: &mut S, mv: &Move, plan: Option<&StackPlan>) -> (u32, u32, bool, bool, u8, bool) {
+    let (lines, attack, b2b, pc) = advance_s(sb, mv);
+    let Some(pl) = plan else { return (lines, attack, b2b, pc, 0, true) };
+    let n = pl.ev.len() as u8;
+    // cancel (earliest first)
+    let mut a = attack;
+    while a > 0 && sb.ev_i < n {
+        let rem = if sb.ev_rem > 0 { sb.ev_rem } else { pl.ev[sb.ev_i as usize].1 };
+        let c = (a as u8).min(rem);
+        a -= c as u32;
+        if c == rem { sb.ev_i += 1; sb.ev_rem = 0; } else { sb.ev_rem = rem - c; }
+    }
+    sb.slots = sb.slots.saturating_add(1 + if lines > 0 { pl.clear_slots } else { 0 });
+    let mut rise = 0u8;
+    while sb.ev_i < n && pl.ev[sb.ev_i as usize].0 <= sb.slots {
+        rise = rise.saturating_add(if sb.ev_rem > 0 { sb.ev_rem } else { pl.ev[sb.ev_i as usize].1 });
+        sb.ev_i += 1; sb.ev_rem = 0;
+    }
+    let alive = sb.board.shift_up_solid(rise as usize);
+    sb.vrise = sb.vrise.saturating_add(rise).min(40);
+    (lines, attack, b2b, pc, rise, alive)
+}
+
+/// Garbage of the plan that has not risen yet at this state (lines), and the part due within `slots` more slots.
+fn plan_left(sb: &S, pl: &StackPlan, within: u8) -> (i32, i32) {
+    let (mut all, mut soon) = (0i32, 0i32);
+    for i in sb.ev_i as usize..pl.ev.len() {
+        let l = if i == sb.ev_i as usize && sb.ev_rem > 0 { sb.ev_rem } else { pl.ev[i].1 } as i32;
+        all += l;
+        if pl.ev[i].0 <= sb.slots.saturating_add(within) { soon += l; }
+    }
+    (all, soon)
+}
+
 #[inline]
 fn advance_s(sb: &mut S, mv: &Move) -> (u32, u32, bool, bool) {
     let cur = sb.pop_front();
@@ -136,7 +200,7 @@ fn advance_s(sb: &mut S, mv: &Move) -> (u32, u32, bool, bool) {
     let p = mv.pl;
     // a board produced by a placement never holds a full row, so only rows touched
     // by the piece need checking (same result as Board::place)
-    let lines = if sb.clean { sb.board.place_clean(p.piece, p.rot, p.x as i32, p.y as i32) } else { sb.board.place(p.piece, p.rot, p.x as i32, p.y as i32) };
+    let lines = if sb.clean { sb.board.place_clean_from(p.piece, p.rot, p.x as i32, p.y as i32, sb.vrise as usize) } else { sb.board.place(p.piece, p.rot, p.x as i32, p.y as i32) };
     sb.clean = true;
     let info = score_lock(lines, p.spin, &sb.board, &mut sb.b2b, &mut sb.ren);
     sb.inc = sb.inc.saturating_sub(info.attack);
@@ -144,7 +208,7 @@ fn advance_s(sb: &mut S, mv: &Move) -> (u32, u32, bool, bool) {
 }
 
 #[derive(Clone)]
-struct Child { mv: Move, key: u64, sv: i32, rv: i32, atk: i32 }
+struct Child { mv: Move, key: u64, sv: i32, rv: i32, atk: i32, fire: i32 }
 
 /// Per-expansion cache of non-hold move lists for one board (chance nodes reuse the
 /// same board for every possible next piece).
@@ -171,6 +235,7 @@ pub struct CcSearch {
     moves: Vec<Move>, gcache: GenCache, kids_buf: Vec<Child>, order: Vec<(std::cmp::Reverse<i32>, u32)>,
     vals_buf: Vec<Option<(i32, i32)>>, sort_buf: Vec<(Option<(i32, i32)>, Edge)>,
     cur_buf: Vec<u32>, next_buf: Vec<u32>, ws_buf: Vec<u64>,
+    pub plan: Option<StackPlan>,
 }
 
 fn bag_after_push(bag: u8, p: Piece) -> u8 {
@@ -202,7 +267,7 @@ impl CcSearch {
         let root_s = S::from_sb(&root);
         let mut s = CcSearch { nodes: Vec::with_capacity(1 << 16), kids: Vec::new(), xparents: Vec::new(), maps: vec![KeyMap::default()], root, root_s, w, rng: Rng::new(seed), nn: None,
             moves: Vec::with_capacity(160), gcache: GenCache::new(), kids_buf: Vec::with_capacity(160), order: Vec::with_capacity(160),
-            vals_buf: Vec::new(), sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new() };
+            vals_buf: Vec::new(), sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new(), plan: None };
         s.nodes.push(Node::new(0, 0));
         s
     }
@@ -213,6 +278,48 @@ impl CcSearch {
         let mut b: u8 = if sb.bag == 0 { 127 } else { sb.bag };
         for &p in sb.queue().iter().rev() { if b == 127 { b = 0; } b |= 1 << p as u8; }
         (b >> Piece::T as u8 & 1) as u32 + (b.count_ones() <= 3) as u32 + (sb.hold == Some(Piece::T)) as u32
+    }
+
+    /// StackPlan terms for a board: (adjustment to its continuation value, its stop value or NO_FIRE).
+    fn plan_terms(&self, c: &S, pl: &StackPlan, sv: i32) -> (i32, i32) {
+        let b = &c.board;
+        let h = b.heights();
+        let wl = pl.well;
+        let side = |x: i32| x < wl || x >= wl + 4;
+        let side_max = (0..10).filter(|&x| side(x)).map(|x| h[x as usize]).max().unwrap_or(0);
+        let side_min = (0..10).filter(|&x| side(x)).map(|x| h[x as usize]).min().unwrap_or(0);
+        let p = crate::features::plan_floor(b, 4, Some(wl));
+        let mut adj = 0;
+        // fuel value tapers past the knee: rows knee+1, knee+2 are worth st_hf/3, rows above nothing
+        if p.hf > pl.knee {
+            let over = p.hf - pl.knee;
+            adj -= self.w.st_hf * over - (self.w.st_hf / 3) * over.min(2);
+        }
+        let (left, soon) = plan_left(c, pl, pl.vuln_slots);
+        let proj = side_max + left;
+        adj += pl.w_overcap * (proj - pl.cap).max(0).pow(2);
+        // no known garbage hole and garbage has risen (or the root hole is in the well): the new hole is anywhere
+        let unk = self.w.st_hc < 0 && c.vrise > 0;
+        let unk_sum: i32 = if unk { (0..10).filter(|&x| side(x)).map(|x| h[x as usize] - side_min).sum() } else { 0 };
+        adj += pl.hcx_unk * unk_sum;
+        if !pl.fire || p.hf < pl.min_hf.max(1) { return (adj, NO_FIRE); }
+        let hcx = if unk { 0 } else { crate::features::hole_col_excess(b, wl, if self.w.st_hc >= 0 { Some(self.w.st_hc as i32) } else { None }) };
+        let hollow = (crate::features::side_holes_from(b, wl, self.w.st_g0) - self.w.st_h0).max(0);
+        let spawn_h = h[3..=6].iter().copied().max().unwrap_or(0);
+        let dz = spawn_h + soon;
+        let mut f = sv + adj + pl.fire_hcx * hcx + pl.fire_unk * unk_sum + pl.fire_hollow * hollow + pl.fire_danger * (dz - 15).max(0).pow(2);
+        if dz >= 19 { f -= 8000; }
+        (adj, f)
+    }
+
+    /// Stop value of the root position (NO_FIRE without a firing plan).
+    pub fn root_fire(&self) -> i32 {
+        let Some(pl) = &self.plan else { return NO_FIRE };
+        if !pl.fire { return NO_FIRE; }
+        let c = self.root_s;
+        let hmax = c.board.height_max();
+        let sv = static_value_top(&self.w, &c.board, c.b2b, Self::ts_count(&c), hmax);
+        self.plan_terms(&c, pl, sv).1
     }
 
     /// Children of a board whose queue[0] is the piece to play (and queue[1] known if hold empty).
@@ -240,10 +347,14 @@ impl CcSearch {
         } }
         let mut h0: Option<[i32; 10]> = None;
         let parent_top = sb.board.height_max();
+        let plan = self.plan.as_ref();
+        // fuel rows before the move (holding a big stack one more piece costs plan.step_risk per row)
+        let hf_parent = plan.map_or(0, |pl| crate::features::plan_floor(&sb.board, 4, Some(pl.well)).hf);
         for m in moves.iter() {
             if crate::rules::lock_out(&m.pl) { continue; } // dead child (lock out)
             let mut c = *sb;
-            let (lines, attack, b2b_bonus, pc) = advance_s(&mut c, m);
+            let (lines, attack, b2b_bonus, pc, rose, alive) = advance_p(&mut c, m, plan);
+            if !alive { continue; } // pushed out by rising garbage
             if pc && self.w.no_pc { continue; }
             // useless mini t-spin filter: a zero-line mini while floating above a low stack
             if lines == 0 && m.pl.spin == crate::piece::Spin::Mini {
@@ -254,7 +365,7 @@ impl CcSearch {
             }
             // rows above both the parent's top and the piece's top cell are empty
             let ptop = m.pl.y as i32 + crate::piece::CELLS.get(m.pl.piece, m.pl.rot).iter().map(|c| c.1 as i32).max().unwrap() + 1;
-            let hmax = c.board.height_max_from(parent_top.max(ptop).min(40));
+            let hmax = c.board.height_max_from((parent_top.max(ptop) + rose as i32).min(40));
             // dead child: the sim ends a game only when the spawn area is blocked (movegen::spawn at x=4, y=19..20),
             // so prune on cells in the spawn area (cols 3..=6, rows 19..=21) instead of on the overall height
             // (tall side stacks next to an open 4-wide well are legal)
@@ -265,6 +376,14 @@ impl CcSearch {
             let ticks = m.inputs as i32 + 2 * m.soft_rows as i32;
             let rv = reward(&self.w, lines, m.pl.spin, pc, b2b_bonus, c.ren, ticks, m.pl.piece, hmax);
             let mut sv = static_value_top(&self.w, &c.board, c.b2b, Self::ts_count(&c), hmax);
+            let mut rv = rv;
+            let mut fire = NO_FIRE;
+            if let Some(pl) = plan {
+                rv += pl.step_risk * hf_parent;
+                let (adj, f) = self.plan_terms(&c, pl, sv);
+                sv += adj;
+                fire = f;
+            }
             if let Some(nn) = &self.nn {
                 let mut f = [0f32; crate::features::NF];
                 let pend = c.inc.min(nn.root_pending);
@@ -275,7 +394,7 @@ impl CcSearch {
                 let v = nn.mlp.forward1(&f[..nn.mlp.input_dim()]);
                 sv += (nn.scale * v) as i32;
             }
-            out.push(Child { mv: *m, key: key_s(&c), sv, rv, atk: if lines > 0 { attack as i32 } else { -1 } });
+            out.push(Child { mv: *m, key: key_s(&c), sv: sv.max(fire), rv, atk: if lines > 0 { attack as i32 } else { -1 }, fire });
         }
     }
 
@@ -309,7 +428,9 @@ impl CcSearch {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     let id = self.nodes.len() as u32;
                     v.insert(id);
-                    self.nodes.push(Node::new(c.sv, depth));
+                    let mut nd = Node::new(c.sv, depth);
+                    nd.fire = c.fire;
+                    self.nodes.push(nd);
                     id
                 }
             };
@@ -408,10 +529,22 @@ impl CcSearch {
                 (v, Kids::Spec(gs))
             }
         };
+        // StackPlan: the stop value competes with the children; a node whose children are all solved (or dead) is solved
+        let fire = self.nodes[id as usize].fire;
+        let mut closed = false;
+        if self.plan.is_some() && (fire > NO_FIRE || newv.is_some()) {
+            closed = match &kids {
+                Kids::Known(e) => e.iter().all(|e| self.nodes[e.child as usize].closed),
+                Kids::Spec(gs) => gs.iter().all(|(_, e)| e.iter().all(|e| self.nodes[e.child as usize].closed)),
+            };
+        }
+        let newv = if fire > NO_FIRE { Some(match newv { None => (fire, 0), Some(v) => (v.0.max(fire), v.1) }) } else { newv };
         self.sort_buf = sort_buf;
         self.kids[ki as usize] = kids;
         let node = &mut self.nodes[id as usize];
-        let changed = match newv {
+        let cchg = node.closed != closed;
+        node.closed = closed;
+        let changed = cchg || match newv {
             None => { let c = !node.death; node.death = true; c }
             Some(v) => { let c = node.death || node.val != v.0 || node.spike != v.1; node.death = false; node.val = v.0; node.spike = v.1; c }
         };
@@ -471,6 +604,7 @@ impl CcSearch {
             ws.clear();
             ws.extend(vals.iter().enumerate().map(|(i, v)| match v {
                 None => 0,
+                Some(_) if self.nodes[edges[i].child as usize].closed => 0,
                 Some(v) => { let d = (v.0 - minv) as i64 + 10; ((d * d) / (i as i64 * i as i64 + 1)) as u64 }
             }));
             let tot: u64 = ws.iter().sum();
@@ -479,7 +613,7 @@ impl CcSearch {
             let mut k = 0;
             for (i, wv) in ws.iter().enumerate() { if r < *wv { k = i; break; } r -= wv; }
             let e = edges[k];
-            advance_s(&mut sb, &e.mv);
+            advance_p(&mut sb, &e.mv, self.plan.as_ref());
             id = e.child;
         };
         self.vals_buf = vals;
@@ -496,6 +630,7 @@ impl CcSearch {
     /// rebuilt for the new root. Returns false (tree unusable, caller searches fresh) when the real position
     /// is not the one this move leads to (garbage rose, another bot played, ...).
     pub fn reroot(&mut self, mv: &Move, new_root: SB, w: StdW) -> bool {
+        if self.plan.is_some() { return false; } // the garbage schedule changes every move: search fresh
         let k0 = self.nodes[0].kids;
         if k0 == NONE { return false; }
         let child = match &self.kids[k0 as usize] {
@@ -651,9 +786,12 @@ pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label:
     /// V3_REUSE=1: the tree of the last decision and the move played (kept for the next decision)
     pub keep: Option<Box<(CcSearch, Move)>>, pub reuse: bool,
     /// V3_STRICT stacker: the move just chosen has no clean best line (hollow / garbage-hole column) within the known pieces
-    pub strict_fail: bool }
+    pub strict_fail: bool,
+    /// V3_PLAN stacker: garbage schedule + stop value for the next decision (set by the caller before choose),
+    /// and the answer: the root's stop value beats every move (or no move survives) -> fire now
+    pub plan: Option<StackPlan>, pub fire_now: bool }
 
-impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false } } }
+impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false, plan: None, fire_now: false } } }
 
 fn reuse_check() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -698,7 +836,10 @@ impl CcStyleBot {
         w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
         let kept = self.keep.take().and_then(|b| { let (mut s, mv) = *b; if s.reroot(&mv, root_from_view(v), w.clone()) { Some(s) } else { None } });
         if crate::cfg::var("V3_REUSE_DBG").is_ok() { eprintln!("REUSE {} kept {}", self.label, kept.as_ref().map_or(0, |s| s.node_count())); }
+        let kept = if self.plan.is_some() { None } else { kept };
         let mut s = kept.unwrap_or_else(|| CcSearch::new(root_from_view(v), w, self.seed));
+        s.plan = self.plan.clone();
+        self.fire_now = false;
         if let Some(m) = &self.mlp {
             let opp = crate::features::side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
             s.nn = Some(NnCtx { mlp: m.clone(), scale: self.nn_scale, opp, root_pending: v.me.pending });
@@ -706,6 +847,17 @@ impl CcStyleBot {
         let mut fails = 0;
         while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
         let mut cands = s.candidates();
+        if self.plan.as_ref().map_or(false, |p| p.fire) {
+            // fire when stopping here is worth at least the best move (dead moves are gone already)
+            let rf = s.root_fire();
+            self.fire_now = cands.is_empty() || (rf > NO_FIRE && rf >= cands[0].1);
+            if crate::cfg::var("V3_PLANDBG").is_ok() { eprintln!("PLAN root_fire {} best {:?} fire {} ev {:?}", rf, cands.first().map(|c| c.1), self.fire_now, self.plan.as_ref().map(|p| p.ev.clone())); }
+        }
+        if self.plan.is_some() {
+            // the plan's search already saw the garbage rise and the hollows: take its best move as it is
+            self.keep = None;
+            return cands.first().map(|c| c.0);
+        }
         self.strict_fail = false;
         let strict = self.w.st_floor && crate::cfg::var("V3_STRICT").map_or(false, |x| x == "1");
         let pvs: Vec<(Move, Board)> = if strict { cands.iter().map(|c| (c.0, s.pv_board(&c.0).unwrap_or(c.4))).collect() } else { Vec::new() };
@@ -713,7 +865,7 @@ impl CcStyleBot {
         if cands.is_empty() && !self.w.tall_ok {
             // every move was pruned by the height-22 safety margin, but the sim only ends the game when the
             // spawn area is blocked: search again with the sim's rule instead of giving up
-            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false };
+            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false, plan: None, fire_now: false };
             b.w.tall_ok = true;
             return b.choose(v);
         }
@@ -789,7 +941,7 @@ mod key_tests {
         let mut rng = Rng::new(5);
         for _ in 0..200_000 {
             let mut st = S { board: Board::default(), q: [Piece::I; QN], qlen: rng.below(QN as u32) as u8, hold: None, b2b: rng.below(2) == 1,
-                             ren: rng.below(30) as i32 - 1, bag: rng.below(128) as u8, inc: 0, clean: true };
+                             ren: rng.below(30) as i32 - 1, bag: rng.below(128) as u8, inc: 0, clean: true, slots: 0, ev_i: 0, ev_rem: 0, vrise: 0 };
             for y in 0..rng.below(20) as usize { st.board.rows[y] = rng.next_u64() as u16 & crate::board::FULL; }
             for i in 0..QN { st.q[i] = ALL_PIECES[rng.below(7) as usize]; }
             if rng.below(3) > 0 { st.hold = Some(ALL_PIECES[rng.below(7) as usize]); }
