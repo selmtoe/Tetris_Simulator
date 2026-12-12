@@ -129,7 +129,7 @@ class V3WasmBridge {
         if (!this.movePtr) throw new Error('v3 WASM move buffer allocation failed.');
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-7') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-8') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);

@@ -44,6 +44,10 @@ pub const SPEC: &str = "switch:600:99:-1:20|own30#ren=20";
 /// REN-start predictor r1 (train/oracle_pred.py -> train/export_pred.py), embedded like the theta.
 pub const PRED_TXT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/oracle_pred_r1.txt"));
 
+/// Abort ("compromise") model a1 (train/abort_pred.py on runs/long1/a1-rows.csv): during a stack, hand the game to
+/// normal play when 12 x the predicted win gain of aborting is >= V3_ABORT_THR.
+pub const ABORT_TXT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/abort_a1.txt"));
+
 /// Runtime settings = the env of the predbench "pred2" arm (runs/mid3/predbench.sh): learned REN-start
 /// trigger at candidate moments, threshold +2. wasm has no environment variables.
 pub const SETTINGS: &[(&str, &str)] = &[
@@ -75,6 +79,9 @@ pub const SETTINGS: &[(&str, &str)] = &[
     // +1.09 drill score vs the height-cap stop over 300 held-out episodes, deaths 9.0% -> 4.7%)
     ("V3_PLAN", "1"),
     ("V3_PLANW", "fc_scale=0.501;knee=12;cap=20;w_overcap=-76;hcx_unk=-2;step_risk=-1;fire_hcx=-1599;fire_unk=-92;fire_hollow=-1014;fire_danger=-25;vuln_ms=860;min_hf=4"),
+    // abort the stack (hand the game to normal play) when the abort model says so: val B 800 seeds +3.0 pt wins,
+    // stack/REN deaths 3.9% -> 2.4%; 120k nodes 179 seeds +4.2 pt (runs/long1/STATUS.md)
+    ("V3_ABORT_THR", "0.4"),
 ];
 
 static INIT: std::sync::Once = std::sync::Once::new();
@@ -89,6 +96,7 @@ pub fn install_settings() {
         v3core::cfg::set("V3_PRED", Some(&format!("inline:{PRED_TXT}")));
         v3core::cfg::set("V3_OSIM_SPEC", Some(&format!("2#theta={}", THETA_JSON.trim())));
         v3core::cfg::set("V3_FC_THETA", Some(THETA_JSON.trim()));
+        v3core::cfg::set("V3_ABORT", Some(&format!("inline:{ABORT_TXT}")));
     });
 }
 
