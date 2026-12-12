@@ -181,7 +181,9 @@ pub mod switch {
         /// V3_FIRE flatten phase: the stacker's (bumpiness, bumpiness_sq, st_balance) before it was switched to flattening
         pub flat_save: Option<(i32, i32, i32)>,
         /// every V3_PLAN stacking decision: (decision index, time, abort features); stacks started, stacks aborted
-        pub sdec: Vec<(u32, u32, Vec<f32>)>, pub starts: u32, pub aborts: u32 }
+        pub sdec: Vec<(u32, u32, Vec<f32>)>, pub starts: u32, pub aborts: u32,
+        /// time the last REN ended and its length
+        pub ren_end_t: u32, pub ren_end_max: i32 }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
@@ -758,6 +760,7 @@ pub mod switch {
                 }
                 if (self.ren_started && me.ren < 0) || (!self.ren_started && self.ren_wait >= 6) {
                     self.mode = Mode::Done;
+                    { let mut i = self.info.lock().unwrap(); i.ren_end_t = v.now; i.ren_end_max = self.rmax; }
                     if v3core::cfg::var("V3_RETRIG").is_ok() {
                         // back to normal play; the trigger may start another REN later
                         self.mode = Mode::Normal; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0;

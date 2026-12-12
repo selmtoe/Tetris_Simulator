@@ -11,7 +11,7 @@
 //! V3_AF_CHECK=1: also replay the first future of each moment from the start and assert it equals the fork.
 //! rows: seed,side,d,t,sp,K,res  (res = K entries "a/b/ta/tb/bm" joined by ';': outcomes -1/0/1, end times (ms after the
 //!       decision), mode of branch B at its end (0 normal,1 stack,2 ren,3 done)), then the abort features
-//! games: seed,side,result,sent_diff,mode_end,starts,aborts,max_ren,time_ms,div
+//! games: seed,side,result,sent_diff,mode_end,starts,aborts,max_ren,time_ms,div,last_ren_end_ms,last_ren_len
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -129,7 +129,7 @@ fn main() {
             }
             rows.lock().unwrap().write_all(out.as_bytes()).unwrap();
             let sd = r.sent[side] as i32 - r.sent[1 - side] as i32;
-            let line = format!("{seed},{side},{},{sd},{},{},{},{},{},{}\n", outcome(&r, side), info.mode_now, info.starts, info.aborts, r.max_ren[side], r.time_ms, dv as u8);
+            let line = format!("{seed},{side},{},{sd},{},{},{},{},{},{},{},{}\n", outcome(&r, side), info.mode_now, info.starts, info.aborts, r.max_ren[side], r.time_ms, dv as u8, info.ren_end_t, info.ren_end_max);
             games.lock().unwrap().write_all(line.as_bytes()).unwrap();
             eprintln!("GAME seed{seed} res {} mode_end {} starts {} aborts {} moments {}", outcome(&r, side), info.mode_now, info.starts, info.aborts, moments.len());
         }));
