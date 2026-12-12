@@ -1,5 +1,12 @@
 # STATUS long1 (newest first)
 
+- 19:30 P2a rate ~250 rows/h (about 3 candidates/game, K=4): stop moved to 3,000 rows (~07:00 on 12-13). Early: loss
+  rate within 90 s of a start = 4.9% all candidates, 2.4% for r1 starts (e >= 2). Trainer: train/start_veto.py.
+- 19:15 P1e (120k, stopped at 179 seeds as enough): a1 thr 0.4 167-11-1 vs base 267-28-5 (300), paired +4.2 pt (se 1.9).
+  SHIPPED A1 to the simulator (commit 0c9e4fa, ren-ai-8 / v58 / app-v30, deployed). P2a start data running since 19:02
+  (run/abortfork-5a54e9eb5890.exe, 3_000_000+, K=4, abort a1 on, V3_CANDX=0, <=8 moments/game 8 decisions apart).
+  Next: stop P2a at ~7,000 rows, train start-veto (label = loss within 90 s of a forced start), sweep V3_SVETO_THR on val A,
+  confirm on val B (base = a1 on).
 - 18:13 P1d (val B, 800 seeds from 8_000_000): base 683-109-8 (85.9%, die 3.9%); a1 thr 0.4: 701-79-20 (88.9%), dwin +3.0
   (se 1.1), ddie -1.5 (se 0.7), 0.65 aborts/game -> gate passed, A1 = abort_a1 @ 0.4. thr 0.2 similar (+2.9, more aborts).
   P1e: 120k-node check (300 seeds from 9_000_000), then ship A1 to the simulator if not worse; then phase 2.
