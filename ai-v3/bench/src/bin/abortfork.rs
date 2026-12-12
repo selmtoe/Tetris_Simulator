@@ -11,7 +11,9 @@
 //! V3_AF_CHECK=1: also replay the first future of each moment from the start and assert it equals the fork.
 //! rows: seed,side,d,t,sp,K,res  (res = K entries "a/b/ta/tb/bm" joined by ';': outcomes -1/0/1, end times (ms after the
 //!       decision), mode of branch B at its end (0 normal,1 stack,2 ren,3 done)), then the abort features
-//! games: seed,side,result,sent_diff,mode_end,starts,aborts,max_ren,time_ms,div,last_ren_end_ms,last_ren_len
+//! games: seed,side,result,sent_diff,mode_end,starts,aborts,max_ren,time_ms,div,last_ren_end_ms,last_ren_len,vetoes
+//! V3_AF_MODE=start: start-decision data instead (see the start_mode block; stride = min decisions between moments,
+//! max_per_stack = max moments per game)
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,8 +45,12 @@ fn advance(mut pre: Pre, seed: u64, t: u32) -> Pre {
     pre
 }
 fn branch(pre: &Pre, seed: u64, side: usize, abort_at: Option<u32>, reseed: (u32, u64), cap: u32) -> (MatchResult, BranchInfo) {
+    branch2(pre, seed, side, abort_at, None, reseed, cap)
+}
+/// `start_at`: force the stack to start at that decision (start-decision data)
+fn branch2(pre: &Pre, seed: u64, side: usize, abort_at: Option<u32>, start_at: Option<u32>, reseed: (u32, u64), cap: u32) -> (MatchResult, BranchInfo) {
     let mut bots: [Box<dyn Bot>; 2] = [pre.0[0].box_clone(), pre.0[1].box_clone()];
-    let info = { let sw = sw_of(&mut bots[side]); if let Some(d) = abort_at { sw.abort_at = vec![d]; } sw.info.clone() };
+    let info = { let sw = sw_of(&mut bots[side]); if let Some(d) = abort_at { sw.abort_at = vec![d]; } if let Some(d) = start_at { sw.force = vec![d]; } sw.info.clone() };
     let mut st = pre.1.clone();
     st.reseed = Some(reseed);
     let mut cfg = MatchConfig { seed, ..Default::default() };
@@ -74,6 +80,7 @@ fn main() {
     let capms: u32 = v3core::cfg::var("V3_AF_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(90_000);
     let div = v3core::cfg::var("V3_AF_DIV").map_or(false, |x| x == "1");
     let check = v3core::cfg::var("V3_AF_CHECK").map_or(false, |x| x == "1");
+    let start_mode = v3core::cfg::var("V3_AF_MODE").map_or(false, |x| x == "start");
     // resume: seeds already in games.csv are skipped (rows of an unfinished seed are dropped by the reader: a seed's
     // rows are written before its games line)
     let done: std::collections::HashSet<u64> = std::fs::read_to_string(&a[10]).unwrap_or_default().lines()
@@ -106,6 +113,27 @@ fn main() {
             }
             let mut out = String::new();
             let mut kept: Option<Pre> = None;
+            // V3_AF_MODE=start: fork at start candidates (V3_CANDX = min predictor score, recorded by the switch) with the
+            // stack forced to start there; K futures to the game's end. rows: seed,side,n,t,e,K,res(o/t/mode/aborts;...),features
+            if start_mode {
+                let mut last: Option<u32> = None;
+                let mut taken = 0usize;
+                for (n, t, f) in &info.cand_x {
+                    if taken >= max_ps || last.map_or(false, |l| *n < l + stride) { continue; }
+                    last = Some(*n); taken += 1;
+                    let pre = match kept.take() { Some(p) => advance(p, seed, *t), None => prefix(&me, &opp, seed, side, thr, *t) };
+                    let mut res: Vec<String> = Vec::new();
+                    for fi in 0..k {
+                        let rs = (*t + 1, seed.wrapping_mul(1_000_003) ^ (*n as u64) << 20 ^ fi ^ 0x57a7_0000_0000);
+                        let (rr, ii) = branch2(&pre, seed, side, None, Some(*n), rs, *t + capms);
+                        res.push(format!("{}/{}/{}/{}", outcome(&rr, side), rr.time_ms.saturating_sub(*t), ii.mode_now, ii.aborts));
+                    }
+                    let fs: Vec<String> = f.iter().map(|x| format!("{x:.3}")).collect();
+                    out.push_str(&format!("{seed},{side},{n},{t},{:.3},{k},{},{}\n", f[0], res.join(";"), fs.join(",")));
+                    kept = Some(pre);
+                }
+                moments.clear();
+            }
             for (d, t, sp, f) in &moments {
                 let pre = match kept.take() { Some(p) => advance(p, seed, *t), None => prefix(&me, &opp, seed, side, thr, *t) };
                 let mut res: Vec<String> = Vec::new();
@@ -129,7 +157,7 @@ fn main() {
             }
             rows.lock().unwrap().write_all(out.as_bytes()).unwrap();
             let sd = r.sent[side] as i32 - r.sent[1 - side] as i32;
-            let line = format!("{seed},{side},{},{sd},{},{},{},{},{},{},{},{}\n", outcome(&r, side), info.mode_now, info.starts, info.aborts, r.max_ren[side], r.time_ms, dv as u8, info.ren_end_t, info.ren_end_max);
+            let line = format!("{seed},{side},{},{sd},{},{},{},{},{},{},{},{},{}\n", outcome(&r, side), info.mode_now, info.starts, info.aborts, r.max_ren[side], r.time_ms, dv as u8, info.ren_end_t, info.ren_end_max, info.vetoes);
             games.lock().unwrap().write_all(line.as_bytes()).unwrap();
             eprintln!("GAME seed{seed} res {} mode_end {} starts {} aborts {} moments {}", outcome(&r, side), info.mode_now, info.starts, info.aborts, moments.len());
         }));

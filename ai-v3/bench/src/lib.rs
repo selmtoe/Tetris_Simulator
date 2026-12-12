@@ -183,7 +183,9 @@ pub mod switch {
         /// every V3_PLAN stacking decision: (decision index, time, abort features); stacks started, stacks aborted
         pub sdec: Vec<(u32, u32, Vec<f32>)>, pub starts: u32, pub aborts: u32,
         /// time the last REN ended and its length
-        pub ren_end_t: u32, pub ren_end_max: i32 }
+        pub ren_end_t: u32, pub ren_end_max: i32,
+        /// start candidates judged by the predictor: (decision, time, start-veto features); starts vetoed
+        pub cand_x: Vec<(u32, u32, Vec<f32>)>, pub vetoes: u32 }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
@@ -381,6 +383,11 @@ pub mod switch {
         static M: std::sync::OnceLock<Option<PredModel>> = std::sync::OnceLock::new();
         M.get_or_init(|| v3core::cfg::var("V3_ABORT").ok().map(|p| PredModel::load(&p))).as_ref()
     }
+    /// V3_SVETO: start-veto model (PredModel format, input = start-veto features, see Switch candidate block)
+    pub fn sveto_model() -> Option<&'static PredModel> {
+        static M: std::sync::OnceLock<Option<PredModel>> = std::sync::OnceLock::new();
+        M.get_or_init(|| v3core::cfg::var("V3_SVETO").ok().map(|p| PredModel::load(&p))).as_ref()
+    }
     pub fn pred_model() -> Option<&'static PredModel> {
         static M: std::sync::OnceLock<Option<PredModel>> = std::sync::OnceLock::new();
         M.get_or_init(|| v3core::cfg::var("V3_PRED").ok().map(|p| PredModel::load(&p))).as_ref()
@@ -536,7 +543,25 @@ pub mod switch {
                             x.extend(Self::xf_now(v, w)); x.extend(Self::side_now(v));
                             let e = m.predict(&x);
                             if v3core::cfg::var("V3_PREDLOG").is_ok() { eprintln!("PRED g{} n{} t{} well {} -> {:+.2}", self.gseed, self.n, v.now, w, e); }
-                            if e >= thr { trig = true; }
+                            // start-veto features: [r1 score, r1 input..., forecast rise within 4/8/16 slots of a stack in well w]
+                            // (computed only where needed: a start the veto model judges, or V3_CANDX=min score for the data)
+                            let cmin: Option<f32> = v3core::cfg::var("V3_CANDX").ok().and_then(|x| x.parse().ok());
+                            let need = (e >= thr && sveto_model().is_some()) || cmin.map_or(false, |c| e >= c);
+                            let mut veto = false;
+                            if need {
+                                let mut sx = vec![e]; sx.extend_from_slice(&x);
+                                let pl = build_plan(v, w);
+                                for k in [4u8, 8, 16] { sx.push(pl.ev.iter().filter(|q| q.0 <= k).map(|q| q.1 as u32).sum::<u32>() as f32); }
+                                // V3_SVETO: model of the start branch's outcome (12 * (p_win - p_loss)); veto when below V3_SVETO_THR
+                                veto = e >= thr && sveto_model().map_or(false, |vm| {
+                                    let vt: f32 = v3core::cfg::var("V3_SVETO_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                                    vm.predict(&sx) < vt
+                                });
+                                let mut i = self.info.lock().unwrap();
+                                if cmin.map_or(false, |c| e >= c) { i.cand_x.push((self.n, v.now, sx)); }
+                                if veto { i.vetoes += 1; }
+                            }
+                            if e >= thr && !veto { trig = true; }
                         }
                     }
                 }

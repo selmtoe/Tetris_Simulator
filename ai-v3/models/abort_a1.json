@@ -1,0 +1,1 @@
+{"rows": 7240, "games": 377, "config": "hidden 32 wd 0.02 epochs 6", "files": ["runs/long1/a1-rows.csv"], "note": "heldout nll 0.8462 vs constant 0.8460"}

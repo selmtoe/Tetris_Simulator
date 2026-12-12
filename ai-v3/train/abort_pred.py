@@ -96,5 +96,5 @@ if args.save:
         for l in [x for x in m if isinstance(x, nn.Linear)]:
             W, b = l.weight.detach().numpy(), l.bias.detach().numpy()
             f.write(f"{W.shape[0]} {W.shape[1]}\n" + " ".join(f"{x:.9g}" for x in W.reshape(-1)) + "\n" + " ".join(f"{x:.9g}" for x in b) + "\n")
-    json.dump(dict(rows=n, games=len(set(G)), heldout_nll=tot / C.sum(), constant=tot0 / C.sum(), files=args.rows), open(args.save + ".json", "x"), indent=1)
+    json.dump(dict(rows=n, games=len(set(G)), heldout_nll=float(tot / C.sum()), constant=float(tot0 / C.sum()), files=args.rows), open(args.save + ".json", "x"), indent=1)
     print("saved", args.save + ".txt")
