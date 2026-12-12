@@ -56,7 +56,8 @@ for name, sel in (("r1-started rows", started), ("all rows", np.ones(n, bool))):
     for q in range(10):
         idx = o[q * m_ // 10:(q + 1) * m_ // 10]
         print(f"  {q}: {P[idx, 1].mean():.3f} | {lr[idx].mean():.3f} | {(C[idx, 0] / C[idx].sum(1)).mean():.3f} | {len(idx)}")
-for t in (-6, -4, -2, 0, 2):
+qs = np.quantile(score[started], [0.05, 0.1, 0.2, 0.3]); print("r1-start score quantiles 5/10/20/30%:", " ".join(f"{q:.2f}" for q in qs))
+for t in (-2, 0, 2, *[round(float(q), 2) for q in qs]):
     v = started & (score < t)
     print(f"veto if score < {t}: vetoes {v.sum()} of {started.sum()} r1 starts; their loss {lr[v].mean() if v.any() else 0:.3f} "
           f"win {(C[v, 0] / C[v].sum(1)).mean() if v.any() else 0:.3f}; kept starts loss {lr[started & ~v].mean():.3f}")

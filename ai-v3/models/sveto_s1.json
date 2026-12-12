@@ -1,0 +1,20 @@
+{
+ "rows": 3008,
+ "games": 744,
+ "heldout_nll": 0.8645492196083069,
+ "constant": 0.8866569995880127,
+ "files": [
+  "runs/long1/s1-rows.csv"
+ ],
+ "config": {
+  "rows": [
+   "runs/long1/s1-rows.csv"
+  ],
+  "save": "models/sveto_s1",
+  "hidden": 16,
+  "wd": 0.05,
+  "epochs": 8,
+  "folds": 5,
+  "rthr": 2.0
+ }
+}

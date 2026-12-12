@@ -1,5 +1,8 @@
 # STATUS long1 (newest first)
 
+- 00:20 (12-13) P2a stopped at 3,008 rows / 744 games. Start-veto sveto_s1 (h16 wd.05 ep8): held-out NLL gain +0.025;
+  among r1 starts the lowest 20% by score lose within 90 s 6.0% vs 3.2% for the rest (weak). P2c: val A 400 seeds,
+  veto thr 3.05 (~10% of r1 starts) and 4.11 (~20%), base = vA-a1-0.4.csv (a1 on).
 - 19:30 P2a rate ~250 rows/h (about 3 candidates/game, K=4): stop moved to 3,000 rows (~07:00 on 12-13). Early: loss
   rate within 90 s of a start = 4.9% all candidates, 2.4% for r1 starts (e >= 2). Trainer: train/start_veto.py.
 - 19:15 P1e (120k, stopped at 179 seeds as enough): a1 thr 0.4 167-11-1 vs base 267-28-5 (300), paired +4.2 pt (se 1.9).
