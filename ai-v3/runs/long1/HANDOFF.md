@@ -40,3 +40,9 @@ Keep the win rate, cut the death rate of the REN AI (ai-v3 Switch bot, V3_PLAN s
 NEON: `~/.gemini/bin/agy.exe --model gemini-4-neon-xhigh --settings '{"permissions":{"allow":["read_file","list_dir","grep_search"]}}' -p "<task file>"` (plan mode = read only).
 dsh: write a BRIEF.md in a fresh folder, then PowerShell
 `Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','"C:\Users\hirom\Documents\tetris ai\scratch\research\ds-run.ps1"','-Dir','"<folder>"'`.
+- Seeds 9,000,300–9,000,599: P5a think-ahead gate (120k, untimed vs V3_PACE bg100k/fg30k). Next free in the 9M block: 9,000,600.
+
+## 2026-12-14 04:50 overnight
+- Production now V3_PRED_THR_RE=6 (env.sh + simulator, commit 9bae900).
+- Running: runs/shape1/overnight.sh (SPSA on normal theta with Switch on, 45 iters x 44 paired seeds from 10,000,000, then val A). See runs/shape1/PLAN-OVERNIGHT.md.
+- Seeds 10,000,000-10,001,979 are used by shape1.
