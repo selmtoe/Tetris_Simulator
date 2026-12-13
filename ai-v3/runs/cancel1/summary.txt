@@ -1,0 +1,47 @@
+== off_cancel.csv: 40 games  W27 L3 D10
+  me  atk 15990 | own-side cancel  5453 (34.1%; confirmed 1474, unconfirmed 3979) | sent 10537 | landed  4794 (30.0%) | cancelled on opp side  5683 (35.5%) | waiting at end 60
+      landed/game 119.8  landed/min 31.52  own-cancel/game 136.3  minutes 152.1
+  opp atk 15388 | own-side cancel  5683 (36.9%; confirmed 1558, unconfirmed 4125) | sent  9705 | landed  4248 (27.6%) | cancelled on opp side  5453 (35.4%) | waiting at end 4
+      landed/game 106.2  landed/min 27.93  own-cancel/game 142.1  minutes 152.1
+  me by mode of the move: normal: atk 14166 own-cancel 5196 (37%) sent 8970 | stack: atk 15 own-cancel 5 (33%) sent 10 | ren: atk 1752 own-cancel 245 (14%) sent 1507 | done: atk 0 own-cancel 0 (0%) sent 0
+== onA_cancel.csv: 40 games  W23 L5 D12
+  me  atk 16083 | own-side cancel  5517 (34.3%; confirmed 1621, unconfirmed 3896) | sent 10566 | landed  4792 (29.8%) | cancelled on opp side  5703 (35.5%) | waiting at end 71
+      landed/game 119.8  landed/min 30.70  own-cancel/game 137.9  minutes 156.1
+  opp atk 15814 | own-side cancel  5703 (36.1%; confirmed 1739, unconfirmed 3964) | sent 10111 | landed  4578 (28.9%) | cancelled on opp side  5517 (34.9%) | waiting at end 16
+      landed/game 114.5  landed/min 29.33  own-cancel/game 142.6  minutes 156.1
+== onB_cancel.csv: 40 games  W20 L19 D1
+  me  atk  7939 | own-side cancel  2301 (29.0%; confirmed 596, unconfirmed 1705) | sent  5638 | landed  2630 (33.1%) | cancelled on opp side  2951 (37.2%) | waiting at end 57
+      landed/game 65.8  landed/min 31.59  own-cancel/game 57.5  minutes 83.3
+  opp atk  8271 | own-side cancel  2951 (35.7%; confirmed 821, unconfirmed 2130) | sent  5320 | landed  2983 (36.1%) | cancelled on opp side  2301 (27.8%) | waiting at end 36
+      landed/game 74.6  landed/min 35.83  own-cancel/game 73.8  minutes 83.3
+== onC_cancel.csv: 40 games  W24 L8 D8
+  me  atk 14362 | own-side cancel  4951 (34.5%; confirmed 1419, unconfirmed 3532) | sent  9411 | landed  4384 (30.5%) | cancelled on opp side  4966 (34.6%) | waiting at end 61
+      landed/game 109.6  landed/min 30.84  own-cancel/game 123.8  minutes 142.2
+  opp atk 14489 | own-side cancel  4966 (34.3%; confirmed 1435, unconfirmed 3531) | sent  9523 | landed  4547 (31.4%) | cancelled on opp side  4951 (34.2%) | waiting at end 25
+      landed/game 113.7  landed/min 31.99  own-cancel/game 124.2  minutes 142.2
+== onD_cancel.csv: 40 games  W22 L4 D14
+  me  atk 17770 | own-side cancel  6373 (35.9%; confirmed 1843, unconfirmed 4530) | sent 11397 | landed  5265 (29.6%) | cancelled on opp side  6072 (34.2%) | waiting at end 60
+      landed/game 131.6  landed/min 30.71  own-cancel/game 159.3  minutes 171.4
+  opp atk 17309 | own-side cancel  6072 (35.1%; confirmed 1720, unconfirmed 4352) | sent 11237 | landed  4848 (28.0%) | cancelled on opp side  6373 (36.8%) | waiting at end 16
+      landed/game 121.2  landed/min 28.28  own-cancel/game 151.8  minutes 171.4
+== onE_cancel.csv: 40 games  W23 L4 D13
+  me  atk 17209 | own-side cancel  5770 (33.5%; confirmed 1565, unconfirmed 4205) | sent 11439 | landed  5138 (29.9%) | cancelled on opp side  6225 (36.2%) | waiting at end 76
+      landed/game 128.4  landed/min 29.87  own-cancel/game 144.2  minutes 172.0
+  opp atk 17492 | own-side cancel  6225 (35.6%; confirmed 1814, unconfirmed 4411) | sent 11267 | landed  5483 (31.3%) | cancelled on opp side  5770 (33.0%) | waiting at end 14
+      landed/game 137.1  landed/min 31.87  own-cancel/game 155.6  minutes 172.0
+  me by mode of the move: normal: atk 15412 own-cancel 5541 (36%) sent 9871 | stack: atk 6 own-cancel 1 (17%) sent 5 | ren: atk 1720 own-cancel 225 (13%) sent 1495 | done: atk 0 own-cancel 0 (0%) sent 0
+== paired onA_cancel.csv - off_cancel.csv (40 seeds)
+  landed/game diff mean -0.1 (up 13, down 11);  landed/min diff mean -1.79;  own-cancel/game diff mean +1.6
+  games that differ from the base: 25/40
+== paired onB_cancel.csv - off_cancel.csv (40 seeds)
+  landed/game diff mean -54.1 (up 8, down 16);  landed/min diff mean -2.04;  own-cancel/game diff mean -78.8
+  games that differ from the base: 25/40
+== paired onC_cancel.csv - off_cancel.csv (40 seeds)
+  landed/game diff mean -10.2 (up 15, down 9);  landed/min diff mean -0.54;  own-cancel/game diff mean -12.6
+  games that differ from the base: 25/40
+== paired onD_cancel.csv - off_cancel.csv (40 seeds)
+  landed/game diff mean +11.8 (up 14, down 8);  landed/min diff mean -0.79;  own-cancel/game diff mean +23.0
+  games that differ from the base: 26/40
+== paired onE_cancel.csv - off_cancel.csv (40 seeds)
+  landed/game diff mean +8.6 (up 12, down 12);  landed/min diff mean -1.76;  own-cancel/game diff mean +7.9
+  games that differ from the base: 25/40

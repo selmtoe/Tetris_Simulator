@@ -1,0 +1,1 @@
+cxown=-30;cxreach=40;cxocan=-30;cxwait=5;cxrise=1

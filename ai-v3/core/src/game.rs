@@ -61,6 +61,8 @@ pub struct PlayerState {
     pub last_pieces_ms: Vec<u32>, // time per piece (recent)
     pub seen: Vec<Piece>,    // every piece drawn so far, in order (public information)
     pub gmask: u64,          // bit y = board row y is a garbage row that rose (kept through line clears)
+    /// measurement only: own attack lines spent cancelling own confirmed (pending) / unconfirmed (incoming) garbage
+    pub cx_pend: u32, pub cx_inc: u32,
     bag: Bag,
 }
 
@@ -73,7 +75,7 @@ impl PlayerState {
         seen.extend_from_slice(&queue);
         PlayerState { board: Board::default(), current, queue, hold: None, b2b: false, ren: -1, pending: 0,
                       incoming: Vec::new(), ready_at: 0, last_lock: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0, prev_ren: -1, max_ren: -1, tspins: 0, tetrises: 0, ren_hist: [0; 16],
-                      last_pieces_ms: Vec::new(), seen, gmask: 0, bag }
+                      last_pieces_ms: Vec::new(), seen, gmask: 0, cx_pend: 0, cx_inc: 0, bag }
     }
     pub fn total_incoming(&self) -> u32 { self.pending + self.incoming.iter().map(|g| g.lines).sum::<u32>() }
     fn confirm(&mut self, t: u32) {
@@ -83,8 +85,8 @@ impl PlayerState {
     }
     /// Cancel with attack a; returns what remains to send.
     fn cancel(&mut self, mut a: u32) -> u32 {
-        let c = self.pending.min(a); self.pending -= c; a -= c;
-        for g in self.incoming.iter_mut() { if a == 0 { break; } let c = g.lines.min(a); g.lines -= c; a -= c; }
+        let c = self.pending.min(a); self.pending -= c; a -= c; self.cx_pend += c;
+        for g in self.incoming.iter_mut() { if a == 0 { break; } let c = g.lines.min(a); g.lines -= c; a -= c; self.cx_inc += c; }
         self.incoming.retain(|g| g.lines > 0);
         a
     }
@@ -125,7 +127,9 @@ pub trait Bot: Send {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces: [u32; 2], pub sent: [u32; 2], pub received: [u32; 2], pub attack: [u32; 2], pub max_ren: [i32; 2], pub tspins: [u32; 2], pub tetrises: [u32; 2], pub ren_hist: [[u32; 16]; 2] }
+pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces: [u32; 2], pub sent: [u32; 2], pub received: [u32; 2], pub attack: [u32; 2], pub max_ren: [i32; 2], pub tspins: [u32; 2], pub tetrises: [u32; 2], pub ren_hist: [[u32; 16]; 2],
+    /// measurement: own attack spent cancelling own confirmed / unconfirmed garbage; garbage still waiting at the end
+    pub cancel_pend: [u32; 2], pub cancel_inc: [u32; 2], pub left_end: [u32; 2] }
 
 /// `start`: optional start board given to both players (e.g. a prepared 4-wide REN setup).
 /// `reseed = Some((t, s))`: at time t both players' future pieces (after the visible queue and the rest of the
@@ -262,5 +266,6 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
     let winner = match (ps[0].alive, ps[1].alive) { (true, false) => Some(0), (false, true) => Some(1), _ => None };
     Some(MatchResult { winner, time_ms: t_end.min(cfg.time_cap_ms), pieces: [ps[0].pieces, ps[1].pieces],
                   sent: [ps[0].sent, ps[1].sent], received: [ps[0].received, ps[1].received], attack: [ps[0].attack_total, ps[1].attack_total],
-                  max_ren: [ps[0].max_ren, ps[1].max_ren], tspins: [ps[0].tspins, ps[1].tspins], tetrises: [ps[0].tetrises, ps[1].tetrises], ren_hist: [ps[0].ren_hist, ps[1].ren_hist] })
+                  max_ren: [ps[0].max_ren, ps[1].max_ren], tspins: [ps[0].tspins, ps[1].tspins], tetrises: [ps[0].tetrises, ps[1].tetrises], ren_hist: [ps[0].ren_hist, ps[1].ren_hist],
+                  cancel_pend: [ps[0].cx_pend, ps[1].cx_pend], cancel_inc: [ps[0].cx_inc, ps[1].cx_inc], left_end: [ps[0].total_incoming(), ps[1].total_incoming()] })
 }
