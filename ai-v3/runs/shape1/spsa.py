@@ -11,10 +11,13 @@ EXE = 'run/abortfork-38b7ee82427f.exe'
 ITERS = int(sys.argv[1]); N = int(sys.argv[2])
 th0 = json.load(open(sys.argv[3] if len(sys.argv) > 3 else os.path.join(ROOT, 'runs/tune5/theta_snap_0850.json')))
 state = os.path.join(HERE, 'state.json')
+# extra normal-play shape terms tuned from 0 (spec keys; scale = typical magnitude): centre 4-wide well fuel rows
+# (valley, cap 8) and side columns standing above the well window (wcol, width 3, cap 8)
+EXTRA = [('valley', 50.0), ('wcol', 30.0)]
 if os.path.exists(state):
     st = json.load(open(state)); p = st['p']; it0 = st['it'] + 1; scale = st['scale']
 else:
-    scale = [max(abs(x), 5.0) for x in th0]; p = [x / s for x, s in zip(th0, scale)]; it0 = 0
+    scale = [max(abs(x), 5.0) for x in th0] + [s for _, s in EXTRA]; p = [x / s for x, s in zip(th0, scale)] + [0.0] * len(EXTRA); it0 = 0
 C, A, MAXSTEP = 0.10, 0.04, 0.04
 SEED0 = 10_000_000
 
@@ -29,11 +32,14 @@ def env():
     return e
 
 def play(theta, seed0, tag):
-    tp = os.path.join(HERE, f'theta_{tag}.json'); json.dump(theta, open(tp, 'w'))
+    nt = len(theta) - len(EXTRA)
+    tp = os.path.join(HERE, f'theta_{tag}.json'); json.dump(theta[:nt], open(tp, 'w'))
     rel = os.path.relpath(tp, ROOT).replace('\\', '/')
-    me = f'own30#theta={rel};ren=20'
+    ex = ''.join(f';{k}={round(v)}' for (k, _), v in zip(EXTRA, theta[nt:]))
+    me = f'own30#theta={rel};ren=20{ex}'
     opp = 'own30#theta=runs/tune5/theta_snap_0850.json;ren=20;pc=0'
     out = os.path.join(HERE, f'g_{tag}.csv')
+    if os.path.exists(out): os.remove(out)  # abortfork resumes from seeds already in its output file
     subprocess.run([os.path.join(ROOT, EXE), me, opp, str(N), str(seed0), '0', '22', '2', '0', os.path.join(HERE, 'rows.csv'), out],
                    cwd=ROOT, env=env(), stdout=subprocess.DEVNULL, stderr=open(os.path.join(HERE, f'err_{tag}.log'), 'w'), check=True)
     res = {}
@@ -62,8 +68,11 @@ for it in range(it0, ITERS):
     p = [x + step * di for x, di in zip(p, d)]
     wp = sum(1 for s in seeds if fp[s] >= 1); wm = sum(1 for s in seeds if fm[s] >= 1)
     lp = sum(1 for s in seeds if fp[s] < 0); lm = sum(1 for s in seeds if fm[s] < 0)
-    log.write(f'it {it} g {g:+.3f} plus W{wp} L{lp} minus W{wm} L{lm} n {len(seeds)} {time.time()-t0:.0f}s\n'); log.flush()
+    exs = ' '.join(f'{k}={x*sc:.1f}' for (k, sc), x in zip(EXTRA, p[-len(EXTRA):]))
+    log.write(f'it {it} {exs} g {g:+.3f} plus W{wp} L{lp} minus W{wm} L{lm} n {len(seeds)} {time.time()-t0:.0f}s\n'); log.flush()
     json.dump({'it': it, 'p': p, 'scale': scale}, open(state, 'w'))
     if it % 10 == 9:
-        json.dump([x * s for x, s in zip(p, scale)], open(os.path.join(HERE, f'theta_it{it+1:03d}.json'), 'w'))
+        full = [x * s for x, s in zip(p, scale)]; nt = len(full) - len(EXTRA)
+        json.dump(full[:nt], open(os.path.join(HERE, f'theta_it{it+1:03d}.json'), 'w'))
+        open(os.path.join(HERE, f'extra_it{it+1:03d}.txt'), 'w').write(''.join(f';{k}={round(v)}' for (k, _), v in zip(EXTRA, full[nt:])))
 log.write('done\n')
