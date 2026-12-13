@@ -446,6 +446,8 @@ pub mod switch {
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32, pub sp: u32, pub force: Vec<u32>,
         /// abort the stack (hand the game to the normal bot) at these decisions; V3_PRED_THR override for this game
         pub abort_at: Vec<u32>, pub pred_thr: Option<f32>,
+        /// decisions at which a stack start is forbidden (paired start data: "skip this candidate")
+        pub skip_at: Vec<u32>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -465,7 +467,7 @@ pub mod switch {
             Switch { normal: self.normal.box_clone(), stack: self.stack.clone(), renner: self.renner.clone(), ren_started: self.ren_started, ren_wait: self.ren_wait,
                      restarts: self.restarts, e_max: self.e_max, last_end: self.last_end, force_stop: self.force_stop, at: self.at, target: self.target,
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
-                     gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr }
+                     gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone() }
         }
         /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
         fn pick_well(&self, me: &v3core::game::PlayerState) -> i8 {
@@ -702,6 +704,7 @@ pub mod switch {
                 features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
                 let mut i = self.info.lock().unwrap(); i.t = v.now; i.f = f.to_vec();
             }
+            if self.skip_at.contains(&self.n) { trig = false; }
             if self.mode == Mode::Normal && ((self.at == Some(self.n) && skip_g.is_none()) || self.force.contains(&self.n) || trig) {
                 // the predictor already computed exactly these side features on this position: reuse them
                 let mut f = [0f32; NF];
@@ -978,7 +981,7 @@ pub mod switch {
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
-                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, info: info.clone() }, info)
+                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone() }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

@@ -45,12 +45,12 @@ fn advance(mut pre: Pre, seed: u64, t: u32) -> Pre {
     pre
 }
 fn branch(pre: &Pre, seed: u64, side: usize, abort_at: Option<u32>, reseed: (u32, u64), cap: u32) -> (MatchResult, BranchInfo) {
-    branch2(pre, seed, side, abort_at, None, reseed, cap)
+    branch2(pre, seed, side, abort_at, None, None, reseed, cap)
 }
 /// `start_at`: force the stack to start at that decision (start-decision data)
-fn branch2(pre: &Pre, seed: u64, side: usize, abort_at: Option<u32>, start_at: Option<u32>, reseed: (u32, u64), cap: u32) -> (MatchResult, BranchInfo) {
+fn branch2(pre: &Pre, seed: u64, side: usize, abort_at: Option<u32>, start_at: Option<u32>, skip_at: Option<u32>, reseed: (u32, u64), cap: u32) -> (MatchResult, BranchInfo) {
     let mut bots: [Box<dyn Bot>; 2] = [pre.0[0].box_clone(), pre.0[1].box_clone()];
-    let info = { let sw = sw_of(&mut bots[side]); if let Some(d) = abort_at { sw.abort_at = vec![d]; } if let Some(d) = start_at { sw.force = vec![d]; } sw.info.clone() };
+    let info = { let sw = sw_of(&mut bots[side]); if let Some(d) = abort_at { sw.abort_at = vec![d]; } if let Some(d) = start_at { sw.force = vec![d]; } if let Some(d) = skip_at { sw.skip_at = vec![d]; } sw.info.clone() };
     let mut st = pre.1.clone();
     st.reseed = Some(reseed);
     let mut cfg = MatchConfig { seed, ..Default::default() };
@@ -116,17 +116,31 @@ fn main() {
             // V3_AF_MODE=start: fork at start candidates (V3_CANDX = min predictor score, recorded by the switch) with the
             // stack forced to start there; K futures to the game's end. rows: seed,side,n,t,e,K,res(o/t/mode/aborts;...),features
             if start_mode {
+                // candidates at least `stride` decisions apart; V3_AF_EVEN=1 thins them evenly over the whole game
+                // (instead of the first max_ps) and V3_AF_PAIR=1 also plays B = "skip this candidate" with the same redraw
+                let even = v3core::cfg::var("V3_AF_EVEN").is_ok();
+                let pair = v3core::cfg::var("V3_AF_PAIR").is_ok();
+                let mut elig: Vec<&(u32, u32, Vec<f32>)> = Vec::new();
                 let mut last: Option<u32> = None;
-                let mut taken = 0usize;
-                for (n, t, f) in &info.cand_x {
-                    if taken >= max_ps || last.map_or(false, |l| *n < l + stride) { continue; }
-                    last = Some(*n); taken += 1;
+                for c in &info.cand_x {
+                    if last.map_or(false, |l| c.0 < l + stride) { continue; }
+                    last = Some(c.0); elig.push(c);
+                }
+                let picked: Vec<&(u32, u32, Vec<f32>)> = if max_ps == 0 || elig.len() <= max_ps { elig } else if even {
+                    (0..max_ps).map(|i| elig[i * elig.len() / max_ps]).collect()
+                } else { elig[..max_ps].to_vec() };
+                for (n, t, f) in picked {
                     let pre = match kept.take() { Some(p) => advance(p, seed, *t), None => prefix(&me, &opp, seed, side, thr, *t) };
                     let mut res: Vec<String> = Vec::new();
                     for fi in 0..k {
                         let rs = (*t + 1, seed.wrapping_mul(1_000_003) ^ (*n as u64) << 20 ^ fi ^ 0x57a7_0000_0000);
-                        let (rr, ii) = branch2(&pre, seed, side, None, Some(*n), rs, *t + capms);
-                        res.push(format!("{}/{}/{}/{}", outcome(&rr, side), rr.time_ms.saturating_sub(*t), ii.mode_now, ii.aborts));
+                        let (rr, ii) = branch2(&pre, seed, side, None, Some(*n), None, rs, *t + capms);
+                        let mut e = format!("{}/{}/{}/{}", outcome(&rr, side), rr.time_ms.saturating_sub(*t), ii.mode_now, ii.aborts);
+                        if pair {
+                            let (rb, _) = branch2(&pre, seed, side, None, None, Some(*n), rs, *t + capms);
+                            e.push_str(&format!("/{}/{}", outcome(&rb, side), rb.time_ms.saturating_sub(*t)));
+                        }
+                        res.push(e);
                     }
                     let fs: Vec<String> = f.iter().map(|x| format!("{x:.3}")).collect();
                     out.push_str(&format!("{seed},{side},{n},{t},{:.3},{k},{},{}\n", f[0], res.join(";"), fs.join(",")));

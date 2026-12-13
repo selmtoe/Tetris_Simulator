@@ -1,5 +1,9 @@
 # STATUS long1 (newest first)
 
+- 12:40 P3 result: a12 (a1+a2 rows) = no change on val A (0.4: -0.2 pt; 0: +0.5 pt, se 1.5-1.7). Production keeps a1 at 0.4.
+  P2 redo started (P4a): paired start data, A = start now vs B = skip only this candidate (new Switch.skip_at),
+  same redraw, cap 150 s, candidates thinned evenly over the whole game (V3_AF_EVEN), seeds 5_000_100+.
+  Speed work (Neon + DeepSeek, reviews/neon-2026-12-13-speed): wave 1 integrated and deployed (2907910, same moves, ~1.8x).
 - 01:05 P2c (val A): veto 3.05 = no change (348-33-19 vs 352-37-11, dwin 0.0), veto 4.11 = worse (-6.4 pt, draws 62).
   Start veto s1 NOT adopted (production stays r1 + a1). P3a started: on-policy abort data (a1 on), 4_000_000+, K=2,
   stride 2, <=8/stack -> stop at ~4,500 rows, then train a2 on a1+a2 rows (a2 weight 2) and sweep on val A / val B.

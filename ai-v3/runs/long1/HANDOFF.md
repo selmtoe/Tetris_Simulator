@@ -33,7 +33,8 @@ Keep the win rate, cut the death rate of the REN AI (ai-v3 Switch bot, V3_PLAN s
 
 ## Seed blocks (never reuse across purposes)
 230000+ phase-0 bench | 2_000_000+ abort data R1 | 3_000_000+ start data | 4_000_000+ abort data R2 |
-7_000_000+ val A (threshold sweeps) | 8_000_000+ val B (phase gates) | 9_000_000+ final gate (120k nodes)
+7_000_000+ val A (threshold sweeps) | 8_000_000+ val B (phase gates) | 9_000_000+ final gate (120k nodes) |
+5_000_100+ paired start data S2 (start now vs skip this candidate, V3_AF_PAIR)
 
 ## How to hand off further
 NEON: `~/.gemini/bin/agy.exe --model gemini-4-neon-xhigh --settings '{"permissions":{"allow":["read_file","list_dir","grep_search"]}}' -p "<task file>"` (plan mode = read only).

@@ -242,6 +242,7 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         force: Vec::new(),
         abort_at: Vec::new(),
         pred_thr: None,
+        skip_at: Vec::new(),
         info,
     }
 }
