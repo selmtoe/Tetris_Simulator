@@ -143,6 +143,16 @@ pub struct StackPlan {
 }
 pub const NO_FIRE: i32 = i32::MIN / 4;
 
+/// Search-time garbage schedule for the Normal search's cancel-dodge terms (StdW cx_*; built by the bench switch).
+/// Same slot clock as `StackPlan`: `ev` = our own garbage (ply = number of our locks after which it rises; pending
+/// is ply 1), cancelled earliest first by our attack, rising when due (solid rows, only with `StdW::cx_rise`).
+/// `opp` = the opponent's forecast attack (ply of its lock in our slots, lines it has left after cancelling the
+/// garbage already on its side): a line we send at slot s is expected to be cancelled on the opponent's side by
+/// forecast attack locking in slots s ..= s + vuln_slots (our garbage confirms 1000 ms after our lock and rises at
+/// the opponent's next lock), each forecast line used once.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CancelPlan { pub ev: Vec<(u8, u8)>, pub opp: Vec<(u8, u8)>, pub clear_slots: u8, pub vuln_slots: u8 }
+
 /// Maximum queue length handled by the internal fixed-size search board.
 const QN: usize = 32;
 
@@ -150,14 +160,16 @@ const QN: usize = 32;
 #[derive(Clone, Copy)]
 struct S { board: Board, q: [Piece; QN], qlen: u8, hold: Option<Piece>, b2b: bool, ren: i32, bag: u8, inc: u32, clean: bool,
            // StackPlan state (all 0 without a plan): slots elapsed, next event, lines left in it, solid rows risen
-           slots: u8, ev_i: u8, ev_rem: u8, vrise: u8 }
+           slots: u8, ev_i: u8, ev_rem: u8, vrise: u8,
+           // CancelPlan state (0 without one): next opponent forecast event, lines left in it
+           oi: u8, orem: u8 }
 
 impl S {
     fn from_sb(sb: &SB) -> S {
         assert!(sb.queue.len() < QN, "ccsearch: queue longer than {}", QN - 1);
         let mut q = [Piece::I; QN];
         q[..sb.queue.len()].copy_from_slice(&sb.queue);
-        S { board: sb.board, q, qlen: sb.queue.len() as u8, hold: sb.hold, b2b: sb.b2b, ren: sb.ren, bag: sb.bag, inc: sb.inc, clean: !sb.board.rows.contains(&crate::board::FULL), slots: 0, ev_i: 0, ev_rem: 0, vrise: 0 }
+        S { board: sb.board, q, qlen: sb.queue.len() as u8, hold: sb.hold, b2b: sb.b2b, ren: sb.ren, bag: sb.bag, inc: sb.inc, clean: !sb.board.rows.contains(&crate::board::FULL), slots: 0, ev_i: 0, ev_rem: 0, vrise: 0, oi: 0, orem: 0 }
     }
     #[inline] fn queue(&self) -> &[Piece] { &self.q[..self.qlen as usize] }
     #[inline] fn push(&mut self, p: Piece) { self.q[self.qlen as usize] = p; self.qlen += 1; }
@@ -238,6 +250,8 @@ fn key_s(s: &S) -> u64 {
     h = (h ^ (s.ev_i as u64 + 1)).wrapping_mul(K);
     h = (h ^ (s.ev_rem as u64 + 1)).wrapping_mul(K);
     h = (h ^ (s.vrise as u64 + 1)).wrapping_mul(K);
+    // CancelPlan state: folded in only when set, so keys without a cancel plan are unchanged
+    if s.oi != 0 || s.orem != 0 { h = (h ^ (s.oi as u64 + 1) ^ (s.orem as u64) << 8).wrapping_mul(K); }
     key_mix(h)
 }
 
@@ -326,6 +340,52 @@ fn plan_left(sb: &S, pl: &StackPlan, within: u8) -> (i32, i32) {
     (all, soon)
 }
 
+/// advance_s plus the CancelPlan: cancel our scheduled garbage with the attack (earliest first), split what goes on
+/// into "reaches" / "expected cancelled on the opponent's side", move the clock, raise what is due (board only with
+/// `rise`). Returns (lines, attack, b2b_bonus, pc, rows risen into the board, alive, own cancel, opponent-side cancel).
+#[inline]
+fn advance_c(sb: &mut S, mv: &Move, cp: &CancelPlan, rise: bool) -> (u32, u32, bool, bool, u8, bool, u32, u32) {
+    let (lines, attack, b2b, pc) = advance_s(sb, mv);
+    let n = cp.ev.len() as u8;
+    let mut a = attack;
+    while a > 0 && sb.ev_i < n {
+        let rem = if sb.ev_rem > 0 { sb.ev_rem } else { cp.ev[sb.ev_i as usize].1 };
+        let c = (a.min(255) as u8).min(rem);
+        a -= c as u32;
+        if c == rem { sb.ev_i += 1; sb.ev_rem = 0; } else { sb.ev_rem = rem - c; }
+    }
+    let own = attack - a;
+    let s_lock = sb.slots.saturating_add(1);
+    let no = cp.opp.len() as u8;
+    let mut ocx = 0u32;
+    while a > 0 && sb.oi < no {
+        let (p, l0) = cp.opp[sb.oi as usize];
+        if p < s_lock { sb.oi += 1; sb.orem = 0; continue; } // locked before our send: it hits us, not this send
+        if p > s_lock.saturating_add(cp.vuln_slots) { break; }
+        let rem = if sb.orem > 0 { sb.orem } else { l0 };
+        let c = (a.min(255) as u8).min(rem);
+        a -= c as u32; ocx += c as u32;
+        if c == rem { sb.oi += 1; sb.orem = 0; } else { sb.orem = rem - c; }
+    }
+    sb.slots = sb.slots.saturating_add(1 + if lines > 0 { cp.clear_slots } else { 0 });
+    let mut due = 0u8;
+    while sb.ev_i < n && cp.ev[sb.ev_i as usize].0 <= sb.slots {
+        due = due.saturating_add(if sb.ev_rem > 0 { sb.ev_rem } else { cp.ev[sb.ev_i as usize].1 });
+        sb.ev_i += 1; sb.ev_rem = 0;
+    }
+    let rose = if rise { due } else { 0 };
+    let alive = sb.board.shift_up_solid(rose as usize);
+    sb.vrise = sb.vrise.saturating_add(rose).min(40);
+    (lines, attack, b2b, pc, rose, alive, own, ocx)
+}
+
+/// Own garbage of the CancelPlan that has not risen (or come due) yet at this state.
+fn cancel_left(sb: &S, cp: &CancelPlan) -> i32 {
+    let mut all = 0i32;
+    for i in sb.ev_i as usize..cp.ev.len() { all += if i == sb.ev_i as usize && sb.ev_rem > 0 { sb.ev_rem } else { cp.ev[i].1 } as i32; }
+    all
+}
+
 #[inline]
 fn advance_s(sb: &mut S, mv: &Move) -> (u32, u32, bool, bool) {
     let cur = sb.pop_front();
@@ -381,6 +441,8 @@ pub struct CcSearch {
     sort_buf: Vec<(Option<(i32, i32)>, Edge)>,
     cur_buf: Vec<u32>, next_buf: Vec<u32>, ws_buf: Vec<u64>,
     pub plan: Option<StackPlan>,
+    /// Normal search: garbage schedule for the cancel-dodge terms (None = off)
+    pub cancel: Option<CancelPlan>,
 }
 
 fn bag_after_push(bag: u8, p: Piece) -> u8 {
@@ -482,7 +544,7 @@ impl CcSearch {
             // a search expands at most `cap` nodes; two edges per node is a good initial arena size
             edge_pool: Vec::with_capacity(cap.min(1 << 17) * 2), spec_pool: Vec::new(),
             moves: Vec::with_capacity(160), gcache: GenCache::new(), kids_buf: Vec::with_capacity(160), order: Vec::with_capacity(160),
-            sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new(), plan: None };
+            sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new(), plan: None, cancel: None };
         s.nodes.push(Node::new(0, 0));
         s
     }
@@ -595,7 +657,16 @@ impl CcSearch {
         for m in moves.iter() {
             if crate::rules::lock_out(&m.pl) { continue; } // dead child (lock out)
             let mut c = *sb;
-            let (lines, attack, b2b_bonus, pc, rose, alive) = advance_p(&mut c, m, plan);
+            let mut cx_rv = 0i32;
+            let (lines, attack, b2b_bonus, pc, rose, alive) = match self.cancel.as_ref() {
+                None => advance_p(&mut c, m, plan),
+                Some(cp) => {
+                    let (lines, attack, b2b, pc, rose, alive, own, ocx) = advance_c(&mut c, m, cp, self.w.cx_rise);
+                    cx_rv = self.w.cx_own * own as i32 + self.w.cx_reach * (attack - own - ocx) as i32 + self.w.cx_ocan * ocx as i32;
+                    if lines == 0 { cx_rv += self.w.cx_wait * cancel_left(&c, cp); }
+                    (lines, attack, b2b, pc, rose, alive)
+                }
+            };
             if !alive { continue; } // pushed out by rising garbage
             if pc && self.w.no_pc { continue; }
             // useless mini t-spin filter: a zero-line mini while floating above a low stack
@@ -644,7 +715,7 @@ impl CcSearch {
                 _ => None,
             };
             let mut sv = static_value_cols(&self.w, &c.board, &h, &col, c.b2b, Self::ts_count(&c), Some(&mut plan_slot), rt_hint);
-            let mut rv = rv;
+            let mut rv = rv + cx_rv;
             let mut fire = NO_FIRE;
             if let Some(pl) = plan {
                 rv += pl.step_risk * hf_parent;
@@ -891,7 +962,7 @@ impl CcSearch {
     /// rebuilt for the new root. Returns false (tree unusable, caller searches fresh) when the real position
     /// is not the one this move leads to (garbage rose, another bot played, ...).
     pub fn reroot(&mut self, mv: &Move, new_root: SB, w: StdW) -> bool {
-        if self.plan.is_some() { return false; } // the garbage schedule changes every move: search fresh
+        if self.plan.is_some() || self.cancel.is_some() { return false; } // the garbage schedule changes every move: search fresh
         let k0 = self.nodes[0].kids;
         if k0 == NONE { return false; }
         let child = match self.kids[k0 as usize] {
@@ -1037,7 +1108,7 @@ impl CcSearch {
     /// without cloning the full retained DAG (zero clone of `self.nodes`/`self.kids`/`self.maps`).
     /// Preserves `self.rng` and `self.nn` identically to [`CcSearch::reroot`].
     pub fn reroot_cloned(&self, mv: &Move, new_root: SB, w: StdW) -> Option<CcSearch> {
-        if self.plan.is_some() { return None; }
+        if self.plan.is_some() || self.cancel.is_some() { return None; }
         let k0 = self.nodes[0].kids;
         if k0 == NONE { return None; }
         let child = match self.kids[k0 as usize] {
@@ -1074,6 +1145,7 @@ impl CcSearch {
             next_buf: Vec::new(),
             ws_buf: Vec::new(),
             plan: None,
+            cancel: None,
         };
         for j in (0..built.nodes.len()).rev() {
             if built.nodes[j].kids != NONE { built.recompute(j as u32); }
@@ -1105,6 +1177,7 @@ impl CcSearch {
             next_buf: Vec::new(),
             ws_buf: Vec::new(),
             plan,
+            cancel: None,
         }
     }
 
@@ -1117,7 +1190,7 @@ impl CcSearch {
     /// known, so it is appended immediately and `specialize_new_piece` collapses the chance nodes
     /// right away (the resulting tree is already specialized for the real next position).
     pub fn reroot_to_child_cloned(&self, mv: &Move) -> Option<CcSearch> {
-        if self.plan.is_some() { return None; }
+        if self.plan.is_some() || self.cancel.is_some() { return None; }
         let k0 = self.nodes[0].kids;
         if k0 == NONE { return None; }
         let child = match self.kids[k0 as usize] {
@@ -1158,6 +1231,7 @@ impl CcSearch {
     /// Returns false (caller searches fresh) when the real position is not the predicted one.
     pub fn specialize_new_piece(&mut self, new_root: SB, w: StdW, plan: Option<StackPlan>) -> bool {
         let dbg = crate::cfg::var("V3_BGDBG").is_ok();
+        if self.cancel.is_some() { return false; }
         if self.nodes[0].death {
             if dbg { eprintln!("SPECFAIL root dead"); }
             return false;
@@ -1328,10 +1402,13 @@ pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label:
     /// V3_PLAN stacker: garbage schedule + stop value for the next decision (set by the caller before choose),
     /// and the answer: the root's stop value beats every move (or no move survives) -> fire now
     pub plan: Option<StackPlan>, pub fire_now: bool,
+    /// Normal play, cancel-dodge mode (StdW cx_*): garbage schedule for the next decision, set by the caller before
+    /// choose (None = off; the search then runs exactly as without the mode)
+    pub cancel: Option<CancelPlan>,
     /// V3_PLAN diagnostics of the last decision: (moves that survive, root stop value, best move value)
     pub pdiag: (u32, i32, i32) }
 
-impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false, plan: None, fire_now: false, pdiag: (0, 0, 0) } } }
+impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false, plan: None, cancel: None, fire_now: false, pdiag: (0, 0, 0) } } }
 
 fn reuse_check() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1422,12 +1499,13 @@ impl CcStyleBot {
         w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
         let root = root_from_view(v);
         let plan = self.plan.clone();
-        let kept = if plan.is_some() { None } else {
+        let kept = if plan.is_some() || self.cancel.is_some() { None } else {
             self.keep.as_ref().and_then(|b| { let (s, mv) = &**b; s.reroot_cloned(mv, root.clone(), w.clone()) })
         };
         if crate::cfg::var("V3_REUSE_DBG").is_ok() { eprintln!("REUSE {} kept {}", self.label, kept.as_ref().map_or(0, |s| s.node_count())); }
         let mut s = kept.unwrap_or_else(|| CcSearch::new_with_cap(root, w, next_seed, self.nodes.min(1 << 17)));
         s.plan = plan;
+        s.cancel = self.cancel.clone();
         if let Some(m) = &self.mlp {
             let opp = crate::features::side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
             s.nn = Some(NnCtx { mlp: m.clone(), scale: self.nn_scale, opp, root_pending: v.me.pending });
@@ -1446,7 +1524,7 @@ impl CcStyleBot {
     /// that succeeds, keeps every node already searched in the animation window.
     /// Returns `(spec, hit)`; `hit == false` means a fresh search was prepared.
     pub fn spec_begin_with_bg(&self, v: &View, bg: Option<CcSearch>) -> (NormalSpec, bool) {
-        if let Some(mut s) = bg {
+        if let Some(mut s) = bg.filter(|_| self.cancel.is_none()) {
             let mut w = self.w.clone();
             let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
             w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
@@ -1517,9 +1595,10 @@ impl CcStyleBot {
         w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
         let kept = self.keep.take().and_then(|b| { let (mut s, mv) = *b; if s.reroot(&mv, root_from_view(v), w.clone()) { Some(s) } else { None } });
         if crate::cfg::var("V3_REUSE_DBG").is_ok() { eprintln!("REUSE {} kept {}", self.label, kept.as_ref().map_or(0, |s| s.node_count())); }
-        let kept = if self.plan.is_some() { None } else { kept };
+        let kept = if self.plan.is_some() || self.cancel.is_some() { None } else { kept };
         let mut s = kept.unwrap_or_else(|| CcSearch::new_with_cap(root_from_view(v), w, self.seed, self.nodes.min(1 << 17)));
         s.plan = self.plan.clone();
+        s.cancel = self.cancel.clone();
         if let Some(m) = &self.mlp {
             let opp = crate::features::side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
             s.nn = Some(NnCtx { mlp: m.clone(), scale: self.nn_scale, opp, root_pending: v.me.pending });
@@ -1551,7 +1630,7 @@ impl CcStyleBot {
         if cands.is_empty() && !self.w.tall_ok {
             // every move was pruned by the height-22 safety margin, but the sim only ends the game when the
             // spawn area is blocked: search again with the sim's rule instead of giving up
-            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false, plan: None, fire_now: false, pdiag: (0, 0, 0) };
+            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false, plan: None, cancel: self.cancel.clone(), fire_now: false, pdiag: (0, 0, 0) };
             b.w.tall_ok = true;
             return b.choose(v);
         }
@@ -1632,7 +1711,7 @@ mod key_tests {
         for _ in 0..200_000 {
             let mut st = S { board: Board::default(), q: [Piece::I; QN], qlen: 1 + rng.below(QN as u32 - 1) as u8, hold: None, b2b: rng.below(2) == 1,
                              ren: rng.below(13) as i32 - 1, bag: rng.below(128) as u8, inc: 0, clean: true,
-                             slots: 0, ev_i: 0, ev_rem: 0, vrise: 0 };
+                             slots: 0, ev_i: 0, ev_rem: 0, vrise: 0, oi: 0, orem: 0 };
             for y in 0..1 + rng.below(20) as usize { st.board.rows[y] = rng.next_u64() as u16 & crate::board::FULL; }
             for i in 0..QN { st.q[i] = ALL_PIECES[rng.below(7) as usize]; }
             if rng.below(3) > 0 { st.hold = Some(ALL_PIECES[rng.below(7) as usize]); }
@@ -1798,7 +1877,7 @@ mod key_tests {
         // equal states -> equal key; any single differing field -> different key (this also covers
         // hold None vs Some(I), which the old byte stream distinguished by its longer encoding).
         let base = S { board: Board::default(), q: [Piece::I; QN], qlen: 3, hold: None, b2b: false,
-                       ren: -1, bag: 0, inc: 0, clean: true, slots: 0, ev_i: 0, ev_rem: 0, vrise: 0 };
+                       ren: -1, bag: 0, inc: 0, clean: true, slots: 0, ev_i: 0, ev_rem: 0, vrise: 0, oi: 0, orem: 0 };
         assert_eq!(key_s(&base), key_s(&base));
         let mut m = base;
         m.board.rows[0] = 1;
@@ -1826,7 +1905,44 @@ mod key_tests {
             match f { 0 => m.slots = 1, 1 => m.ev_i = 1, 2 => m.ev_rem = 1, _ => m.vrise = 1 }
             assert_ne!(key_s(&base), key_s(&m));
         }
+        for f in 0..2 {
+            let mut m = base;
+            match f { 0 => m.oi = 1, _ => m.orem = 1 }
+            assert_ne!(key_s(&base), key_s(&m));
+        }
         let _ = key_s_ref(&base);
+    }
+}
+
+/// CancelPlan bookkeeping: own garbage cancelled earliest first, the rest split by the opponent forecast window.
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    #[test]
+    fn advance_c_cancels_own_then_splits_by_forecast() {
+        // a 4-line tetris ready in column 0 (I vertical)
+        let mut b = Board::default();
+        for y in 0..4 { b.rows[y] = crate::board::FULL & !1; }
+        b.rows[4] = 1 << 9; // no perfect clear
+        let sb = SB { board: b, queue: vec![Piece::I, Piece::O], hold: None, b2b: false, ren: -1, bag: 0, inc: 0 };
+        let s0 = S::from_sb(&sb);
+        let mut ms = Vec::new();
+        crate::movegen::gen_piece(&b, Piece::I, false, &mut ms);
+        let mv = *ms.iter().find(|m| { let mut t = s0; advance_s(&mut t, m).0 == 4 }).expect("tetris move");
+        let cp = CancelPlan { ev: vec![(1, 1), (3, 1)], opp: vec![(0, 5), (2, 1), (9, 3)], clear_slots: 2, vuln_slots: 4 };
+        let mut s = s0;
+        let (lines, attack, _, _, rose, alive, own, ocx) = advance_c(&mut s, &mv, &cp, true);
+        assert_eq!((lines, attack), (4, 4));
+        assert_eq!(own, 2); // both own events cancelled
+        assert_eq!(ocx, 1); // forecast at slot 0 is before our lock, slot 2 is in the window, slot 9 is not
+        assert_eq!((rose, alive), (0, true));
+        assert_eq!((s.slots, s.ev_i, s.oi, s.orem), (3, 2, 2, 0));
+        assert_eq!(cancel_left(&s, &cp), 0);
+        // without the attack the first event rises after the lock (cx_rise) and the second is still waiting
+        let mut s = s0;
+        let quiet = *ms.iter().find(|m| { let mut t = s0; advance_s(&mut t, m).0 == 0 }).unwrap();
+        let (_, _, _, _, rose, _, own, ocx) = advance_c(&mut s, &quiet, &cp, true);
+        assert_eq!((rose, own, ocx, cancel_left(&s, &cp)), (1, 0, 0, 1));
     }
 }
 

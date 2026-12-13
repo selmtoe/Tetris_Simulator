@@ -46,9 +46,18 @@ pub struct StdW {
     pub valley: i32, pub valley_cap: i32,
     /// normal play: per cell the columns outside the best well window (width wcol_w, any position) stand above the window top (each capped at wcol_cap)
     pub wcol: i32, pub wcol_w: i32, pub wcol_cap: i32,
+    /// normal play, cancel-dodge mode ("相殺外し"; all 0/false = off, moves unchanged). Used only when the caller
+    /// hands the search a garbage schedule (`CcSearch::cancel`, built by the bench switch):
+    /// per attack line that cancels our own scheduled garbage, per attack line that goes on to the opponent and is not
+    /// expected to be cancelled there, per line of our own garbage still unconfirmed after a non-clearing move
+    /// (waiting with the fuel kept), per attack line the opponent's forecast attack is expected to cancel on its side;
+    /// cx_rise: due garbage rises into the search board (solid rows) as in the Stack plan.
+    pub cx_own: i32, pub cx_reach: i32, pub cx_wait: i32, pub cx_ocan: i32, pub cx_rise: bool,
 }
 
 impl StdW {
+    /// True when any cancel-dodge weight is set (the caller then builds a `CancelPlan` for the search).
+    pub fn cx_on(&self) -> bool { self.cx_own != 0 || self.cx_reach != 0 || self.cx_wait != 0 || self.cx_ocan != 0 || self.cx_rise }
     /// The integer weight called `k` (tslotN / clearN / tspinN / miniN for array entries), for tuning by name.
     pub fn named_mut(&mut self, k: &str) -> Option<&mut i32> {
         Some(match k {
@@ -94,6 +103,10 @@ impl StdW {
             "tspin3" => &mut self.tspin[3],
             "mini1" => &mut self.mini[1],
             "mini2" => &mut self.mini[2],
+            "cx_own" => &mut self.cx_own,
+            "cx_reach" => &mut self.cx_reach,
+            "cx_wait" => &mut self.cx_wait,
+            "cx_ocan" => &mut self.cx_ocan,
             _ => return None,
         })
     }
@@ -126,7 +139,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false, st_balance: 0, st_hollow: 0, st_step: 0, st_hcx: 0, st_h0: 0, st_hc: -1, st_g0: 0, valley: 0, valley_cap: 8, wcol: 0, wcol_w: 3, wcol_cap: 8 }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false, st_balance: 0, st_hollow: 0, st_step: 0, st_hcx: 0, st_h0: 0, st_hc: -1, st_g0: 0, valley: 0, valley_cap: 8, wcol: 0, wcol_w: 3, wcol_cap: 8, cx_own: 0, cx_reach: 0, cx_wait: 0, cx_ocan: 0, cx_rise: false }
     }
 }
 

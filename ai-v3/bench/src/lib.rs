@@ -19,7 +19,7 @@ pub fn make_own(r: &str) -> v3core::ccsearch::CcStyleBot {
             let v: i32 = v.parse().unwrap_or(0);
             match k { "st_hf" => b.w.st_hf = v, "st_intrude" => b.w.st_intrude = v, "st_seed3" => b.w.st_seed3 = v,
                       "combo" => b.w.combo_garbage = v, "top_half" => b.w.top_half = v, "height" => b.w.height = v,
-                      "well" => b.w.well_depth = v, "ren" => b.w.ren_root = v, "renk" => b.w.ren_k = v as u8, "nopc" => b.w.no_pc = v != 0, "pc" => b.w.perfect_clear = v, "valley" => b.w.valley = v, "valleycap" => b.w.valley_cap = v, "wcol" => b.w.wcol = v, "kill" => b.w.kill = v, "wcolw" => b.w.wcol_w = v, "wcolcap" => b.w.wcol_cap = v, "reuse" => b.reuse = v != 0, _ => eprintln!("unknown {k}") }
+                      "well" => b.w.well_depth = v, "ren" => b.w.ren_root = v, "renk" => b.w.ren_k = v as u8, "nopc" => b.w.no_pc = v != 0, "pc" => b.w.perfect_clear = v, "valley" => b.w.valley = v, "valleycap" => b.w.valley_cap = v, "wcol" => b.w.wcol = v, "kill" => b.w.kill = v, "wcolw" => b.w.wcol_w = v, "wcolcap" => b.w.wcol_cap = v, "reuse" => b.reuse = v != 0, "cxown" => b.w.cx_own = v, "cxreach" => b.w.cx_reach = v, "cxwait" => b.w.cx_wait = v, "cxocan" => b.w.cx_ocan = v, "cxrise" => b.w.cx_rise = v != 0, _ => eprintln!("unknown {k}") }
         }
     }
     static S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(11);
@@ -243,6 +243,9 @@ pub mod switch {
         pub cand_x: Vec<(u32, u32, Vec<f32>)>, pub vetoes: u32,
         /// nodes the last stepped Stack decision searched (written by `stack_step_finish`)
         pub stack_nodes: u32,
+        /// measurement: per mode (normal, stack, ren, done) of the move that made it: [attack, own-side cancel, sent];
+        /// the counters of `me` at the last decision (the last move of a game is not counted)
+        pub atk_mode: [[u32; 3]; 4], pub acct_snap: Option<(u32, u32, u32)>,
         /// true when the last timed decision consumed a specialized background pre-search
         pub bg_hit_last: bool,
         /// V3_PACE per-mode counters (`normal`, `stack`, `ren`, `done` as indexed by
@@ -264,9 +267,9 @@ pub mod switch {
     /// 750 ms clear delay, and whatever it sends (after cancelling its own incoming) confirms on our side 1000 ms after
     /// the lock. Returns (confirm_at_ms, lines) events with confirm_at <= now + horizon_ms. Deterministic per position.
     #[derive(Clone)]
-    pub struct OppFc { pub nodes: usize, pub w: v3core::cceval::StdW, key: Option<u64>, last: Vec<(u32, u32)> }
+    pub struct OppFc { pub nodes: usize, pub w: v3core::cceval::StdW, key: Option<u64>, last: Vec<(u32, u32)>, last_g: Vec<(u32, u32)> }
     impl OppFc {
-        pub fn new(spec: &str) -> OppFc { let b = crate::make_own(spec); OppFc { nodes: b.nodes, w: b.w.clone(), key: None, last: Vec::new() } }
+        pub fn new(spec: &str) -> OppFc { let b = crate::make_own(spec); OppFc { nodes: b.nodes, w: b.w.clone(), key: None, last: Vec::new(), last_g: Vec::new() } }
         pub fn forecast(&mut self, v: &View, horizon_ms: u32) -> Vec<(u32, u32)> {
             let o = v.opp;
             // same opponent position as last time (it has not locked since): same forecast, already timed
@@ -293,6 +296,7 @@ pub mod switch {
             let mut t = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::LINE_CLEAR_MS) } else { o.ready_at };
             let t_end = t + 8000;
             let mut ev = Vec::new();
+            let mut evg = Vec::new();
             for m in s.pv_moves() {
                 let t_lock = t + m.time_ms;
                 if t_lock + 1000 > t_end { break; }
@@ -300,10 +304,17 @@ pub mod switch {
                 let (lines, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
                 let sent = atk.saturating_sub(before - sb.inc);
                 if sent > 0 { ev.push((t_lock + 1000, sent)); }
+                if atk > 0 { evg.push((t_lock, atk)); }
                 t = t_lock + if lines > 0 { v3core::rules::LINE_CLEAR_MS } else { 0 };
             }
-            self.key = Some(key); self.last = ev;
+            self.key = Some(key); self.last = ev; self.last_g = evg;
             pick(&self.last)
+        }
+        /// The same forecast line as `forecast`, as (opponent lock time, gross attack) with now <= t <= now + horizon_ms
+        /// (gross: before the opponent cancels anything; what could cancel garbage we send).
+        pub fn forecast_gross(&mut self, v: &View, horizon_ms: u32) -> Vec<(u32, u32)> {
+            let _ = self.forecast(v, horizon_ms);
+            self.last_g.iter().copied().filter(|e| e.0 >= v.now && e.0 <= v.now + horizon_ms).collect()
         }
     }
 
@@ -357,6 +368,39 @@ pub mod switch {
         v3core::ccsearch::StackPlan { ev: merged, clear_slots: (750.0 / slot).round() as u8, well, knee: pw.knee, cap: pw.cap, w_overcap: pw.w_overcap,
             hcx_unk: pw.hcx_unk, step_risk: pw.step_risk, fire: true, fire_hcx: pw.fire_hcx, fire_unk: pw.fire_unk, fire_hollow: pw.fire_hollow,
             fire_danger: pw.fire_danger, vuln_slots: (pw.vuln_ms as f32 / slot).round() as u8, min_hf: pw.min_hf }
+    }
+
+    thread_local! { static FCX: std::cell::RefCell<Option<OppFc>> = std::cell::RefCell::new(None); }
+    /// Garbage schedule for the Normal search's cancel-dodge terms (StdW cx_*), in our lock slots as in `build_plan`:
+    /// our pending (slot 1) and incoming (at its confirm time); the opponent's forecast gross attack (same forecast
+    /// search as the plan, V3_FC_THETA / fc_nodes) less the garbage already waiting on its side (earliest first), at
+    /// the slot of its lock; vuln_slots = (1000 ms confirm + the opponent's average piece time) / our slot.
+    pub fn build_cancel_plan(v: &View) -> v3core::ccsearch::CancelPlan {
+        let pw = plan_w();
+        let me = v.me;
+        let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
+        let slot = avg(me).clamp(150.0, 400.0);
+        let ply = |t: u32| (((t.saturating_sub(v.now)) as f32 / slot).ceil() as i32).clamp(1, 60) as u8;
+        let merge = |mut ev: Vec<(u8, u32)>| {
+            ev.sort();
+            let mut m: Vec<(u8, u8)> = Vec::new();
+            for (p, l) in ev { if l == 0 { continue; } match m.last_mut() { Some(x) if x.0 == p => x.1 = (x.1 as u32 + l).min(40) as u8, _ => m.push((p, l.min(40) as u8)) } }
+            m
+        };
+        let mut ev: Vec<(u8, u32)> = Vec::new();
+        if me.pending > 0 { ev.push((1, me.pending)); }
+        for g in &me.incoming { ev.push((ply(g.confirm_at), g.lines)); }
+        let g = FCX.with(|c| {
+            let mut c = c.borrow_mut();
+            let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
+            let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
+            fc.forecast_gross(v, 4000)
+        });
+        let mut left = v.opp.total_incoming();
+        let mut opp: Vec<(u8, u32)> = Vec::new();
+        for (t, l) in g { let c = l.min(left); left -= c; if l > c { opp.push((ply(t), l - c)); } }
+        v3core::ccsearch::CancelPlan { ev: merge(ev), opp: merge(opp), clear_slots: (750.0 / slot).round() as u8,
+            vuln_slots: ((1000.0 + avg(v.opp)) / slot).round() as u8 }
     }
 
     /// The opponent-forecast search weights (V3_OSIM_SPEC, default `own2` with the tuned theta).
@@ -540,6 +584,8 @@ pub mod switch {
         /// pre-rerooted Normal tree of the next turn, pre-searched Stack tree, and the recipe the
         /// background loop builds the Stack tree from.
         pub bg_next: Option<CcSearch>, pub bg_stack: Option<BgStack>, pub last_stack_seed_plan: Option<BgStackSeed>,
+        /// cancel-dodge mode of the Normal bot (its StdW cx_* weights set): build a CancelPlan every Normal decision
+        pub cx_on: bool,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -549,6 +595,16 @@ pub mod switch {
         fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; self.clear_bg(); }
         fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); self.clear_bg(); }
         fn choose(&mut self, v: &View) -> Option<Move> {
+            {
+                let me = v.me;
+                let now = (me.attack_total, me.cx_pend + me.cx_inc, me.sent);
+                let mut i = self.info.lock().unwrap();
+                if let Some(s0) = i.acct_snap {
+                    let m = (i.mode_now as usize).min(3);
+                    i.atk_mode[m][0] += now.0 - s0.0; i.atk_mode[m][1] += now.1 - s0.1; i.atk_mode[m][2] += now.2 - s0.2;
+                }
+                i.acct_snap = Some(now);
+            }
             // Opt-in deterministic emulation of the browser worker's timed+background path
             // (V3_PACE="bg=N,fg=M"). Unset -> the original path, bit-identical to the production build.
             if let Some(p) = pace_cfg() {
@@ -568,7 +624,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on }
         }
         /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
         fn pick_well(&self, me: &v3core::game::PlayerState) -> i8 {
@@ -643,6 +699,8 @@ pub mod switch {
         pub fn can_speculate_normal(&self, v: &View) -> bool {
             if self.mode != Mode::Normal { return false; }
             if pred_model().is_none() { return false; }
+            // cancel-dodge mode: the Normal search needs this decision's garbage schedule (built in normal_move)
+            if self.cx_on { return false; }
             // a rule trigger (V3_TRIG) or the ridge model (V3_TMODEL) may start stacking on a
             // different schedule and would make the precomputed forecast ambiguous
             if v3core::cfg::var("V3_TRIG").is_ok() || tmodel().is_some() { return false; }
@@ -1165,6 +1223,10 @@ pub mod switch {
         /// Run `self.normal.choose` (or the speculative equivalent, which is bit-identical).
         /// `timed` selects `spec_finish_now` (stop at the nodes searched) over `spec_finish`.
         fn normal_move(&mut self, v: &View, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
+            if self.cx_on {
+                let cp = build_cancel_plan(v);
+                if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) { cc.cancel = Some(cp); }
+            }
             if let Some(sp) = spec.take() {
                 if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
                     return if timed { cc.spec_finish_now(v, sp) } else { cc.spec_finish(v, sp) };
@@ -1580,12 +1642,13 @@ pub mod switch {
     /// Switch bot for `me` (an ownK... spec): stacks from decision `at` to `target` fuel rows, then RENs.
     pub fn make_switch(me: &str, k: i32, target: i32, at: Option<u32>, max_h: i32) -> (Switch, Arc<Mutex<BranchInfo>>) {
         let base = crate::make_own(me.strip_prefix("own").expect("me must be ownK..."));
+        let cx_on = base.w.cx_on();
         let st = stacker(&base, k);
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

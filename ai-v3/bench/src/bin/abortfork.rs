@@ -12,6 +12,7 @@
 //! rows: seed,side,d,t,sp,K,res  (res = K entries "a/b/ta/tb/bm" joined by ';': outcomes -1/0/1, end times (ms after the
 //!       decision), mode of branch B at its end (0 normal,1 stack,2 ren,3 done)), then the abort features
 //! games: seed,side,result,sent_diff,mode_end,starts,aborts,max_ren,time_ms,div,last_ren_end_ms,last_ren_len,vetoes
+//! V3_CANCEL_CSV=<path>: also per-game cancel counters (see the header written into that file)
 //! V3_AF_MODE=start: start-decision data instead (see the start_mode block; stride = min decisions between moments,
 //! max_per_stack = max moments per game)
 use std::io::Write;
@@ -88,6 +89,13 @@ fn main() {
     let rows = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[9]).unwrap()));
     let games = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[10]).unwrap()));
     let next = Arc::new(AtomicUsize::new(0));
+    // V3_CANCEL_CSV=<path>: per-game cancel counters (measurement only; header written when the file is new)
+    let cxf = v3core::cfg::var("V3_CANCEL_CSV").ok().map(|p| {
+        let new = !std::path::Path::new(&p).exists();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).unwrap();
+        if new { f.write_all(b"seed,side,res,time_ms,atk,cxp,cxi,sent,landed,ocx,oleft,o_atk,o_cxp,o_cxi,o_sent,o_landed,o_ocx,o_oleft,n_atk,n_cx,n_sent,s_atk,s_cx,s_sent,r_atk,r_cx,r_sent,d_atk,d_cx,d_sent\n").unwrap(); }
+        Arc::new(Mutex::new(f))
+    });
     let done = Arc::new(done);
     // V3_PACE ("bg=N,fg=M"): per-mode [decisions, bg hits, pre/effective nodes (all), pre/effective
     // nodes (hits)], summed over every finished game of this run and printed to stderr at the end.
@@ -96,6 +104,7 @@ fn main() {
     let mut hs = Vec::new();
     for _ in 0..threads {
         let (me, opp, next, rows, games, done, pace_tot) = (me.clone(), opp.clone(), next.clone(), rows.clone(), games.clone(), done.clone(), pace_tot.clone());
+        let cxf = cxf.clone();
         hs.push(std::thread::spawn(move || loop {
             let i = next.fetch_add(1, Ordering::SeqCst) as u64;
             if i >= seeds { break; }
@@ -181,6 +190,14 @@ fn main() {
             let sd = r.sent[side] as i32 - r.sent[1 - side] as i32;
             let line = format!("{seed},{side},{},{sd},{},{},{},{},{},{},{},{},{}\n", outcome(&r, side), info.mode_now, info.starts, info.aborts, r.max_ren[side], r.time_ms, dv as u8, info.ren_end_t, info.ren_end_max, info.vetoes);
             games.lock().unwrap().write_all(line.as_bytes()).unwrap();
+            if let Some(cf) = &cxf {
+                // per player (me first): attack, own-side cancel of confirmed / unconfirmed garbage, sent, landed on the
+                // opponent (rose there), cancelled on the opponent's side, still waiting there at the end
+                let pl = |i: usize| format!("{},{},{},{},{},{},{}", r.attack[i], r.cancel_pend[i], r.cancel_inc[i], r.sent[i], r.received[1 - i], r.cancel_pend[1 - i] + r.cancel_inc[1 - i], r.left_end[1 - i]);
+                let am: Vec<String> = info.atk_mode.iter().map(|x| format!("{},{},{}", x[0], x[1], x[2])).collect();
+                let l = format!("{seed},{side},{},{},{},{},{}\n", outcome(&r, side), r.time_ms, pl(side), pl(1 - side), am.join(","));
+                cf.lock().unwrap().write_all(l.as_bytes()).unwrap();
+            }
             eprintln!("GAME seed{seed} res {} mode_end {} starts {} aborts {} moments {}", outcome(&r, side), info.mode_now, info.starts, info.aborts, moments.len());
         }));
     }
