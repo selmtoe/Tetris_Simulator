@@ -170,8 +170,17 @@ fn cbits(col: &[u64; 10], x: i32) -> u64 {
 /// T-slot detectors (spec §8.4.1), bitboard form. Every `occ`/`emp` chain of the original
 /// row-based detector becomes one shift-and-mask of the relevant column(s); the height guards
 /// are kept verbatim. Return (rot, x, y) of a T placement with centre (x, y).
-fn sky_left_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..8usize {
+///
+/// Every detector needs a *covered hole* (an empty cell with a filled cell above it in the same
+/// column) at a specific column, so they iterate only the columns in `holes` (bit x = column x has a
+/// hole) instead of all eight windows. That keeps the first-match order: `trailing_zeros` walks the
+/// candidates in ascending column order, and any matching window is guaranteed to be in the set.
+fn sky_left_c(col: &[u64; 10], h: &[i32; 10], holes: u16) -> Option<(u8, i32, i32)> {
+    // needs a hole in column c + 2 (c in 0..8)
+    let mut m = (holes >> 2) & 0xFF;
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
         let h1 = h[c];
         if h[c + 1] < h1 && h[c + 2] >= h1 + 2 && (col[c + 2] >> (h1 - 1)) & 7 == 5 {
             return Some((2, c as i32 + 1, h1));
@@ -179,8 +188,12 @@ fn sky_left_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     }
     None
 }
-fn sky_right_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..8usize {
+fn sky_right_c(col: &[u64; 10], h: &[i32; 10], holes: u16) -> Option<(u8, i32, i32)> {
+    // needs a hole in column c (c in 0..8)
+    let mut m = holes & 0xFF;
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
         let h2 = h[c + 2];
         if h[c + 1] < h2 && h[c] >= h2 + 2 && (col[c] >> (h2 - 1)) & 7 == 5 {
             return Some((2, c as i32 + 1, h2));
@@ -188,8 +201,12 @@ fn sky_right_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     }
     None
 }
-fn tst_left_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..8usize {
+fn tst_left_c(col: &[u64; 10], h: &[i32; 10], holes: u16) -> Option<(u8, i32, i32)> {
+    // needs a hole in column c + 2 (c in 0..8)
+    let mut m = (holes >> 2) & 0xFF;
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
         let h2 = h[c + 1];
         // h2 >= 3: the original chain ends with emp(c+2, h2-3); below row 0 that is never empty
         if h[c] <= h2 && h[c + 2] >= h2 + 2 && h2 >= 3 {
@@ -204,8 +221,12 @@ fn tst_left_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     }
     None
 }
-fn tst_right_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..8usize {
+fn tst_right_c(col: &[u64; 10], h: &[i32; 10], holes: u16) -> Option<(u8, i32, i32)> {
+    // needs a hole in column c (c in 0..8)
+    let mut m = holes & 0xFF;
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
         let h1 = h[c + 1];
         // h1 >= 3: the original chain ends with emp(c, h1-3)
         if h[c + 2] <= h1 && h[c] >= h1 + 2 && h1 >= 3 {
@@ -220,8 +241,12 @@ fn tst_right_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     }
     None
 }
-fn fin_left_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..7usize {
+fn fin_left_c(col: &[u64; 10], h: &[i32; 10], holes: u16) -> Option<(u8, i32, i32)> {
+    // needs a hole in column c + 2 (c in 0..7)
+    let mut m = (holes >> 2) & 0x7F;
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
         let h1 = h[c];
         let h2 = h[c + 1];
         // h2 >= 2: the original chain needs emp(c+3, h2-2), i.e. not below the floor
@@ -236,8 +261,12 @@ fn fin_left_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
     }
     None
 }
-fn fin_right_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..7usize {
+fn fin_right_c(col: &[u64; 10], h: &[i32; 10], holes: u16) -> Option<(u8, i32, i32)> {
+    // needs a hole in column c (c in 0..7)
+    let mut m = holes & 0x7F;
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
         let h1 = h[c + 2];
         let h2 = h[c + 3];
         // h1 >= 2: the original chain needs emp(c, h1-2)
@@ -274,18 +303,36 @@ fn cave_c(ce: &[u64; 12], t: (u8, i32, i32)) -> Option<(u8, i32, i32)> {
     }
 }
 
-fn find_slot_c(col: &[u64; 10], h: &[i32; 10], ce: &[u64; 12]) -> Option<(u8, i32, i32)> {
-    if let Some(s) = sky_left_c(col, h) { return Some(s); }
-    if let Some(s) = sky_right_c(col, h) { return Some(s); }
-    if let Some(t) = tst_left_c(col, h).or_else(|| tst_right_c(col, h)) {
-        if let Some(c) = cave_c(ce, t) { return Some(c); }
-        let (r, x, y) = t;
-        let corners = [(-1, -1), (1, -1), (-1, 1), (1, 1)].iter().filter(|&&(dx, dy)| ebit(ce, x + dx, y + dy)).count();
-        let on_stack = crate::piece::CELLS.get(Piece::T, r).iter().any(|&(dx, dy)| ebit(ce, x + dx as i32, y + dy as i32 - 1));
-        if corners >= 3 && on_stack { return Some(t); }
+fn find_slot_ce(col: &[u64; 10], h: &[i32; 10], ce: &[u64; 12], holes: u16) -> Option<(u8, i32, i32)> {
+    if let Some(s) = sky_left_c(col, h, holes) { return Some(s); }
+    if let Some(s) = sky_right_c(col, h, holes) { return Some(s); }
+    if let Some(t) = tst_left_c(col, h, holes).or_else(|| tst_right_c(col, h, holes)) { return tst_or_cave(ce, t); }
+    if let Some(s) = fin_left_c(col, h, holes) { return Some(s); }
+    fin_right_c(col, h, holes)
+}
+
+/// `find_slot_ce` that builds `colext` only when a T-slot candidate actually needs it. All the
+/// `sky_*` / `tst_*` / `fin_*` detectors read columns and heights only, so on the common path
+/// (no slot) the 12-word `colext` is never built.
+#[inline]
+fn find_slot_lazy(col: &[u64; 10], h: &[i32; 10], ce: &mut Option<[u64; 12]>, holes: u16) -> Option<(u8, i32, i32)> {
+    if let Some(s) = sky_left_c(col, h, holes) { return Some(s); }
+    if let Some(s) = sky_right_c(col, h, holes) { return Some(s); }
+    if let Some(t) = tst_left_c(col, h, holes).or_else(|| tst_right_c(col, h, holes)) {
+        return tst_or_cave(ce.get_or_insert_with(|| colext(col)), t);
     }
-    if let Some(s) = fin_left_c(col, h) { return Some(s); }
-    fin_right_c(col, h)
+    if let Some(s) = fin_left_c(col, h, holes) { return Some(s); }
+    fin_right_c(col, h, holes)
+}
+
+#[inline]
+fn tst_or_cave(ce: &[u64; 12], t: (u8, i32, i32)) -> Option<(u8, i32, i32)> {
+    if let Some(c) = cave_c(ce, t) { return Some(c); }
+    let (r, x, y) = t;
+    let corners = [(-1, -1), (1, -1), (-1, 1), (1, 1)].iter().filter(|&&(dx, dy)| ebit(ce, x + dx, y + dy)).count();
+    let on_stack = crate::piece::CELLS.get(Piece::T, r).iter().any(|&(dx, dy)| ebit(ce, x + dx as i32, y + dy as i32 - 1));
+    if corners >= 3 && on_stack { return Some(t); }
+    None
 }
 
 /// Row-transition count of one 10-bit row (`((r | 1<<10) ^ ((r<<1) | 1)) & 0x7FF`).
@@ -300,28 +347,122 @@ const fn build_row_trans() -> [u8; 1024] {
     t
 }
 
+/// Row-transition count of a board whose rows at index >= `hmax` are empty.
+#[inline]
+pub fn row_transitions(b: &Board, hmax: i32) -> i32 {
+    let mut t = 2 * (40 - hmax);
+    for y in 0..hmax as usize { t += ROW_TRANS[(b.rows[y] & 0x3FF) as usize] as i32; }
+    t
+}
+
+/// Per (piece, rotation): the distinct board rows its cells occupy, each with the mask of the cells in
+/// that row (bit `dx + 2`, so it can be shifted by the placement x).
+#[derive(Clone, Copy)]
+struct RowCells { n: u8, rows: [(i8, u16); 4] }
+
+fn row_cells() -> &'static [[RowCells; 4]; 7] {
+    static T: std::sync::OnceLock<[[RowCells; 4]; 7]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [[RowCells { n: 0, rows: [(0, 0); 4] }; 4]; 7];
+        for p in 0..7usize {
+            for r in 0..4usize {
+                let cells = crate::piece::CELLS.get(crate::piece::ALL_PIECES[p], r as u8);
+                let mut rows: [(i8, u16); 4] = [(0, 0); 4];
+                let mut n = 0usize;
+                for &(dx, dy) in cells.iter() {
+                    let mut found = false;
+                    for k in 0..n {
+                        if rows[k].0 == dy { rows[k].1 |= 1u16 << (dx as i32 + 2); found = true; break; }
+                    }
+                    if !found { rows[n] = (dy, 1u16 << (dx as i32 + 2)); n += 1; }
+                }
+                t[p][r] = RowCells { n: n as u8, rows };
+            }
+        }
+        t
+    })
+}
+
+/// Incremental `row_transitions` of a child board = parent board plus the cells of one piece (no line
+/// clear, no garbage rise). `parent_rt` must be `row_transitions(parent, parent_top)`; `child_hmax` the
+/// child's height. Only the (at most four) rows touched by the piece change, so the parent's total is
+/// adjusted by `ROW_TRANS[new] - ROW_TRANS[old]` for each of them. Rows at or above `parent_top` were
+/// empty in the parent; `ROW_TRANS[0] == 2` matches the `2 * (40 - top)` term the total uses for them,
+/// which is why moving that term up to `child_hmax` needs no extra adjustment.
+#[inline]
+pub fn row_transitions_add_piece(parent: &Board, parent_rt: i32, parent_top: i32, child_hmax: i32,
+                                 piece: Piece, rot: u8, px: i32, py: i32) -> i32 {
+    let info = &row_cells()[piece as usize][rot as usize];
+    let mut t = parent_rt;
+    for k in 0..info.n as usize {
+        let (dy, bias) = info.rows[k];
+        let cy = py + dy as i32;
+        if cy < 0 || cy >= child_hmax { continue; }
+        let mask = (((bias as u32) << px) >> 2) as u16;
+        let old = if cy < parent_top { parent.rows[cy as usize] } else { 0 };
+        let new = old | mask;
+        t += ROW_TRANS[(new & 0x3FF) as usize] as i32 - ROW_TRANS[(old & 0x3FF) as usize] as i32;
+    }
+    t
+}
+
+/// Bit x set when column x has a covered hole: an empty cell with a filled cell above it.
+/// For one column bitboard `c` that is `c & (c + 1) != 0` (`c + 1` carries through the trailing run
+/// of filled cells to the lowest empty cell; the AND keeps the filled cells above it).
+///
+/// Every T-slot detector requires such a hole in a known column, so the `holes` mask lets
+/// `find_slot*` visit only the few columns that can possibly host a slot, and `holes == 0` proves
+/// there is none at all.
+#[inline]
+pub fn hole_mask(col: &[u64; 10]) -> u16 {
+    let mut m = 0u16;
+    for x in 0..10 {
+        let c = col[x];
+        if c & c.wrapping_add(1) != 0 { m |= 1 << x; }
+    }
+    m
+}
+
+#[inline]
+pub fn has_holes(col: &[u64; 10]) -> bool { hole_mask(col) != 0 }
+
 /// `static_value` for a board whose rows at index >= max(`h0v`) are all empty, given its
 /// column heights `h0v` and column bitboards `col0` (bit y of `col0[x]` = cell (x, y)).
 /// `plan_out`: Stack mode fills the evaluated `plan_floor` so `ccsearch::plan_terms` can reuse it.
+/// `rt_hint`: the exact row-transition count of `b0` when the caller already knows it (incremental
+/// children in `make_children`); used only when the T-slot simulation left the board untouched.
 pub fn static_value_cols(w: &StdW, b0: &Board, h0v: &[i32; 10], col0: &[u64; 10], b2b: bool, ts: u32,
-                         plan_out: Option<&mut crate::features::Plan>) -> i32 {
+                         plan_out: Option<&mut crate::features::Plan>, rt_hint: Option<i32>) -> i32 {
     let mut v = 0;
     let h0 = *h0v.iter().max().unwrap();
     if b2b { v += w.back_to_back; }
     v += w.top_quarter * (h0 - 15).max(0);
     v += w.top_half * (h0 - 10).max(0);
     // T-slot simulation. Only a clearing T-slot needs a board copy; when `ts == 0` the board is
-    // never touched and no colext is built.
+    // never touched and no colext is built. `colext` is also built lazily (only when the scan
+    // finds a candidate that needs the occupied-cell test): most boards have no T-slot at all.
     struct Sim { b: Board, h: [i32; 10], col: [u64; 10], ce: [u64; 12] }
     let mut sim: Option<Sim> = None;
     if ts > 0 {
-        let ce0 = colext(col0);
+        let mut ce0: Option<[u64; 12]> = None;
         for _ in 0..ts {
-            let (bb, hh, cc, ce): (&Board, &[i32; 10], &[u64; 10], &[u64; 12]) = match &sim {
-                Some(s) => (&s.b, &s.h, &s.col, &s.ce),
-                None => (b0, h0v, col0, &ce0),
-            };
-            let Some((r, x, y)) = find_slot_c(cc, hh, ce) else { break };
+            let slot;
+            let bb: &Board;
+            match &sim {
+                Some(s) => {
+                    let holes = hole_mask(&s.col);
+                    slot = if holes != 0 { find_slot_ce(&s.col, &s.h, &s.ce, holes) } else { None };
+                    bb = &s.b;
+                }
+                None => {
+                    let holes = hole_mask(col0);
+                    slot = if holes != 0 { find_slot_lazy(col0, h0v, &mut ce0, holes) } else { None };
+                    bb = b0;
+                }
+            }
+            let Some((r, x, y)) = slot else { break };
+            // a slot was found: the drop / fits test needs the extended columns
+            let ce: &[u64; 12] = match &sim { Some(s) => &s.ce, None => ce0.get_or_insert_with(|| colext(col0)) };
             if !fits_ce(ce, Piece::T, r, x, y) { break; }
             let mut c = *bb;
             // solid stand-in garbage rows (search-time rise) are full already: do not count them as cleared
@@ -356,8 +497,11 @@ pub fn static_value_cols(w: &StdW, b0: &Board, h0v: &[i32; 10], col0: &[u64; 10]
     if depth != 0 { v += w.well_column[well]; }
     // row transitions (rows at or above hmax have no cells in columns 0..9 and give 2 each)
     if w.row_transitions != 0 {
-        let mut t = 2 * (40 - hmax);
-        for y in 0..hmax as usize { t += ROW_TRANS[(b.rows[y] & 0x3FF) as usize] as i32; }
+        let t = match rt_hint {
+            // the hint is only valid for the original board (no T-slot clearing modified it)
+            Some(t) if sim.is_none() => t,
+            _ => row_transitions(b, hmax),
+        };
         v += w.row_transitions * t;
     }
     // bumpiness
@@ -399,7 +543,9 @@ pub fn static_value_cols(w: &StdW, b0: &Board, h0v: &[i32; 10], col0: &[u64; 10]
         Some(if w.st_floor {
             crate::features::plan_floor_cols(b0, col0, h0, fixed)
         } else {
-            crate::features::plan_fast_cols(b0, col0, h0)
+            // Normal play is tuned with st_intrude = st_seed3 = 0: the window search only has to
+            // produce `hf`, so skip the seeds (28 popcounts) and the intrusion tie-break popcounts.
+            crate::features::plan_fast_cols_opt(b0, col0, h0, w.st_intrude != 0, w.st_seed3 != 0)
         })
     } else { None };
     if let Some(slot) = plan_out { if w.st_floor { if let Some(p) = p_opt { *slot = p; } } }
@@ -484,7 +630,7 @@ pub fn static_value(w: &StdW, b0: &Board, b2b: bool, ts: u32) -> i32 {
 /// `static_value` for a board whose rows at index >= `top` are all empty.
 pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i32 {
     let (col, h) = crate::ccsearch::board_cols_heights(b0, top);
-    static_value_cols(w, b0, &h, &col, b2b, ts, None)
+    static_value_cols(w, b0, &h, &col, b2b, ts, None, None)
 }
 
 
@@ -903,16 +1049,62 @@ mod diff_tests {
     }
 
     #[test]
+    fn has_holes_matches_the_column_formula_and_blocks_every_slot() {
+        let mut rng = Rng::new(0x40_1505);
+        let (mut solid, mut holed) = (0u32, 0u32);
+        for i in 0..500_000u32 {
+            let b = random_board(&mut rng);
+            let (col, h) = cols_heights(&b);
+            // a column is solid iff its bits are exactly 0..h[x]
+            let want = (0..10).any(|x| h[x] > 0 && col[x] != (1u64 << h[x]) - 1);
+            assert_eq!(has_holes(&col), want, "i={i}\nboard={b:?}\nh={h:?}");
+            // no hole anywhere => no T-slot anywhere (so `static_value_cols` may skip the scan)
+            if !want {
+                assert_eq!(r::find_slot(&b, &h), None, "hole-free board has a slot i={i}\nboard={b:?}");
+                solid += 1;
+            } else { holed += 1; }
+        }
+        assert!(solid > 10_000 && holed > 10_000, "coverage {solid}/{holed}");
+    }
+
+    #[test]
     fn find_slot_bitboard_matches_reference() {
         let mut rng = Rng::new(0x5107);
         for i in 0..2_000_000u32 {
             let b = random_board(&mut rng);
             let (col, h) = cols_heights(&b);
             let ce = colext(&col);
+            let holes = hole_mask(&col);
             let want = r::find_slot(&b, &h);
-            let got = find_slot_c(&col, &h, &ce);
+            let got = find_slot_ce(&col, &h, &ce, holes);
             assert_eq!(want, got, "i={i}\nboard={b:?}\nh={h:?}");
+            // the lazy variant must find the same slot and only build `colext` when it needs it
+            let mut lazy: Option<[u64; 12]> = None;
+            let got_lazy = find_slot_lazy(&col, &h, &mut lazy, holes);
+            assert_eq!(want, got_lazy, "lazy i={i}\nboard={b:?}\nh={h:?}");
+            if let Some(l) = lazy { assert_eq!(l, ce); }
         }
+    }
+
+    #[test]
+    fn lazy_find_slot_builds_colext_only_when_needed() {
+        // `colext` is built exactly for T-slot candidates (which need `cave`/corners) and never
+        // for the sky/fin detectors or when there is no candidate at all.
+        let mut rng = Rng::new(0x5108);
+        let (mut with_ce, mut without_ce) = (0u32, 0u32);
+        for _ in 0..200_000u32 {
+            let b = random_board(&mut rng);
+            let (col, h) = cols_heights(&b);
+            let mut lazy: Option<[u64; 12]> = None;
+            let holes = hole_mask(&col);
+            find_slot_lazy(&col, &h, &mut lazy, holes);
+            // the T-slot branch is reached only when neither sky detector fires first
+            let reached_tst = sky_left_c(&col, &h, holes).is_none() && sky_right_c(&col, &h, holes).is_none()
+                && tst_left_c(&col, &h, holes).or_else(|| tst_right_c(&col, &h, holes)).is_some();
+            assert_eq!(lazy.is_some(), reached_tst);
+            if reached_tst { with_ce += 1; } else { without_ce += 1; }
+        }
+        assert!(with_ce > 0 && without_ce > 0, "coverage {with_ce}/{without_ce}");
     }
 
     #[test]
@@ -931,7 +1123,7 @@ mod diff_tests {
             let ts = rng.below(4);
             let b2b = rng.below(2) == 1;
             let want = r::static_value_top(&w, &b, b2b, ts, top);
-            let got = static_value_cols(&w, &b, &h, &col, b2b, ts, None);
+            let got = static_value_cols(&w, &b, &h, &col, b2b, ts, None, None);
             assert_eq!(want, got, "i={i} stack={stack} ts={ts} b2b={b2b}\nboard={b:?}\nh={h:?}\nw={w:?}");
         }
     }
@@ -950,10 +1142,45 @@ mod diff_tests {
             let b2b = rng.below(2) == 1;
             let want = r::static_value_top(&w, &b, b2b, ts, top);
             let mut slot = Plan::default();
-            let got = static_value_cols(&w, &b, &h, &col, b2b, ts, Some(&mut slot));
+            let got = static_value_cols(&w, &b, &h, &col, b2b, ts, Some(&mut slot), None);
             assert_eq!(want, got, "i={i}\nboard={b:?}\nw={w:?}");
             let p = crate::features::plan_floor_cols(&b, &col, top, fixed);
             assert!(plan_eq(&slot, &p), "i={i} fixed={fixed:?} slot={slot:?} plan={p:?}");
         }
+    }
+
+    /// The incremental `row_transitions` hint must equal the full count on every child board, and
+    /// `static_value_cols` must produce the same value with and without it (sim T-slots included).
+    #[test]
+    fn incremental_row_transitions_matches_full_500k() {
+        use crate::piece::{CELLS, ALL_PIECES};
+        let mut rng = Rng::new(0x1207_2026);
+        let mut checked = 0u32;
+        for i in 0..1_000_000u32 {
+            let b = random_board(&mut rng);
+            let top = b.height_max();
+            let parent_rt = row_transitions(&b, top);
+            let p = ALL_PIECES[rng.below(7) as usize];
+            let rot = rng.below(4) as u8;
+            let x = rng.below(14) as i32 - 2;
+            let y = rng.below(top as u32 + 6) as i32 - 2;
+            if !b.fits(p, rot, x, y) { continue; }
+            if CELLS.get(p, rot).iter().any(|&(_, dy)| (y + dy as i32) < 0) { continue; }
+            let mut child = b;
+            if child.place(p, rot, x, y) != 0 { continue; } // the hint is only used for line-free children
+            let ctop = child.height_max();
+            let hint = row_transitions_add_piece(&b, parent_rt, top, ctop, p, rot, x, y);
+            assert_eq!(hint, row_transitions(&child, ctop),
+                "i={i} p={p:?} rot={rot} x={x} y={y}\nparent={b:?}\nchild={child:?}");
+            let (col, h) = cols_heights(&child);
+            let w = random_w(&mut rng, i % 2 == 1);
+            let ts = rng.below(4);
+            let b2b = rng.below(2) == 1;
+            let want = r::static_value_top(&w, &child, b2b, ts, ctop);
+            let got = static_value_cols(&w, &child, &h, &col, b2b, ts, None, Some(hint));
+            assert_eq!(want, got, "i={i} ts={ts}\nboard={child:?}\nw={w:?}");
+            checked += 1;
+        }
+        assert!(checked > 100_000, "only {checked} placements checked");
     }
 }

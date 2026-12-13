@@ -89,6 +89,20 @@ pub fn plan_floor(b: &Board, w: i32, fixed: Option<i32>) -> Plan {
 /// `plan(b, 4)` from column bitboards: skips `Board::heights()` and the unused `out_bump`.
 /// `top` must be `b.height_max()` (all rows at index >= top empty).
 pub fn plan_fast_cols(b: &Board, col: &[u64; 10], top: i32) -> Plan {
+    plan_fast_cols_opt(b, col, top, true, true)
+}
+
+/// `plan_fast_cols` that skips the fields the caller does not read. The `(hf, -intrude, -centre)`
+/// tie-break keeps `hf` first, so `hf` is the plain maximum over the windows and can be computed
+/// without `intrude`/`seeds`:
+/// * `intrude` is only read when `st_intrude != 0`; without it the tie-break degrades to
+///   `(hf, -centre)` and the winning `hf` is unchanged.
+/// * `seeds` never takes part in the tie-break at all and is only read when `st_seed3 != 0`.
+///
+/// When `seeds` is requested but `intrude` is not, `intrude` is still computed because it is part
+/// of the key: the same `hf` must pick the same window, and `seeds` depends on the window.
+pub fn plan_fast_cols_opt(b: &Board, col: &[u64; 10], top: i32, need_intrude: bool, need_seeds: bool) -> Plan {
+    let need_intrude = need_intrude || need_seeds;
     let mut g = 0;
     while g < top && b.rows[g as usize].count_ones() == 9 { g += 1; }
     let top_mask: u64 = if top >= 64 { u64::MAX } else { (1u64 << top) - 1 };
@@ -102,14 +116,24 @@ pub fn plan_fast_cols(b: &Board, col: &[u64; 10], top: i32) -> Plan {
         let well_full = col[s] & col[s + 1] & col[s + 2] & col[s + 3];
         let valid = out_full & !well_full;
         let hf = if g < top { (!(valid >> g)).trailing_zeros().min((top - g) as u32) as i32 } else { 0 };
-        let fuel_mask = if hf > 0 { ((1u64 << hf) - 1) << g } else { 0 };
-        let seeds = ((col[s] & fuel_mask).count_ones() + (col[s + 1] & fuel_mask).count_ones()
-            + (col[s + 2] & fuel_mask).count_ones() + (col[s + 3] & fuel_mask).count_ones()) as i32;
-        let above_mask = if g + hf < top { top_mask & !((1u64 << (g + hf)) - 1) } else { 0 };
-        let intrude = ((col[s] & above_mask).count_ones() + (col[s + 1] & above_mask).count_ones()
-            + (col[s + 2] & above_mask).count_ones() + (col[s + 3] & above_mask).count_ones()) as i32;
         let centre = ((s as f32 + 2.0) - 5.0).abs();
-        let key = (hf, -intrude, -(centre * 2.0) as i32);
+        let c2 = -(centre * 2.0) as i32;
+        // Cannot beat the current best: `hf` is the primary key, and without `intrude` the rest of
+        // the key is just the centre term.
+        if let Some((k, _)) = &best {
+            if hf < k.0 || (hf == k.0 && !need_intrude && c2 <= k.2) { continue; }
+        }
+        let seeds = if need_seeds {
+            let fuel_mask = if hf > 0 { ((1u64 << hf) - 1) << g } else { 0 };
+            ((col[s] & fuel_mask).count_ones() + (col[s + 1] & fuel_mask).count_ones()
+                + (col[s + 2] & fuel_mask).count_ones() + (col[s + 3] & fuel_mask).count_ones()) as i32
+        } else { 0 };
+        let intrude = if need_intrude {
+            let above_mask = if g + hf < top { top_mask & !((1u64 << (g + hf)) - 1) } else { 0 };
+            ((col[s] & above_mask).count_ones() + (col[s + 1] & above_mask).count_ones()
+                + (col[s + 2] & above_mask).count_ones() + (col[s + 3] & above_mask).count_ones()) as i32
+        } else { 0 };
+        let key = (hf, -intrude, c2);
         if best.as_ref().map_or(true, |(k, _)| key > *k) {
             best = Some((key, Plan { w: 4, s: s as i32, hf, seeds, intrude, g, centre, out_bump: 0, res: 0, ftop: 0 }));
         }
@@ -117,46 +141,58 @@ pub fn plan_fast_cols(b: &Board, col: &[u64; 10], top: i32) -> Plan {
     best.map(|b| b.1).unwrap_or_default()
 }
 
+/// One window `s` of `plan_floor_cols`: the whole per-window body of `plan_floor` plus its key.
+#[inline]
+fn plan_floor_one(b: &Board, col: &[u64; 10], top_mask: u64, s: usize, out_full: u64) -> ((i32, i32, i32), Plan) {
+    let well_any = col[s] | col[s + 1] | col[s + 2] | col[s + 3];
+    let clean = out_full & !well_any;
+    let out_in = out_full & top_mask;
+    let ftop = if out_in == 0 { 0 } else { 64 - out_in.leading_zeros() as i32 };
+    let low_mask: u64 = if ftop >= 64 { u64::MAX } else { (1u64 << ftop) - 1 };
+    let not_clean = !clean & low_mask;
+    let stop_y = if not_clean == 0 { -1 } else { 63 - not_clean.leading_zeros() as i32 };
+    let mut hf = ftop - 1 - stop_y;
+    let mut y = stop_y;
+    let above = top_mask & !low_mask;
+    let mut intrude = ((col[s] & above).count_ones() + (col[s + 1] & above).count_ones()
+        + (col[s + 2] & above).count_ones() + (col[s + 3] & above).count_ones()) as i32;
+    let wellmask: u16 = 0b1111u16 << s;
+    let outside: u16 = FULL & !wellmask;
+    let mut r: i32 = 0;
+    let mut res_rows: [u16; 2] = [0; 2]; // upper first
+    let mut seeds = 0;
+    while r < 2 && y >= 0 && b.rows[y as usize] & outside == outside && b.rows[y as usize] & wellmask != wellmask {
+        res_rows[r as usize] = (b.rows[y as usize] & wellmask) >> s;
+        hf += 1; seeds += (b.rows[y as usize] & wellmask).count_ones() as i32; y -= 1; r += 1;
+    }
+    let res = match r { 1 => res_rows[0] as i32, 2 => (res_rows[1] | res_rows[0] << 4) as i32, _ => 0 };
+    if seeds != 0 && (seeds != 3 && seeds != 6 || (seedq() && seed_quality(res) == 0)) { hf -= r; intrude += seeds; }
+    let centre = ((s as f32 + 2.0) - 5.0).abs();
+    let key = (hf - intrude, -intrude, -(centre * 2.0) as i32);
+    (key, Plan { w: 4, s: s as i32, hf, seeds, intrude, g: y + 1, centre, out_bump: 0, res, ftop })
+}
+
 /// `plan_floor(b, 4, fixed)` from column bitboards. `top` must be `b.height_max()`.
 pub fn plan_floor_cols(b: &Board, col: &[u64; 10], top: i32, fixed: Option<i32>) -> Plan {
     if let Some(f) = fixed { if !(0..=6).contains(&f) { return Plan::default(); } }
     let top_mask: u64 = if top >= 64 { u64::MAX } else { (1u64 << top) - 1 };
+    if let Some(f) = fixed {
+        // Stack mode always pins the well: one window, and only the six side columns need ANDing
+        // (instead of the 22-entry prefix/suffix tables and a seven-window loop).
+        let s = f as usize;
+        let mut out_full = u64::MAX;
+        for x in 0..10usize { if x < s || x >= s + 4 { out_full &= col[x]; } }
+        return plan_floor_one(b, col, top_mask, s, out_full).1;
+    }
     let mut pref = [u64::MAX; 11];
     for i in 0..10 { pref[i + 1] = pref[i] & col[i]; }
     let mut suff = [u64::MAX; 11];
     for i in (0..10).rev() { suff[i] = suff[i + 1] & col[i]; }
     let mut best: Option<((i32, i32, i32), Plan)> = None;
     for s in 0..=6usize {
-        if let Some(f) = fixed { if f != s as i32 { continue; } }
         let out_full = pref[s] & suff[s + 4];
-        let well_any = col[s] | col[s + 1] | col[s + 2] | col[s + 3];
-        let clean = out_full & !well_any;
-        let out_in = out_full & top_mask;
-        let ftop = if out_in == 0 { 0 } else { 64 - out_in.leading_zeros() as i32 };
-        let low_mask: u64 = if ftop >= 64 { u64::MAX } else { (1u64 << ftop) - 1 };
-        let not_clean = !clean & low_mask;
-        let stop_y = if not_clean == 0 { -1 } else { 63 - not_clean.leading_zeros() as i32 };
-        let mut hf = ftop - 1 - stop_y;
-        let mut y = stop_y;
-        let above = top_mask & !low_mask;
-        let mut intrude = ((col[s] & above).count_ones() + (col[s + 1] & above).count_ones()
-            + (col[s + 2] & above).count_ones() + (col[s + 3] & above).count_ones()) as i32;
-        let wellmask: u16 = 0b1111u16 << s;
-        let outside: u16 = FULL & !wellmask;
-        let mut r: i32 = 0;
-        let mut res_rows: [u16; 2] = [0; 2]; // upper first
-        let mut seeds = 0;
-        while r < 2 && y >= 0 && b.rows[y as usize] & outside == outside && b.rows[y as usize] & wellmask != wellmask {
-            res_rows[r as usize] = (b.rows[y as usize] & wellmask) >> s;
-            hf += 1; seeds += (b.rows[y as usize] & wellmask).count_ones() as i32; y -= 1; r += 1;
-        }
-        let res = match r { 1 => res_rows[0] as i32, 2 => (res_rows[1] | res_rows[0] << 4) as i32, _ => 0 };
-        if seeds != 0 && (seeds != 3 && seeds != 6 || (seedq() && seed_quality(res) == 0)) { hf -= r; intrude += seeds; }
-        let centre = ((s as f32 + 2.0) - 5.0).abs();
-        let key = (hf - intrude, -intrude, -(centre * 2.0) as i32);
-        if best.as_ref().map_or(true, |(k, _)| key > *k) {
-            best = Some((key, Plan { w: 4, s: s as i32, hf, seeds, intrude, g: y + 1, centre, out_bump: 0, res, ftop }));
-        }
+        let kp = plan_floor_one(b, col, top_mask, s, out_full);
+        if best.as_ref().map_or(true, |(k, _)| kp.0 > *k) { best = Some(kp); }
     }
     best.map(|b| b.1).unwrap_or_default()
 }
@@ -404,6 +440,29 @@ mod bitboard_tests {
             let want = plan_floor(&b, 4, fixed);
             let got = plan_floor_cols(&b, &col, top, fixed);
             assert!(same_plan(&want, &got), "i={i} fixed={fixed:?}\nboard={b:?}\nwant={want:?}\ngot={got:?}");
+        }
+    }
+
+    #[test]
+    fn plan_fast_cols_opt_matches_plan_500k() {
+        let mut rng = Rng::new(0x9a12);
+        for i in 0..500_000u32 {
+            let b = random_board(&mut rng);
+            let (col, _) = cols_heights(&b);
+            let top = b.height_max();
+            let want = plan(&b, 4);
+            for (ni, ns) in [(false, false), (true, false), (false, true), (true, true)] {
+                let got = plan_fast_cols_opt(&b, &col, top, ni, ns);
+                assert_eq!(got.hf, want.hf, "hf i={i} ni={ni} ns={ns}\nboard={b:?}\nwant={want:?}\ngot={got:?}");
+                if ni || ns {
+                    // `seeds` needs the exact window, so the intrusion tie-break is kept for it
+                    assert_eq!(got.intrude, want.intrude, "intrude i={i} ni={ni} ns={ns}");
+                }
+                if ns {
+                    assert_eq!(got.seeds, want.seeds, "seeds i={i} ni={ni} ns={ns}");
+                    assert!(same_plan_core(&want, &got), "plan i={i} ni={ni} ns={ns}\nboard={b:?}\nwant={want:?}\ngot={got:?}");
+                }
+            }
         }
     }
 

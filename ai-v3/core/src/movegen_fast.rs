@@ -759,6 +759,19 @@ fn gen_piece_ctx(ctx: &BoardCtx, p: Piece, hold_flag: bool, out: &mut Vec<Move>,
     }
 
     // --- General path -------------------------------------------------------
+    // Second, slightly wider shortcut: if every cell of every state at spawn
+    // height is on row >= `sy + min_dy` and that row is above the stack
+    // (`top <= sy + min_dy`), phase 1 explores the whole empty-board
+    // spawn-height graph and emits every legal placement.  On an overhang-free
+    // board phase 2 can then neither add a placement (every legal one is
+    // above) nor improve a time (its soft drop costs an input and `sy - fy`
+    // soft rows).  Run the real phase-0 BFS only.  I has min_dy = -2, the
+    // other non-T pieces -1 (O never rotates), hence the per-piece bound.
+    let nrot = if p == Piece::O { 1 } else { 4 };
+    let min_dy = shapes[..nrot].iter().map(|s| s.min_dy).min().unwrap();
+    let phase2_skip = p != Piece::T && sy == tr.sy && ctx.top <= sy + min_dy
+        && blk.no_overhang(nrot);
+
     w.reset();
 
     let first_phase = if sy == tr.sy && ctx.top <= tr.rowmin && ctx.top + 5 < tr.miny {
@@ -797,8 +810,9 @@ fn gen_piece_ctx(ctx: &BoardCtx, p: Piece, hold_flag: bool, out: &mut Vec<Move>,
         0u8
     };
 
+    let last_phase = if phase2_skip { 1 } else { 2 };
     let mut head = 0usize;
-    for phase in first_phase..2u8 {
+    for phase in first_phase..last_phase {
         if phase == 1 {
             w.q.clear();
             w.q.extend_from_slice(&w.q2);
@@ -895,7 +909,7 @@ fn gen_piece_ctx(ctx: &BoardCtx, p: Piece, hold_flag: bool, out: &mut Vec<Move>,
             }
 
             // soft drop (phase 2 only)
-            if fy != y {
+            if fy != y && !phase2_skip {
                 if phase == 0 {
                     try_push(&mut w.seen3, &mut w.q2, x, fy, r, 0, ni, true, true);
                 } else {
@@ -1024,10 +1038,11 @@ mod exact_tests {
                 assert_eq!(a, c, "{what}: piece {p:?} hold {hold} board {board:?}");
             }
         }
-        // gen_moves is the same two-piece concatenation in both implementations
+        // gen_moves = the plain list + the hold-piece list, both from the reference
         let mut a = Vec::new();
         let mut c = Vec::new();
-        crate::movegen::gen_moves(board, Piece::T, Some(Piece::I), Some(Piece::L), true, &mut a);
+        crate::movegen::gen_piece_ref(board, Piece::T, false, &mut a);
+        crate::movegen::gen_piece_ref(board, Piece::I, true, &mut a);
         fast_gen_moves(board, Piece::T, Some(Piece::I), Some(Piece::L), true, &mut c);
         assert_eq!(a, c, "{what}: gen_moves board {board:?}");
     }

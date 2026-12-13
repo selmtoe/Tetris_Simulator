@@ -11,16 +11,100 @@ use crate::movegen::Move;
 use crate::movegen_fast::{fast_gen_piece_ctx, BoardCtx};
 use crate::piece::{Piece, ALL_PIECES};
 use crate::rules::score_lock;
-use std::collections::HashMap;
 
 #[derive(Clone)]
 pub struct SB { pub board: Board, pub queue: Vec<Piece>, pub hold: Option<Piece>, pub b2b: bool, pub ren: i32, pub bag: u8, pub inc: u32 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Edge { mv: Move, rv: i32, atk: i32, child: u32 }
 
+/// Half-open slice of the flat `edge_pool` arena: `edge_pool[start .. start + len]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EdgeRange { start: u32, len: u16 }
+
+/// Children of one node. Nothing is heap-allocated per node: the edges live in the flat `edge_pool`
+/// arena, and `Spec` names a run of `len` `(Piece, EdgeRange)` groups in `spec_pool` (one per piece of
+/// the bag). `process` only ever shrinks a list (drops dead tail edges) and sorts in place, so a range
+/// into an append-only arena is enough for `install`, `process`, `recompute`, `think_once` and `backup`.
+#[derive(Clone, Copy)]
+enum Kids { Known(EdgeRange), Spec { start: u32, len: u8 } }
+
+const EMPTY_VAL: u32 = u32::MAX;
+
+/// Flat power-of-two linear-probing map `u64 -> u32` for the per-depth transposition tables.
+/// Entries are only ever inserted, never removed, so `u32::MAX` is a safe empty sentinel (any key,
+/// including 0, is valid). `key_s` already ends with an avalanche mix, so the low bits index well and
+/// no extra hashing is needed. Grows at a load factor of 2/3.
 #[derive(Clone)]
-enum Kids { Known(Vec<Edge>), Spec(Vec<(Piece, Vec<Edge>)>) }
+struct FastKeyMap { keys: Vec<u64>, vals: Vec<u32>, mask: usize, len: usize }
+
+impl FastKeyMap {
+    fn new() -> FastKeyMap { FastKeyMap { keys: Vec::new(), vals: Vec::new(), mask: 0, len: 0 } }
+
+    /// Empty map with room for `n` entries at a load factor <= 1/2 (`n == 0` stays allocation-free).
+    fn with_capacity(n: usize) -> FastKeyMap {
+        if n == 0 { return FastKeyMap::new(); }
+        let cap = (n * 2).max(8).next_power_of_two();
+        FastKeyMap { keys: vec![0u64; cap], vals: vec![EMPTY_VAL; cap], mask: cap - 1, len: 0 }
+    }
+
+    #[inline]
+    fn get(&self, k: &u64) -> Option<u32> {
+        if self.len == 0 { return None; }
+        let mut i = (*k as usize) & self.mask;
+        loop {
+            let v = self.vals[i];
+            if v == EMPTY_VAL { return None; }
+            if self.keys[i] == *k { return Some(v); }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    /// The id stored for `k`, inserting `id` when the key is new. Returns `(id, was_new)`.
+    #[inline]
+    fn get_or_insert(&mut self, k: u64, id: u32) -> (u32, bool) {
+        if (self.len + 1) * 3 >= self.vals.len() * 2 { self.grow(); }
+        let mut i = (k as usize) & self.mask;
+        loop {
+            let v = self.vals[i];
+            if v == EMPTY_VAL {
+                self.keys[i] = k; self.vals[i] = id; self.len += 1;
+                return (id, true);
+            }
+            if self.keys[i] == k { return (v, false); }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    /// Insert a known id (the rebuilt maps of `reroot`), overwriting a duplicate key like `HashMap::insert`.
+    #[inline]
+    fn insert(&mut self, k: u64, id: u32) {
+        if (self.len + 1) * 3 >= self.vals.len() * 2 { self.grow(); }
+        let mut i = (k as usize) & self.mask;
+        while self.vals[i] != EMPTY_VAL {
+            if self.keys[i] == k { self.vals[i] = id; return; }
+            i = (i + 1) & self.mask;
+        }
+        self.keys[i] = k; self.vals[i] = id; self.len += 1;
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let cap = if self.vals.is_empty() { 8 } else { self.vals.len() * 2 };
+        let mut keys = vec![0u64; cap];
+        let mut vals = vec![EMPTY_VAL; cap];
+        let mask = cap - 1;
+        for i in 0..self.vals.len() {
+            let v = self.vals[i];
+            if v == EMPTY_VAL { continue; }
+            let k = self.keys[i];
+            let mut j = (k as usize) & mask;
+            while vals[j] != EMPTY_VAL { j = (j + 1) & mask; }
+            keys[j] = k; vals[j] = v;
+        }
+        self.keys = keys; self.vals = vals; self.mask = mask;
+    }
+}
 
 /// Compact node: children lists and extra parents live in side arenas (`kids`, `xparents`).
 #[derive(Clone)]
@@ -34,16 +118,7 @@ impl Node {
 #[derive(Clone)]
 pub struct NnCtx { pub mlp: std::sync::Arc<crate::nn::Mlp>, pub scale: f32, pub opp: crate::features::SideSummary, pub root_pending: u32 }
 
-/// Identity hasher for keys that already are 64-bit hashes (the SipHash board key).
-#[derive(Default, Clone, Copy)]
-struct IdHasher(u64);
-impl std::hash::Hasher for IdHasher {
-    #[inline] fn finish(&self) -> u64 { self.0 }
-    #[inline] fn write(&mut self, bytes: &[u8]) { for &b in bytes { self.0 = self.0.rotate_left(8) ^ b as u64; } }
-    #[inline] fn write_u64(&mut self, v: u64) { self.0 = v; }
-}
-type IdBuild = std::hash::BuildHasherDefault<IdHasher>;
-type KeyMap = HashMap<u64, u32, IdBuild>;
+type KeyMap = FastKeyMap;
 
 /// Search-time garbage plan for the REN stacker (V3_PLAN): when and how much garbage rises into our board
 /// (exact pending/incoming + forecast opponent attack), and the "fire here" stop value.
@@ -184,6 +259,10 @@ const DIV_TBL: [(u128, u32); 256] = {
 #[inline(always)]
 fn div_small(n: u64, m: u128, sh: u32) -> u64 { ((n as u128 * m) >> sh) as u64 }
 
+/// Exact 32-bit quotient used by the wasm32 fast path (`i32.div_u` is one instruction there).
+#[inline(always)]
+fn div_rank_32(num: u32, md: u32) -> u32 { num / md }
+
 #[inline]
 fn div_rank(d: i64, i: usize) -> u64 {
     let d = d as u64;
@@ -191,9 +270,17 @@ fn div_rank(d: i64, i: usize) -> u64 {
         return ((d as u128 * d as u128) / (i as u128 * i as u128 + 1)) as u64;
     };
     if i >= 256 { return num / (i as u64 * i as u64 + 1); }
-    let (m, sh) = DIV_TBL[i];
     let md = i as u64 * i as u64 + 1;
     if md == 1 { return num; }
+    // On wasm32 a 64-bit or 128-bit multiply is a library call, while `i32.div_u` is a single
+    // instruction. Every weight in practice has `d < 65536` (so `num <= u32::MAX`): divide in 32 bits,
+    // which is the very same exact integer quotient. Larger numerators are rare and fall back to a
+    // plain 64-bit division there.
+    if cfg!(target_arch = "wasm32") {
+        if num <= u32::MAX as u64 { return div_rank_32(num as u32, md as u32) as u64; }
+        return num / md;
+    }
+    let (m, sh) = DIV_TBL[i];
     let hi = num >> 32;
     let q1 = div_small(hi, m, sh);
     let r1 = hi - q1 * md;
@@ -258,6 +345,12 @@ fn advance_s(sb: &mut S, mv: &Move) -> (u32, u32, bool, bool) {
 #[derive(Clone)]
 struct Child { mv: Move, key: u64, sv: i32, rv: i32, atk: i32, fire: i32 }
 
+/// Components of a re-rooted tree, produced by [`CcSearch::rebuild_subtree`].
+struct Rebuilt {
+    nodes: Vec<Node>, kids: Vec<Kids>, maps: Vec<KeyMap>, xparents: Vec<Vec<u32>>,
+    edge_pool: Vec<Edge>, spec_pool: Vec<(Piece, EdgeRange)>,
+}
+
 /// Per-expansion cache of non-hold move lists for one board (chance nodes reuse the
 /// same board for every possible next piece). The board context is built once and
 /// shared by every piece generated on this board (and by make_children's column bitboards).
@@ -281,6 +374,8 @@ impl GenCache {
 #[derive(Clone)]
 pub struct CcSearch {
     nodes: Vec<Node>, kids: Vec<Kids>, xparents: Vec<Vec<u32>>, maps: Vec<KeyMap>, root: SB, root_s: S, pub w: StdW, rng: Rng, pub nn: Option<NnCtx>,
+    /// Flat arenas the `Kids` ranges point into (append-only during a search; rebuilt on reroot).
+    edge_pool: Vec<Edge>, spec_pool: Vec<(Piece, EdgeRange)>,
     // reusable scratch buffers
     moves: Vec<Move>, gcache: GenCache, kids_buf: Vec<Child>, order: Vec<u64>,
     sort_buf: Vec<(Option<(i32, i32)>, Edge)>,
@@ -312,6 +407,68 @@ fn cmp_val(va: &Option<(i32, i32)>, vb: &Option<(i32, i32)>) -> std::cmp::Orderi
     match (va, vb) { (Some(x), Some(y)) => y.cmp(x), (Some(_), None) => Ordering::Less, (None, Some(_)) => Ordering::Greater, _ => Ordering::Equal }
 }
 
+#[inline]
+fn edge_val_of(nodes: &[Node], e: &Edge) -> Option<(i32, i32)> {
+    let c = &nodes[e.child as usize];
+    if c.death { return None; }
+    Some((c.val + e.rv, c.spike + if e.atk >= 0 { e.atk } else { 0 }))
+}
+
+/// `CcSearch::add_parent` on plain slices (the reroot rebuild works without a `CcSearch`).
+fn add_parent_to(nodes: &mut [Node], xparents: &mut Vec<Vec<u32>>, id: u32, parent: u32) {
+    let n = &mut nodes[id as usize];
+    if n.p_first == NONE { n.p_first = parent; return; }
+    if n.p_first == parent { return; }
+    if n.p_extra == NONE {
+        n.p_extra = xparents.len() as u32;
+        xparents.push(vec![parent]);
+        return;
+    }
+    let x = &mut xparents[n.p_extra as usize];
+    if !x.contains(&parent) { x.push(parent); }
+}
+
+/// Stable sort of an edge range by value (best first, dead last), drop dead tail edges, return the
+/// max and the number of live edges. Fast path: `recompute` is usually called on a list the previous
+/// backup already left sorted and without dead edges; then just scan it and compute the max, touching
+/// neither `sort_buf` nor the edges. `edges` is a slice of the flat arena (append-only, so the live
+/// length is handed back instead of truncating a `Vec`).
+fn process_edges(nodes: &[Node], edges: &mut [Edge], sort_buf: &mut Vec<(Option<(i32, i32)>, Edge)>) -> (Option<(i32, i32)>, usize) {
+    let mut fast = true;
+    let mut prev: Option<Option<(i32, i32)>> = None;
+    let mut best: Option<(i32, i32)> = None;
+    for e in edges.iter() {
+        let v = edge_val_of(nodes, e);
+        if v.is_none() { fast = false; break; }
+        if let Some(p) = &prev { if cmp_val(p, &v) == std::cmp::Ordering::Greater { fast = false; break; } }
+        prev = Some(v);
+        let v = v.unwrap();
+        best = Some(match best { None => v, Some(b) => (b.0.max(v.0), b.1.max(v.1)) });
+    }
+    if fast { return (best, edges.len()); }
+    sort_buf.clear();
+    let mut sorted = true;
+    let mut prev: Option<Option<(i32, i32)>> = None;
+    for e in edges.iter() {
+        let v = edge_val_of(nodes, e);
+        if let Some(p) = &prev { if cmp_val(p, &v) == std::cmp::Ordering::Greater { sorted = false; } }
+        prev = Some(v);
+        sort_buf.push((v, *e));
+    }
+    if !sorted {
+        sort_buf.sort_by(|a, b| cmp_val(&a.0, &b.0));
+        for (dst, src) in edges.iter_mut().zip(sort_buf.iter()) { *dst = src.1; }
+    }
+    let mut n = sort_buf.len();
+    while n > 0 && sort_buf[n - 1].0.is_none() { n -= 1; }
+    let mut best: Option<(i32, i32)> = None;
+    for (v, _) in sort_buf[..n].iter() {
+        let v = v.unwrap();
+        best = Some(match best { None => v, Some(b) => (b.0.max(v.0), b.1.max(v.1)) });
+    }
+    (best, n)
+}
+
 impl CcSearch {
     pub fn new(root: SB, w: StdW, seed: u64) -> CcSearch {
         Self::new_with_cap(root, w, seed, 1 << 16)
@@ -321,7 +478,9 @@ impl CcSearch {
     pub fn new_with_cap(root: SB, w: StdW, seed: u64, cap: usize) -> CcSearch {
         let root_s = S::from_sb(&root);
         let cap = cap.max(1);
-        let mut s = CcSearch { nodes: Vec::with_capacity(cap), kids: Vec::new(), xparents: Vec::new(), maps: vec![KeyMap::default()], root, root_s, w, rng: Rng::new(seed), nn: None,
+        let mut s = CcSearch { nodes: Vec::with_capacity(cap), kids: Vec::new(), xparents: Vec::new(), maps: vec![KeyMap::new()], root, root_s, w, rng: Rng::new(seed), nn: None,
+            // a search expands at most `cap` nodes; two edges per node is a good initial arena size
+            edge_pool: Vec::with_capacity(cap.min(1 << 17) * 2), spec_pool: Vec::new(),
             moves: Vec::with_capacity(160), gcache: GenCache::new(), kids_buf: Vec::with_capacity(160), order: Vec::with_capacity(160),
             sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new(), plan: None };
         s.nodes.push(Node::new(0, 0));
@@ -390,7 +549,7 @@ impl CcSearch {
         let hmax = c.board.height_max();
         let (col, h) = board_cols_heights(&c.board, hmax);
         let mut po = crate::features::Plan::default();
-        let sv = static_value_cols(&self.w, &c.board, &h, &col, c.b2b, Self::ts_count(&c), Some(&mut po));
+        let sv = static_value_cols(&self.w, &c.board, &h, &col, c.b2b, Self::ts_count(&c), Some(&mut po), None);
         let cached = if self.w.st_floor && self.w.st_well as i32 == pl.well { Some(po) } else { None };
         self.plan_terms(&c, pl, sv, &h, &col, cached).1
     }
@@ -431,6 +590,8 @@ impl CcSearch {
         let plan = self.plan.as_ref();
         // fuel rows before the move (holding a big stack one more piece costs plan.step_risk per row)
         let hf_parent = plan.map_or(0, |pl| crate::features::plan_floor_cols(&sb.board, &col_p, parent_top, Some(pl.well)).hf);
+        // row transitions of the parent, computed once for all line-free children below
+        let rt_parent = if self.w.row_transitions != 0 { Some(crate::cceval::row_transitions(&sb.board, parent_top)) } else { None };
         for m in moves.iter() {
             if crate::rules::lock_out(&m.pl) { continue; } // dead child (lock out)
             let mut c = *sb;
@@ -475,7 +636,14 @@ impl CcSearch {
             let ticks = m.inputs as i32 + 2 * m.soft_rows as i32;
             let rv = reward(&self.w, lines, m.pl.spin, pc, b2b_bonus, c.ren, ticks, m.pl.piece, hmax);
             let mut plan_slot = crate::features::Plan::default();
-            let mut sv = static_value_cols(&self.w, &c.board, &h, &col, c.b2b, Self::ts_count(&c), Some(&mut plan_slot));
+            // line-free children only add the piece's cells to the parent's rows: adjust the parent's
+            // row-transition total instead of scanning every row of the child again
+            let rt_hint = match rt_parent {
+                Some(prt) if lines == 0 && rose == 0 => Some(crate::cceval::row_transitions_add_piece(
+                    &sb.board, prt, parent_top, hmax, m.pl.piece, m.pl.rot, m.pl.x as i32, m.pl.y as i32)),
+                _ => None,
+            };
+            let mut sv = static_value_cols(&self.w, &c.board, &h, &col, c.b2b, Self::ts_count(&c), Some(&mut plan_slot), rt_hint);
             let mut rv = rv;
             let mut fire = NO_FIRE;
             if let Some(pl) = plan {
@@ -502,19 +670,10 @@ impl CcSearch {
     /// Append `parent` to the node's parent list unless present (order preserved).
     #[inline]
     fn add_parent(&mut self, id: u32, parent: u32) {
-        let n = &mut self.nodes[id as usize];
-        if n.p_first == NONE { n.p_first = parent; return; }
-        if n.p_first == parent { return; }
-        if n.p_extra == NONE {
-            n.p_extra = self.xparents.len() as u32;
-            self.xparents.push(vec![parent]);
-            return;
-        }
-        let x = &mut self.xparents[n.p_extra as usize];
-        if !x.contains(&parent) { x.push(parent); }
+        add_parent_to(&mut self.nodes, &mut self.xparents, id, parent);
     }
 
-    fn install(&mut self, parent: u32, depth: u16, list: &[Child], order: &mut Vec<u64>) -> Vec<Edge> {
+    fn install(&mut self, parent: u32, depth: u16, list: &[Child], order: &mut Vec<u64>) -> EdgeRange {
         // stable sort by (sv + rv) descending == unstable sort by the packed (desc key, original index).
         // The value is mapped with ^ 0x8000_0000 so unsigned order equals signed order, then inverted for
         // descending; the low 32 bits keep the original index, so ties stay in list order exactly.
@@ -526,34 +685,30 @@ impl CcSearch {
         order.sort_unstable();
         if self.maps.len() <= depth as usize {
             let cap = if self.nodes.capacity() >= 16384 { 4096 } else { 256 };
-            self.maps.push(KeyMap::with_capacity_and_hasher(cap, IdBuild::default()));
+            self.maps.push(KeyMap::with_capacity(cap));
         }
-        let mut edges = Vec::with_capacity(list.len());
+        let start = self.edge_pool.len() as u32;
         for &p in order.iter() {
             let c = &list[(p & 0xffff_ffff) as usize];
             let k = c.key;
-            let id = match self.maps[depth as usize].entry(k) {
-                std::collections::hash_map::Entry::Occupied(o) => *o.get(),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    let id = self.nodes.len() as u32;
-                    v.insert(id);
-                    let mut nd = Node::new(c.sv, depth);
-                    nd.fire = c.fire;
-                    self.nodes.push(nd);
-                    id
-                }
-            };
+            let next = self.nodes.len() as u32;
+            let (id, fresh) = self.maps[depth as usize].get_or_insert(k, next);
+            if fresh {
+                let mut nd = Node::new(c.sv, depth);
+                nd.fire = c.fire;
+                self.nodes.push(nd);
+            }
             self.add_parent(id, parent);
-            edges.push(Edge { mv: c.mv, rv: c.rv, atk: c.atk, child: id });
+            self.edge_pool.push(Edge { mv: c.mv, rv: c.rv, atk: c.atk, child: id });
         }
-        edges
+        EdgeRange { start, len: (self.edge_pool.len() as u32 - start) as u16 }
     }
 
     fn expand(&mut self, id: u32, sb: &S) {
         if reuse_check() && id != 0 {
             // V3_REUSE_CHECK: the state reached by the descent must be the one the node was created for
             let d = self.nodes[id as usize].depth as usize;
-            assert_eq!(self.maps.get(d).and_then(|m| m.get(&key_s(sb))).copied(), Some(id), "node {id} depth {d}: descent state differs from its key");
+            assert_eq!(self.maps.get(d).and_then(|m| m.get(&key_s(sb))), Some(id), "node {id} depth {d}: descent state differs from its key");
         }
         let depth = self.nodes[id as usize].depth + 1;
         let need_spec = sb.qlen == 0 || (sb.hold.is_none() && sb.qlen < 2);
@@ -565,7 +720,7 @@ impl CcSearch {
         gc.ctx = None;
         let kids = if need_spec {
             let bag = if sb.bag == 0 { 127u8 } else { sb.bag };
-            let mut groups = Vec::with_capacity(bag.count_ones() as usize);
+            let spec_start = self.spec_pool.len() as u32;
             for p in ALL_PIECES {
                 if bag >> p as u8 & 1 == 0 { continue; }
                 let mut c = *sb;
@@ -573,9 +728,9 @@ impl CcSearch {
                 c.bag = bag_after_push(sb.bag, p);
                 self.make_children(&c, &mut moves, &mut gc, &mut list);
                 let e = self.install(id, depth, &list, &mut order);
-                groups.push((p, e));
+                self.spec_pool.push((p, e));
             }
-            Kids::Spec(groups)
+            Kids::Spec { start: spec_start, len: (self.spec_pool.len() as u32 - spec_start) as u8 }
         } else {
             self.make_children(sb, &mut moves, &mut gc, &mut list);
             Kids::Known(self.install(id, depth, &list, &mut order))
@@ -588,78 +743,57 @@ impl CcSearch {
 
     #[inline]
     fn edge_val(&self, e: &Edge) -> Option<(i32, i32)> {
-        let c = &self.nodes[e.child as usize];
-        if c.death { return None; }
-        Some((c.val + e.rv, c.spike + if e.atk >= 0 { e.atk } else { 0 }))
-    }
-
-    /// Stable sort of the edges by value (best first, dead last), drop dead edges, return the max.
-    /// Fast path: `process` is usually called on an edge list the previous backup already left sorted and
-    /// without dead edges; then just scan it and compute the max, touching neither `sort_buf` nor the edges.
-    fn process(&self, edges: &mut Vec<Edge>, sort_buf: &mut Vec<(Option<(i32, i32)>, Edge)>) -> Option<(i32, i32)> {
-        let mut fast = true;
-        let mut prev: Option<Option<(i32, i32)>> = None;
-        let mut best: Option<(i32, i32)> = None;
-        for e in edges.iter() {
-            let v = self.edge_val(e);
-            if v.is_none() { fast = false; break; }
-            if let Some(p) = &prev { if cmp_val(p, &v) == std::cmp::Ordering::Greater { fast = false; break; } }
-            prev = Some(v);
-            let v = v.unwrap();
-            best = Some(match best { None => v, Some(b) => (b.0.max(v.0), b.1.max(v.1)) });
-        }
-        if fast { return best; }
-        sort_buf.clear();
-        let mut sorted = true;
-        let mut prev: Option<Option<(i32, i32)>> = None;
-        for e in edges.iter() {
-            let v = self.edge_val(e);
-            if let Some(p) = &prev { if cmp_val(p, &v) == std::cmp::Ordering::Greater { sorted = false; } }
-            prev = Some(v);
-            sort_buf.push((v, *e));
-        }
-        if !sorted {
-            sort_buf.sort_by(|a, b| cmp_val(&a.0, &b.0));
-            for (dst, src) in edges.iter_mut().zip(sort_buf.iter()) { *dst = src.1; }
-        }
-        let mut n = sort_buf.len();
-        while n > 0 && sort_buf[n - 1].0.is_none() { n -= 1; }
-        edges.truncate(n);
-        let mut best: Option<(i32, i32)> = None;
-        for (v, _) in sort_buf[..n].iter() {
-            let v = v.unwrap();
-            best = Some(match best { None => v, Some(b) => (b.0.max(v.0), b.1.max(v.1)) });
-        }
-        best
+        edge_val_of(&self.nodes, e)
     }
 
     fn recompute(&mut self, id: u32) -> bool {
         let ki = self.nodes[id as usize].kids;
         if ki == NONE { return false; }
-        let kids = std::mem::replace(&mut self.kids[ki as usize], Kids::Known(Vec::new()));
+        let kids = self.kids[ki as usize];
         let mut sort_buf = std::mem::take(&mut self.sort_buf);
         let (newv, kids) = match kids {
-            Kids::Known(mut e) => { let v = self.process(&mut e, &mut sort_buf); (v, Kids::Known(e)) }
-            Kids::Spec(mut gs) => {
-                let n = gs.len() as i32;
+            Kids::Known(mut r) => {
+                let (v, nl) = {
+                    let nodes = &self.nodes;
+                    let edges = &mut self.edge_pool[r.start as usize..r.start as usize + r.len as usize];
+                    process_edges(nodes, edges, &mut sort_buf)
+                };
+                r.len = nl as u16;
+                (v, Kids::Known(r))
+            }
+            Kids::Spec { start, len } => {
+                let n = len as i32;
                 let (mut tot, mut deaths, mut worst): ((i32, i32), i32, Option<(i32, i32)>) = ((0, 0), 0, None);
-                for (_, e) in gs.iter_mut() {
-                    match self.process(e, &mut sort_buf) {
+                for gi in 0..len as usize {
+                    let mut r = self.spec_pool[start as usize + gi].1;
+                    let (v, nl) = {
+                        let nodes = &self.nodes;
+                        let edges = &mut self.edge_pool[r.start as usize..r.start as usize + r.len as usize];
+                        process_edges(nodes, edges, &mut sort_buf)
+                    };
+                    r.len = nl as u16;
+                    self.spec_pool[start as usize + gi].1 = r;
+                    match v {
                         None => deaths += 1,
                         Some(v) => { tot = (tot.0 + v.0, tot.1 + v.1); if worst.map_or(true, |w| v < w) { worst = Some(v); } }
                     }
                 }
                 let v = worst.map(|w| ((tot.0 + deaths * (w.0 - 1000)) / n.max(1), tot.1 / n.max(1)));
-                (v, Kids::Spec(gs))
+                (v, Kids::Spec { start, len })
             }
         };
         // StackPlan: the stop value competes with the children; a node whose children are all solved (or dead) is solved
         let fire = self.nodes[id as usize].fire;
         let mut closed = false;
         if self.plan.is_some() && (fire > NO_FIRE || newv.is_some()) {
-            closed = match &kids {
-                Kids::Known(e) => e.iter().all(|e| self.nodes[e.child as usize].closed),
-                Kids::Spec(gs) => gs.iter().all(|(_, e)| e.iter().all(|e| self.nodes[e.child as usize].closed)),
+            closed = match kids {
+                Kids::Known(r) => self.edge_pool[r.start as usize..r.start as usize + r.len as usize]
+                    .iter().all(|e| self.nodes[e.child as usize].closed),
+                Kids::Spec { start, len } => (0..len as usize).all(|gi| {
+                    let r = self.spec_pool[start as usize + gi].1;
+                    self.edge_pool[r.start as usize..r.start as usize + r.len as usize]
+                        .iter().all(|e| self.nodes[e.child as usize].closed)
+                }),
             };
         }
         let newv = if fire > NO_FIRE { Some(match newv { None => (fire, 0), Some(v) => (v.0.max(fire), v.1) }) } else { newv };
@@ -706,18 +840,19 @@ impl CcSearch {
             let node = &self.nodes[id as usize];
             if node.death { break false; }
             if node.kids == NONE { break true; }
-            let kids = &self.kids[node.kids as usize];
-            let edges: &Vec<Edge> = match kids {
-                Kids::Known(e) => e,
-                Kids::Spec(gs) => {
-                    if gs.is_empty() { break false; }
-                    let g = self.rng.below(gs.len() as u32) as usize;
-                    let p = gs[g].0;
+            let kids = self.kids[node.kids as usize];
+            let range = match kids {
+                Kids::Known(r) => r,
+                Kids::Spec { start, len } => {
+                    if len == 0 { break false; }
+                    let g = self.rng.below(len as u32) as usize;
+                    let (p, r) = self.spec_pool[start as usize + g];
                     sb.push(p);
                     sb.bag = bag_after_push(sb.bag, p);
-                    &gs[g].1
+                    r
                 }
             };
+            let edges = &self.edge_pool[range.start as usize..range.start as usize + range.len as usize];
             if edges.is_empty() { break false; }
             // `process` keeps the edges sorted (dead ones dropped), so the minimum is the last live value:
             // no vals copy is needed, and the weights are filled in one pass.
@@ -754,9 +889,9 @@ impl CcSearch {
         if self.plan.is_some() { return false; } // the garbage schedule changes every move: search fresh
         let k0 = self.nodes[0].kids;
         if k0 == NONE { return false; }
-        let child = match &self.kids[k0 as usize] {
-            Kids::Known(edges) => match edges.iter().find(|e| e.mv == *mv) { Some(e) => e.child, None => return false },
-            Kids::Spec(_) => return false,
+        let child = match self.kids[k0 as usize] {
+            Kids::Known(r) => match self.edge_pool[r.start as usize..r.start as usize + r.len as usize].iter().find(|e| e.mv == *mv) { Some(e) => e.child, None => return false },
+            Kids::Spec { .. } => return false,
         };
         if self.nodes[child as usize].death { return false; }
         let mut pred = self.root.clone();
@@ -765,14 +900,31 @@ impl CcSearch {
         if new_root.board != pred.board || new_root.hold != pred.hold || new_root.b2b != pred.b2b || new_root.ren != pred.ren
             || new_root.queue.len() != nq + 1 || new_root.queue[..nq] != pred.queue[..]
             || new_root.bag != bag_after_push(pred.bag, new_root.queue[nq]) || new_root.queue.len() >= QN { return false; }
-        // breadth-first from the child with the real states (depth grows by one per edge, so parents come first)
+        let r = self.rebuild_subtree(child, &new_root);
+        self.nodes = r.nodes; self.kids = r.kids; self.maps = r.maps; self.xparents = r.xparents;
+        self.edge_pool = r.edge_pool; self.spec_pool = r.spec_pool;
+        // values bottom-up (children before parents), with the known pieces; leaves have no value to derive
+        for j in (0..self.nodes.len()).rev() {
+            if self.nodes[j].kids != NONE { self.recompute(j as u32); }
+        }
+        self.root_s = S::from_sb(&new_root);
+        self.root = new_root;
+        self.w = w;
+        true
+    }
+
+    /// The rebuilt pieces of a rerooted tree (see [`CcSearch::rebuild_subtree`]).
+    fn rebuild_subtree(&self, child: u32, new_root: &SB) -> Rebuilt {
         let need_spec = |s: &S| s.qlen == 0 || (s.hold.is_none() && s.qlen < 2);
         let n_old = self.nodes.len();
         let mut remap = vec![NONE; n_old];
         let mut order: Vec<u32> = vec![child];
-        let mut states: Vec<S> = vec![S::from_sb(&new_root)];
+        let mut states: Vec<S> = vec![S::from_sb(new_root)];
         remap[child as usize] = 0;
         let mut new_kids: Vec<Option<Kids>> = Vec::new();
+        // fresh compact arenas for the surviving subtree (same edge / group order as the old tree)
+        let mut pool: Vec<Edge> = Vec::with_capacity(self.edge_pool.len());
+        let mut spec: Vec<(Piece, EdgeRange)> = Vec::with_capacity(self.spec_pool.len());
         let mut i = 0;
         while i < order.len() {
             let old = order[i];
@@ -783,17 +935,51 @@ impl CcSearch {
                 remap[cid as usize]
             };
             let nk = if ki == NONE { None } else {
-                match &self.kids[ki as usize] {
-                    Kids::Known(es) => Some(Kids::Known(es.iter().map(|e| { let mut c = s; advance_s(&mut c, &e.mv); Edge { child: visit(e.child, c, &mut order, &mut states), ..*e } }).collect())),
-                    Kids::Spec(gs) if need_spec(&s) => Some(Kids::Spec(gs.iter().map(|(p, es)| {
-                        let mut c0 = s; c0.push(*p); c0.bag = bag_after_push(s.bag, *p);
-                        (*p, es.iter().map(|e| { let mut c = c0; advance_s(&mut c, &e.mv); Edge { child: visit(e.child, c, &mut order, &mut states), ..*e } }).collect())
-                    }).collect())),
-                    Kids::Spec(gs) => {
+                match self.kids[ki as usize] {
+                    Kids::Known(r) => {
+                        let start = pool.len() as u32;
+                        let mut len = 0u16;
+                        for e in &self.edge_pool[r.start as usize..r.start as usize + r.len as usize] {
+                            let mut c = s; advance_s(&mut c, &e.mv);
+                            pool.push(Edge { child: visit(e.child, c, &mut order, &mut states), ..*e });
+                            len += 1;
+                        }
+                        Some(Kids::Known(EdgeRange { start, len }))
+                    }
+                    Kids::Spec { start: gs_start, len: gs_len } if need_spec(&s) => {
+                        let sstart = spec.len() as u32;
+                        for gi in 0..gs_len as usize {
+                            let (p, r) = self.spec_pool[gs_start as usize + gi];
+                            let mut c0 = s; c0.push(p); c0.bag = bag_after_push(s.bag, p);
+                            let estart = pool.len() as u32;
+                            let mut elen = 0u16;
+                            for e in &self.edge_pool[r.start as usize..r.start as usize + r.len as usize] {
+                                let mut c = c0; advance_s(&mut c, &e.mv);
+                                pool.push(Edge { child: visit(e.child, c, &mut order, &mut states), ..*e });
+                                elen += 1;
+                            }
+                            spec.push((p, EdgeRange { start: estart, len: elen }));
+                        }
+                        Some(Kids::Spec { start: sstart, len: gs_len })
+                    }
+                    Kids::Spec { start: gs_start, len: gs_len } => {
                         // the piece this chance node guessed is now known: keep only its group
                         let known = s.q[s.qlen as usize - 1];
-                        gs.iter().find(|(p, _)| *p == known).map(|(_, es)| Kids::Known(es.iter().map(|e| {
-                            let mut c = s; advance_s(&mut c, &e.mv); Edge { child: visit(e.child, c, &mut order, &mut states), ..*e } }).collect()))
+                        let mut out = None;
+                        for gi in 0..gs_len as usize {
+                            let (p, r) = self.spec_pool[gs_start as usize + gi];
+                            if p != known { continue; }
+                            let estart = pool.len() as u32;
+                            let mut elen = 0u16;
+                            for e in &self.edge_pool[r.start as usize..r.start as usize + r.len as usize] {
+                                let mut c = s; advance_s(&mut c, &e.mv);
+                                pool.push(Edge { child: visit(e.child, c, &mut order, &mut states), ..*e });
+                                elen += 1;
+                            }
+                            out = Some(Kids::Known(EdgeRange { start: estart, len: elen }));
+                            break;
+                        }
+                        out
                     }
                 }
             };
@@ -816,32 +1002,26 @@ impl CcSearch {
         }
         // exact per-depth capacity: rebuilding the key maps never rehashes
         let mut maps: Vec<KeyMap> = (0..depth_counts.len()).map(|d| {
-            if d == 0 { KeyMap::default() } else { KeyMap::with_capacity_and_hasher(depth_counts[d] as usize, IdBuild::default()) }
+            if d == 0 { KeyMap::new() } else { KeyMap::with_capacity(depth_counts[d] as usize) }
         }).collect();
         for j in 1..nodes.len() {
             let d = nodes[j].depth as usize;
             maps[d].insert(key_s(&states[j]), j as u32);
         }
-        self.nodes = nodes; self.kids = kids; self.maps = maps; self.xparents.clear();
         // parent links straight from the new kids lists (no temporary Vec<(child, parent)>)
-        let kids_local = std::mem::take(&mut self.kids);
-        for j in 0..self.nodes.len() {
-            let ki = self.nodes[j].kids;
+        let mut xparents: Vec<Vec<u32>> = Vec::new();
+        for j in 0..nodes.len() {
+            let ki = nodes[j].kids;
             if ki == NONE { continue; }
-            match &kids_local[ki as usize] {
-                Kids::Known(es) => for e in es { self.add_parent(e.child, j as u32); },
-                Kids::Spec(gs) => for (_, es) in gs { for e in es { self.add_parent(e.child, j as u32); } },
+            match kids[ki as usize] {
+                Kids::Known(r) => for e in &pool[r.start as usize..r.start as usize + r.len as usize] { add_parent_to(&mut nodes, &mut xparents, e.child, j as u32); },
+                Kids::Spec { start, len } => for gi in 0..len as usize {
+                    let r = spec[start as usize + gi].1;
+                    for e in &pool[r.start as usize..r.start as usize + r.len as usize] { add_parent_to(&mut nodes, &mut xparents, e.child, j as u32); }
+                },
             }
         }
-        self.kids = kids_local;
-        // values bottom-up (children before parents), with the known pieces; leaves have no value to derive
-        for j in (0..self.nodes.len()).rev() {
-            if self.nodes[j].kids != NONE { self.recompute(j as u32); }
-        }
-        self.root_s = S::from_sb(&new_root);
-        self.root = new_root;
-        self.w = w;
-        true
+        Rebuilt { nodes, kids, maps, xparents, edge_pool: pool, spec_pool: spec }
     }
 
     /// Non-destructive [`CcSearch::reroot`]: constructs the re-rooted search directly from `&self`
@@ -851,9 +1031,9 @@ impl CcSearch {
         if self.plan.is_some() { return None; }
         let k0 = self.nodes[0].kids;
         if k0 == NONE { return None; }
-        let child = match &self.kids[k0 as usize] {
-            Kids::Known(edges) => match edges.iter().find(|e| e.mv == *mv) { Some(e) => e.child, None => return None },
-            Kids::Spec(_) => return None,
+        let child = match self.kids[k0 as usize] {
+            Kids::Known(r) => match self.edge_pool[r.start as usize..r.start as usize + r.len as usize].iter().find(|e| e.mv == *mv) { Some(e) => e.child, None => return None },
+            Kids::Spec { .. } => return None,
         };
         if self.nodes[child as usize].death { return None; }
         let mut pred = self.root.clone();
@@ -862,71 +1042,20 @@ impl CcSearch {
         if new_root.board != pred.board || new_root.hold != pred.hold || new_root.b2b != pred.b2b || new_root.ren != pred.ren
             || new_root.queue.len() != nq + 1 || new_root.queue[..nq] != pred.queue[..]
             || new_root.bag != bag_after_push(pred.bag, new_root.queue[nq]) || new_root.queue.len() >= QN { return None; }
-        let need_spec = |s: &S| s.qlen == 0 || (s.hold.is_none() && s.qlen < 2);
-        let n_old = self.nodes.len();
-        let mut remap = vec![NONE; n_old];
-        let mut order: Vec<u32> = vec![child];
-        let mut states: Vec<S> = vec![S::from_sb(&new_root)];
-        remap[child as usize] = 0;
-        let mut new_kids: Vec<Option<Kids>> = Vec::new();
-        let mut i = 0;
-        while i < order.len() {
-            let old = order[i];
-            let s = states[i];
-            let ki = self.nodes[old as usize].kids;
-            let mut visit = |cid: u32, c: S, order: &mut Vec<u32>, states: &mut Vec<S>| -> u32 {
-                if remap[cid as usize] == NONE { remap[cid as usize] = order.len() as u32; order.push(cid); states.push(c); }
-                remap[cid as usize]
-            };
-            let nk = if ki == NONE { None } else {
-                match &self.kids[ki as usize] {
-                    Kids::Known(es) => Some(Kids::Known(es.iter().map(|e| { let mut c = s; advance_s(&mut c, &e.mv); Edge { child: visit(e.child, c, &mut order, &mut states), ..*e } }).collect())),
-                    Kids::Spec(gs) if need_spec(&s) => Some(Kids::Spec(gs.iter().map(|(p, es)| {
-                        let mut c0 = s; c0.push(*p); c0.bag = bag_after_push(s.bag, *p);
-                        (*p, es.iter().map(|e| { let mut c = c0; advance_s(&mut c, &e.mv); Edge { child: visit(e.child, c, &mut order, &mut states), ..*e } }).collect())
-                    }).collect())),
-                    Kids::Spec(gs) => {
-                        let known = s.q[s.qlen as usize - 1];
-                        gs.iter().find(|(p, _)| *p == known).map(|(_, es)| Kids::Known(es.iter().map(|e| {
-                            let mut c = s; advance_s(&mut c, &e.mv); Edge { child: visit(e.child, c, &mut order, &mut states), ..*e } }).collect()))
-                    }
-                }
-            };
-            new_kids.push(nk);
-            i += 1;
-        }
-        let cd = self.nodes[child as usize].depth;
-        let mut nodes: Vec<Node> = Vec::with_capacity(order.len().max(1 << 16));
-        let mut kids: Vec<Kids> = Vec::with_capacity(order.len());
-        let mut depth_counts: Vec<u32> = Vec::new();
-        for (j, &old) in order.iter().enumerate() {
-            let o = &self.nodes[old as usize];
-            let mut n = Node::new(o.val, o.depth - cd);
-            n.spike = o.spike; n.death = o.death;
-            if let Some(k) = new_kids[j].take() { n.kids = kids.len() as u32; kids.push(k); }
-            let d = n.depth as usize;
-            if depth_counts.len() <= d { depth_counts.resize(d + 1, 0); }
-            depth_counts[d] += 1;
-            nodes.push(n);
-        }
-        let mut maps: Vec<KeyMap> = (0..depth_counts.len()).map(|d| {
-            if d == 0 { KeyMap::default() } else { KeyMap::with_capacity_and_hasher(depth_counts[d] as usize, IdBuild::default()) }
-        }).collect();
-        for j in 1..nodes.len() {
-            let d = nodes[j].depth as usize;
-            maps[d].insert(key_s(&states[j]), j as u32);
-        }
+        let r = self.rebuild_subtree(child, &new_root);
         let root_s = S::from_sb(&new_root);
         let mut built = CcSearch {
-            nodes,
-            kids: Vec::new(),
-            xparents: Vec::new(),
-            maps,
+            nodes: r.nodes,
+            kids: r.kids,
+            xparents: r.xparents,
+            maps: r.maps,
             root: new_root,
             root_s,
             w,
             rng: self.rng.clone(),
             nn: self.nn.clone(),
+            edge_pool: r.edge_pool,
+            spec_pool: r.spec_pool,
             moves: Vec::with_capacity(160),
             gcache: GenCache::new(),
             kids_buf: Vec::with_capacity(160),
@@ -937,15 +1066,6 @@ impl CcSearch {
             ws_buf: Vec::new(),
             plan: None,
         };
-        for j in 0..built.nodes.len() {
-            let ki = built.nodes[j].kids;
-            if ki == NONE { continue; }
-            match &kids[ki as usize] {
-                Kids::Known(es) => for e in es { built.add_parent(e.child, j as u32); },
-                Kids::Spec(gs) => for (_, es) in gs { for e in es { built.add_parent(e.child, j as u32); } },
-            }
-        }
-        built.kids = kids;
         for j in (0..built.nodes.len()).rev() {
             if built.nodes[j].kids != NONE { built.recompute(j as u32); }
         }
@@ -956,13 +1076,13 @@ impl CcSearch {
     pub fn candidates(&self) -> Vec<(Move, i32, i32, i32, Board)> {
         let mut out = Vec::new();
         let k0 = self.nodes[0].kids;
-        if let Some(Kids::Known(edges)) = if k0 == NONE { None } else { Some(&self.kids[k0 as usize]) } {
-            for e in edges {
-                if let Some(v) = self.edge_val(e) {
-                    let mut sb = self.root.clone();
-                    advance(&mut sb, &e.mv);
-                    out.push((e.mv, v.0, v.1, e.atk, sb.board));
-                }
+        if k0 == NONE { return out; }
+        let Kids::Known(r) = self.kids[k0 as usize] else { return out };
+        for e in &self.edge_pool[r.start as usize..r.start as usize + r.len as usize] {
+            if let Some(v) = self.edge_val(e) {
+                let mut sb = self.root.clone();
+                advance(&mut sb, &e.mv);
+                out.push((e.mv, v.0, v.1, e.atk, sb.board));
             }
         }
         out
@@ -975,7 +1095,8 @@ impl CcSearch {
         loop {
             let k = self.nodes[node as usize].kids;
             if k == NONE { break; }
-            let Kids::Known(es) = &self.kids[k as usize] else { break };
+            let Kids::Known(r) = self.kids[k as usize] else { break };
+            let es = &self.edge_pool[r.start as usize..r.start as usize + r.len as usize];
             let Some(b) = es.iter().filter(|e| self.edge_val(e).is_some()).max_by_key(|e| self.edge_val(e).unwrap().0) else { break };
             out.push(b.mv);
             node = b.child;
@@ -987,15 +1108,18 @@ impl CcSearch {
     /// pieces are known (stops at the first unknown piece). None = `mv` is not a live root edge.
     pub fn pv_board(&self, mv: &Move) -> Option<Board> {
         let k0 = self.nodes[0].kids;
-        let Some(Kids::Known(edges)) = (if k0 == NONE { None } else { Some(&self.kids[k0 as usize]) }) else { return None };
-        let e = edges.iter().find(|e| e.mv == *mv && self.edge_val(e).is_some())?;
+        if k0 == NONE { return None; }
+        let Kids::Known(r0) = self.kids[k0 as usize] else { return None };
+        let e = self.edge_pool[r0.start as usize..r0.start as usize + r0.len as usize]
+            .iter().find(|e| e.mv == *mv && self.edge_val(e).is_some())?;
         let mut sb = self.root.clone();
         advance(&mut sb, &e.mv);
         let mut node = e.child;
         loop {
             let k = self.nodes[node as usize].kids;
             if k == NONE { break; }
-            let Kids::Known(es) = &self.kids[k as usize] else { break };
+            let Kids::Known(r) = self.kids[k as usize] else { break };
+            let es = &self.edge_pool[r.start as usize..r.start as usize + r.len as usize];
             let Some(b) = es.iter().filter(|e| self.edge_val(e).is_some()).max_by_key(|e| self.edge_val(e).unwrap().0) else { break };
             advance(&mut sb, &b.mv);
             node = b.child;
@@ -1279,17 +1403,116 @@ mod key_tests {
 
     #[test]
     fn div_tbl_is_exact() {
-        // Every rank i < 256 and d from 0 to 2e9: the reciprocal must equal the original integer division.
+        // Every rank i < 256 and every d (all perfect-square numerators of the 32-bit fast path
+        // exhaustively, the larger ones sampled): the fast quotients must equal the integer division.
         let mut rng = Rng::new(9);
         for i in 0..256usize {
             let m = i as i64 * i as i64 + 1;
+            let md = m as u64;
+            // exhaustive over every numerator with d*d <= u32::MAX (the wasm32 32-bit path)
+            for d in 0..65_536i64 {
+                let num = (d * d) as u32;
+                assert_eq!(div_rank(d, i), (d * d / m) as u64, "i {i} d {d}");
+                assert_eq!(div_rank_32(num, md as u32) as u64, (num as u64 / md), "32-bit i {i} d {d}");
+            }
             for d in [0i64, 1, 2, 10, 11, 100, 1_000, 1 << 20, 1 << 31, 2_000_000_000] {
                 assert_eq!(div_rank(d, i), (d * d / m) as u64, "i {i} d {d}");
             }
-            for _ in 0..20_000 { let d = (rng.next_u64() % 2_000_000_001) as i64; assert_eq!(div_rank(d, i), (d * d / m) as u64, "i {i} d {d}"); }
+            for _ in 0..50_000 { let d = (rng.next_u64() % 2_000_000_001) as i64; assert_eq!(div_rank(d, i), (d * d / m) as u64, "i {i} d {d}"); }
+            // negative weights (`v - minv + 10` can be negative) go through the u128 fallback
+            for d in [-1i64, -2, -(1i64 << 40), i64::MIN] {
+                let dd = d as u64;
+                assert_eq!(div_rank(d, i), ((dd as u128 * dd as u128) / (i as u128 * i as u128 + 1)) as u64);
+            }
         }
         // i >= 256 falls back to the real division
         for i in [256usize, 257, 1000] { let m = i as i64 * i as i64 + 1; for d in [0i64, 12345, 2_000_000_000] { assert_eq!(div_rank(d, i), (d * d / m) as u64); } }
+    }
+
+    #[test]
+    fn fast_key_map_matches_hash_map() {
+        // get-or-insert over 300k keys (many duplicates), with growth: ids and lookups must match a
+        // std HashMap exactly; the empty sentinel must not confuse key 0 with an empty slot.
+        let mut rng = Rng::new(0x4b17);
+        let mut map = FastKeyMap::new();
+        let mut want: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+        let mut next = 0u32;
+        for step in 0..300_000u32 {
+            let k = match step % 7 { 0 => 0, 1 => u64::MAX, _ => rng.next_u64() >> (step % 32) };
+            let before = want.len();
+            let (id, fresh) = map.get_or_insert(k, next);
+            let r = *want.entry(k).or_insert_with(|| { next += 1; next - 1 });
+            assert_eq!(id, r);
+            assert_eq!(fresh, want.len() > before);
+            assert_eq!(map.get(&k), Some(r));
+        }
+        assert_eq!(map.len as usize, want.len());
+        for (k, v) in want.iter() { assert_eq!(map.get(k), Some(*v)); }
+        // with_capacity + insert (the reroot rebuild) keeps every id, including a duplicate key
+        let mut m2 = FastKeyMap::with_capacity(100);
+        for i in 0..100u32 { m2.insert(rng.next_u64(), i); }
+        m2.insert(42, 7); m2.insert(42, 9);
+        assert_eq!(m2.get(&42), Some(9));
+    }
+
+    #[test]
+    fn process_edges_matches_reference() {
+        // The arena version returns the same max and live count, and leaves the slice sorted, as the
+        // old Vec-based implementation.
+        let mut rng = Rng::new(0x9e01);
+        let mut sort_buf = Vec::new();
+        for round in 0..20_000u32 {
+            let n = rng.below(40) as usize;
+            let mut nodes: Vec<Node> = Vec::new();
+            for _ in 0..40 {
+                let nd = Node::new(rng.below(2000) as i32 - 1000, 0);
+                nodes.push(nd);
+            }
+            let mut edges: Vec<Edge> = (0..n).map(|_| Edge {
+                mv: Move { pl: crate::board::Placement { piece: Piece::I, rot: 0, x: 0, y: 0, spin: crate::piece::Spin::None }, hold: false, inputs: 0, soft_rows: 0, time_ms: 0 },
+                rv: rng.below(200) as i32 - 100, atk: if rng.below(2) == 0 { -1 } else { rng.below(5) as i32 },
+                child: rng.below(40),
+            }).collect();
+            for nd in nodes.iter_mut() { if rng.below(4) == 0 { nd.death = true; } }
+            // reference: current values, stable sort by (val, spike) descending with dead last
+            let val = |e: &Edge| -> Option<(i32, i32)> { let c = &nodes[e.child as usize]; if c.death { None } else { Some((c.val + e.rv, c.spike + if e.atk >= 0 { e.atk } else { 0 })) } };
+            let mut pairs: Vec<(Option<(i32, i32)>, Edge)> = edges.iter().map(|e| (val(e), *e)).collect();
+            let sorted_already = pairs.windows(2).all(|w| cmp_val(&w[0].0, &w[1].0) != std::cmp::Ordering::Greater);
+            if !sorted_already { pairs.sort_by(|a, b| cmp_val(&a.0, &b.0)); }
+            let mut want_n = pairs.len();
+            while want_n > 0 && pairs[want_n - 1].0.is_none() { want_n -= 1; }
+            let want_best = pairs[..want_n].iter().fold(None, |b: Option<(i32, i32)>, p| {
+                Some(match b {
+                    None => p.0.unwrap(),
+                    Some(x) => (x.0.max(p.0.unwrap().0), x.1.max(p.0.unwrap().1)),
+                })
+            });
+            let (got_best, got_n) = process_edges(&nodes, &mut edges, &mut sort_buf);
+            assert_eq!((got_best, got_n), (want_best, want_n), "round {round}");
+            for j in 0..got_n { assert_eq!(Some(edges[j]), Some(pairs[j].1), "round {round} j {j}"); }
+            for j in got_n..n { assert!(val(&edges[j]).is_none()); }
+        }
+    }
+
+    #[test]
+    fn edge_range_arena_keeps_children_alive() {
+        // Kids ranges are stable while the arena grows (no Vec<Edge> per node is ever reallocated):
+        // append three lists, then read all three back after the arena reallocates.
+        let mut pool: Vec<Edge> = Vec::with_capacity(2);
+        let mk = |c: u32| Edge { mv: Move { pl: crate::board::Placement { piece: Piece::O, rot: 0, x: 0, y: 0, spin: crate::piece::Spin::None }, hold: false, inputs: 0, soft_rows: 0, time_ms: 0 }, rv: 0, atk: -1, child: c };
+        let mut ranges = Vec::new();
+        for g in 0..3u32 {
+            let start = pool.len() as u32;
+            for i in 0..5u32 { pool.push(mk(g * 10 + i)); }
+            ranges.push(EdgeRange { start, len: 5 });
+        }
+        for (g, r) in ranges.iter().enumerate() {
+            let got: Vec<u32> = pool[r.start as usize..r.start as usize + r.len as usize].iter().map(|e| e.child).collect();
+            assert_eq!(got, (0..5).map(|i| g as u32 * 10 + i).collect::<Vec<_>>());
+        }
+        // shrinking a range (process dropping dead tail edges) never moves the others
+        ranges[0].len = 3;
+        assert_eq!(pool[ranges[1].start as usize].child, 10);
     }
 
     #[test]

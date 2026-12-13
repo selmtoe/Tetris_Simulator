@@ -356,9 +356,11 @@ pub mod switch {
     /// actual draws); the caller re-runs sample 1 when the guess was wrong.
     pub fn opp_forecast_guess_draws(v: &View, k: usize) -> u32 {
         // root queue = current + preview; each step pops one piece, and from the moment the queue has
-        // 6 pieces the `while queue.len() < 7` loop draws exactly one piece per step.
+        // 6 pieces the `while queue.len() < 7` loop draws exactly one piece per step. When the
+        // opponent's hold slot is empty (e.g. opening board), the first hold pops one extra piece.
         let q0 = 1 + v.opp.queue.len();
-        let n = k as i64 + 6 - q0 as i64;
+        let hold_extra = if v.opp.hold.is_none() { 1 } else { 0 };
+        let n = k as i64 + 6 - q0 as i64 + hold_extra;
         n.max(0) as u32
     }
 

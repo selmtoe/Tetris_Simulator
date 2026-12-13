@@ -67,6 +67,20 @@ function now() {
     return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
 }
 
+/** True when the player's board has zero occupied cells (opening position: predictor starts Stack). */
+function isEmptyBoard(board) {
+    if (!Array.isArray(board)) return false;
+    for (let y = 0; y < board.length; y++) {
+        const row = board[y];
+        if (!Array.isArray(row)) continue;
+        for (let x = 0; x < row.length; x++) {
+            const c = row[x];
+            if (c !== null && c !== undefined && c !== 0 && c !== false && c !== '') return false;
+        }
+    }
+    return true;
+}
+
 // --- cooperative yield -----------------------------------------------------
 // A MessageChannel hop lets helper replies be processed immediately without the timer clamp.
 const yieldChannel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
@@ -297,7 +311,16 @@ function runSpec(job) {
         job.wantGen = 0;
         if (!dispatchOfc(job, subs && subs[0], 0, 0, 0)) job.subFailed = true;
         if (!job.subFailed) dispatchOfc(job, subs && subs[1], 1, sb.guessDraws, 0);
-        step();
+        if (job.skipSpecSteps) {
+            // Opening empty board: predictor almost always switches straight to Stack (discarding
+            // any speculative Normal search). Wait event-driven for the two parallel forecast halves
+            // without contending for CPU; specFinish still completes Normal synchronously if needed
+            // (100% bit-identical).
+            job.searchDone = true;
+            if (job.bothReady || job.subFailed) finish();
+        } else {
+            step();
+        }
     });
 }
 
@@ -364,6 +387,7 @@ async function postAnalysis(data) {
         if (job.sb) {
             job.speculated = 1;
             job.usedSubs = true;
+            job.skipSpecSteps = isEmptyBoard(data.board);
             move = await runSpec(job);
         } else {
             // not a speculatable decision or helpers unavailable: run single-worker analyze directly
