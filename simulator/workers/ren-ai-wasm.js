@@ -142,7 +142,7 @@ class V3WasmBridge {
         this.drawsPtr = this.exports.v3_opp_forecast_sample ? this.exports.v3_alloc(4) : 0;
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-10') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-11') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
@@ -296,6 +296,123 @@ class V3WasmBridge {
     /** Drop a pending speculative decision without changing bot state. */
     specCancel(handle) {
         if (handle && this.exports.v3_spec_cancel) this.exports.v3_spec_cancel(handle);
+    }
+
+    // -----------------------------------------------------------------------
+    // Time-sliced decisions + background thinking (Cold-Clear-style thinkTimeMs).
+    // `timedSupported()` is false on an older module; the worker then keeps the
+    // blocking untimed path, so the two are safely interchangeable.
+    // -----------------------------------------------------------------------
+
+    timedSupported() {
+        return Boolean(this.exports.v3_spec_begin_timed && this.exports.v3_spec_finish_now &&
+            this.exports.v3_spec_nodes && this.exports.v3_bg_step && this.exports.v3_bg_node_count &&
+            this.exports.v3_stack_step_begin && this.exports.v3_stack_step &&
+            this.exports.v3_stack_step_finish && this.exports.v3_stack_step_nodes &&
+            this.exports.v3_stack_step_cancel);
+    }
+
+    /**
+     * Start a *timed* speculative Normal decision: it consumes and specializes the background
+     * pre-search of this turn's position when it matches. Same return shape as `specBegin`.
+     */
+    specBeginTimed(handle, snapshot) {
+        return this.specBeginTimedBytes(handle, v3EncodeSnapshot(snapshot));
+    }
+
+    /** [`V3WasmBridge.specBeginTimed`] on an already-encoded snapshot (benchmark / tools). */
+    specBeginTimedBytes(handle, bytes) {
+        if (!handle || !this.exports.v3_spec_begin_timed) return null;
+        const ptr = this.allocBytes(bytes);
+        try {
+            const status = this.exports.v3_spec_begin_timed(handle, ptr, bytes.length, this.specInfoPtr) >>> 0;
+            if (status !== 1) return null;
+            const info = new DataView(this.memory.buffer, this.specInfoPtr, 8);
+            const effectiveNow = info.getUint32(0, true) >>> 0;
+            const guessDraws = info.getUint32(4, true) >>> 0;
+            return { effectiveNow, guessDraws, bytes: v3PatchSnapshotNow(bytes, effectiveNow) };
+        } finally {
+            this.free(ptr, bytes.length);
+        }
+    }
+
+    /** Node count of the pending speculative Normal search. */
+    specNodes(handle) {
+        if (!handle || !this.exports.v3_spec_nodes) return 0;
+        return this.exports.v3_spec_nodes(handle) >>> 0;
+    }
+
+    /** Finish the pending speculative decision at the nodes already searched (no node top-up). */
+    specFinishNow(handle, hasOfc, ofc) {
+        if (!handle) return null;
+        const status = this.exports.v3_spec_finish_now(handle, hasOfc ? 1 : 0, Number(ofc) || 0, this.movePtr) >>> 0;
+        if (status === 0) return null;
+        if (status !== 1) throw new Error(`v3_spec_finish_now rejected the pending decision (status ${status}).`);
+        return this.readMove();
+    }
+
+    /** Expand the pre-searched tree (Normal *or* Stack) by at most `maxSteps` nodes. Returns nodes added. */
+    bgStep(handle, maxSteps, maxNodes) {
+        if (!handle || !this.exports.v3_bg_step) return 0;
+        return this.exports.v3_bg_step(handle, maxSteps >>> 0, maxNodes >>> 0) >>> 0;
+    }
+
+    /** Node count of the pre-searched tree (0 when nothing is pre-searched). */
+    bgNodeCount(handle) {
+        if (!handle || !this.exports.v3_bg_node_count) return 0;
+        return this.exports.v3_bg_node_count(handle) >>> 0;
+    }
+
+    /** 1 when the last timed decision hit and specialized a background tree, else 0. */
+    bgHitLast(handle) {
+        if (!handle || !this.exports.v3_bg_hit_last) return 0;
+        return this.exports.v3_bg_hit_last(handle) >>> 0;
+    }
+
+    /** Drop any pre-searched tree without touching the bot's mode / counters (soft reset). */
+    bgClear(handle) {
+        if (handle && this.exports.v3_bg_clear) this.exports.v3_bg_clear(handle);
+    }
+
+    /**
+     * Prepare a stepped Stack decision. `useBg` consumes the pre-searched Stack tree when it
+     * matches this position. False = use `analyze` for this decision.
+     */
+    stackStepBegin(handle, snapshot, useBg) {
+        if (!handle || !this.exports.v3_stack_step_begin) return false;
+        const bytes = v3EncodeSnapshot(snapshot);
+        const ptr = this.allocBytes(bytes);
+        try {
+            return this.exports.v3_stack_step_begin(handle, ptr, bytes.length, useBg ? 1 : 0) >>> 0 === 1;
+        } finally {
+            this.free(ptr, bytes.length);
+        }
+    }
+
+    /** Advance the pending stepped Stack search. True while work remains. */
+    stackStep(handle, maxSteps) {
+        if (!handle || !this.exports.v3_stack_step) return false;
+        return this.exports.v3_stack_step(handle, maxSteps >>> 0) !== 0;
+    }
+
+    /** Current node count of the pending stepped Stack search. */
+    stackStepNodes(handle) {
+        if (!handle || !this.exports.v3_stack_step_nodes) return 0;
+        return this.exports.v3_stack_step_nodes(handle) >>> 0;
+    }
+
+    /** Commit the pending stepped Stack decision. `finishToTarget` = the full node budget. */
+    stackStepFinish(handle, finishToTarget) {
+        if (!handle) return null;
+        const status = this.exports.v3_stack_step_finish(handle, finishToTarget ? 1 : 0, this.movePtr) >>> 0;
+        if (status === 0) return null;
+        if (status !== 1) throw new Error(`v3_stack_step_finish rejected the pending decision (status ${status}).`);
+        return this.readMove();
+    }
+
+    /** Drop the pending stepped Stack decision without changing bot state. */
+    stackStepCancel(handle) {
+        if (handle && this.exports.v3_stack_step_cancel) this.exports.v3_stack_step_cancel(handle);
     }
 
     /**

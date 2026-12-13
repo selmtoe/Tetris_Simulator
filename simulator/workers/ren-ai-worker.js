@@ -1,23 +1,40 @@
 /* ai-v3 REN AI worker. Same message protocol as cold-clear-wasm-worker.js, backed by ren-ai.wasm.
  *
- * Incoming:  analyze | commit | addNextPiece | reset | pause | stop
- * Outgoing:  debug | decisionWork | nodeCount | move | noLegalMove | error
+ * Incoming:  analyze | commit | addNextPiece | reset | pause | stop | status
+ * Outgoing:  debug | decisionWork | nodeCount | move | noLegalMove | error | status
  *
- * Unlike Cold Clear there is no incremental search tree: every `analyze` is one complete
- * decision, and `commit`/`addNextPiece` are accepted but have nothing to do. The bot object
- * still lives for the whole game because the switch/REN policy keeps its own counters.
+ * Two decision paths:
+ *
+ * - Untimed (`thinkTimeMs` absent or <= 0, or `background: false`): one complete blocking decision
+ *   at the node budget, the `combined-v2` behaviour. This is the offline path
+ *   (check_ren_worker.js, bench_parallel_wasm.js, bench_corpus_wasm.js); it is kept 100%
+ *   bit-identical and never starts background thinking.
+ * - Timed (`thinkTimeMs > 0` and `background !== false`, what the simulator sends): Cold
+ *   Clear-style time slicing plus *full* thinking ahead.
+ *     Normal: `v3_spec_begin_timed` (consumes and specializes the pre-rerooted `bg_next` tree of
+ *     this turn's position), the two `opp_forecast` helpers run in parallel, the search advances in
+ *     ~4 ms slices and finishes as soon as both halves are in and either the search is done or
+ *     `thinkTimeMs` passed with `min(N, 15000)` nodes.
+ *     Stack: `v3_stack_step_begin(use_bg=1)` (specializes the pre-searched `bg_stack` tree on the
+ *     new position), slices, and the exact plan tail. On a hit the search starts at 90k-120k nodes,
+ *     so it tops up to the FULL node budget in a few ms.
+ *     REN: ~0.4 ms, stays blocking.
+ *   After every timed decision in Normal/Done/Stack mode, background thinking (`startBackground`)
+ *   keeps expanding the *next* position's tree during the 250-800 ms piece-fall / line-clear
+ *   animation. It deliberately keeps running through `commit` and the line-clear delay and is only
+ *   stopped by `analyze`, `reset`, `pause` and `stop`.
  *
  * Multi-worker (Normal mode): the expensive `opp_forecast` that feeds the REN-start predictor is
  * computed by two helper workers while this worker runs the Normal search speculatively in
  * MessageChannel slices. The forecast is verified bit for bit (the RNG draws of sample 0 are
- * returned, and sample 1 is re-run if the speculative skip was wrong), so the move is identical to
- * a single-worker `analyze`. When nested workers are unavailable the same steps run synchronously
- * on this worker (still bit-identical, just not faster).
+ * returned, and sample 1 is re-run if the speculative skip was wrong), so the untimed move is
+ * identical to a single-worker `analyze`. When nested workers are unavailable the same steps run
+ * synchronously on this worker.
  */
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-10');
+importScripts('./ren-ai-wasm.js?v=ren-ai-11');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -26,16 +43,37 @@ const WORKER_DEFAULT_SEED = 0x5eed1234;
 const V3_DEFAULT_NODES = 120000;
 
 // Search expansions per MessageChannel slice (small enough to handle helper replies promptly).
+// One expansion installs a whole leaf's children (~30 nodes), so 512 steps is ~10k-15k nodes.
 const SPEC_CHUNK = 512;
+// Timed path: the slice size adapts to the host so one slice is ~4 ms (a fixed expansion count is
+// hugely machine-dependent: 256 expansions install ~10k-30k nodes, i.e. 4-60 ms).
+const TIMED_SPEC_CHUNK = 64;
+const TIMED_SPEC_MIN = 16;
+const TIMED_SPEC_MAX = 512;
+const TIMED_STACK_CHUNK = 64;
+// A timed decision keeps searching until the deadline AND at least this many nodes (Cold Clear's
+// `thinkTimeMs` alone would finish far too shallow on a cold root; the pre-searched tree usually
+// makes this already true on the first slice).
+const NORMAL_MIN_NODES = 15000;
+const STACK_MIN_NODES = 20000;
 // A helper that has not answered by then no longer blocks the decision: compute the sample locally.
 const SPEC_WATCHDOG_MS = 5000;
 // Give up on the helper workers when they are not ready shortly after boot.
 const SUB_READY_TIMEOUT_MS = 4000;
 
+// Background thinking between moves (Cold Clear uses 8 ms slices; ~14 ms keeps preemption <=15 ms
+// while giving ~78% duty cycle under browser 4 ms timer clamping so 250 ms reaches full 120k nodes).
+const BG_STEP = 128;
+const BG_SLICE_MS = 14;
+
 let bridge = null;
 let bot = 0;
 let botNodes = 0;
 let botSeed = 0;
+
+// background-thinking loop (= cold-clear-wasm-worker.js: stopBackground/startBackground)
+let backgroundTimer = null;
+let backgroundToken = 0;
 
 // helper workers (2): [ { worker, ready, busy, dead } ] or null
 let subs = null;
@@ -105,7 +143,7 @@ function yieldNow(fn) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-10';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-11';
         const make = () => {
             const worker = new Worker('./ren-ai-subworker.js' + qs);
             return { worker, ready: false, busy: false, dead: false };
@@ -191,6 +229,7 @@ function ensureBot(data) {
     const nodes = nodesFor(data);
     const seed = seedFor(data);
     if (bot && nodes === botNodes && seed === botSeed) return false;
+    stopBackground();
     if (bot) bridge.destroy(bot);
     bot = bridge.create(nodes, seed);
     botNodes = nodes;
@@ -198,14 +237,73 @@ function ensureBot(data) {
     return true;
 }
 
-/** Drop the in-flight request and the pending speculative search (reset/pause/stop). */
+/** Drop the in-flight request and the pending speculative / stepped search (reset/pause/stop). */
 function abortActive() {
+    stopBackground();
     if (active) {
         active.aborted = true;
-        if (bot && bridge.supported()) bridge.specCancel(bot);
+        if (bot) {
+            bridge.specCancel(bot);
+            bridge.stackStepCancel(bot);
+        }
         active = null;
     }
     requestSerial++;
+}
+
+// --- background thinking ---------------------------------------------------
+
+function postNodeCount(count) {
+    self.postMessage({ type: 'nodeCount', count: count >>> 0, template: null, shift: 0 });
+}
+
+/** Cancel the between-move thinking loop and invalidate its token. */
+function stopBackground() {
+    backgroundToken++;
+    if (backgroundTimer !== null) {
+        clearTimeout(backgroundTimer);
+        backgroundTimer = null;
+    }
+}
+
+/**
+ * Cold Clear-style thinking ahead: while the simulator runs the piece-fall / line-clear animation
+ * after our reply, expand the pre-searched tree of the position the game will hand us next, up to
+ * `botNodes`, in ~14 ms slices (`v3_bg_step`). Works for BOTH Normal/Done and Stack mode. Only the
+ * tree is touched: the saved move and the bot's counters stay as they are, and the next decision
+ * specializes the tree on the real position.
+ *
+ * Uses `setTimeout(..., 0)` (not MessageChannel) so incoming cross-thread `analyze`/`reset`/`pause`
+ * messages are never starved behind same-thread port callbacks; `BG_SLICE_MS = 14` keeps preemption
+ * under ~15 ms while sustaining ~78% duty cycle in browsers (reaching 120k within a 250 ms gap).
+ */
+function startBackground(data) {
+    if (!bot || !bridge.timedSupported()) return;
+    if (data.background === false) return;
+    stopBackground();
+    const maxNodes = botNodes;
+    const token = ++backgroundToken;
+    const slice = () => {
+        backgroundTimer = setTimeout(() => {
+            backgroundTimer = null;
+            if (token !== backgroundToken || !bot) return;
+            if (active) return; // never race a decision
+            const mode = bridge.mode(bot);
+            if (mode !== 0 && mode !== 1 && mode !== 3) return; // only Normal/Done and Stack keep a reusable tree
+            const deadline = now() + BG_SLICE_MS;
+            let added = 0;
+            for (;;) {
+                const n = bridge.bgStep(bot, BG_STEP, maxNodes);
+                added += n;
+                if (n === 0) break;
+                if (now() >= deadline) break;
+                if (bridge.bgNodeCount(bot) >= maxNodes) break;
+            }
+            if (added > 0) postNodeCount(bridge.bgNodeCount(bot));
+            if (token === backgroundToken && added > 0 && bridge.bgNodeCount(bot) < maxNodes) slice();
+        }, 0);
+    };
+    slice();
 }
 
 // --- speculative decision --------------------------------------------------
@@ -219,12 +317,48 @@ function runSpecSync(job) {
 }
 
 /**
- * Run the speculative decision with the helper workers.
+ * Dispatch both `opp_forecast` halves for an in-flight speculative decision and wire the replies.
  *
  * sample 0 (skip 0) goes to sub0 and sample 1 (skip = guess) to sub1 immediately. When sample 0
  * reports a different draw count, sample 1 is re-run with the true skip and the stale speculative
- * reply is ignored. As soon as both halves are in, `specFinish` completes any remaining search
- * synchronously, so the result never depends on which worker finishes first.
+ * reply is ignored. `canFinish()` decides when the decision may be completed (the untimed path
+ * waits for the full search, the timed path also accepts a spent time budget); `finish` is called
+ * the moment that is true and both halves are in.
+ */
+function wireForecast(job, sb, canFinish, finish) {
+    job.onOfc = message => {
+        if (message.smp === 0) {
+            if (job.s0) return;
+            job.s0 = { sent: message.sent, draws: message.draws };
+            if (message.draws !== sb.guessDraws) {
+                // the speculative sample 1 used the wrong RNG position: re-run it exactly
+                job.wantGen += 1;
+                job.s1 = null;
+                const target = idleSub() || (subs && subs[0]);
+                if (!dispatchOfc(job, target, 1, message.draws, job.wantGen)) job.subFailed = true;
+            }
+        } else if (message.gen === job.wantGen) {
+            job.s1 = { sent: message.sent, draws: message.draws };
+        }
+        if (job.s0 && job.s1) {
+            job.bothReady = true;
+            if (canFinish()) finish();
+        }
+    };
+
+    job.onWake = () => {
+        if ((job.bothReady || job.subFailed) && canFinish()) finish();
+    };
+
+    // dispatch both halves before the first slice
+    job.wantGen = 0;
+    if (!dispatchOfc(job, subs && subs[0], 0, 0, 0)) job.subFailed = true;
+    if (!job.subFailed) dispatchOfc(job, subs && subs[1], 1, sb.guessDraws, 0);
+}
+
+/**
+ * Run the untimed speculative decision with the helper workers (combined-v2 path, bit-identical).
+ * Every step is synchronous with `v3_analyze`: the same search to the same node budget.
  */
 function runSpec(job) {
     return new Promise((resolve, reject) => {
@@ -241,30 +375,6 @@ function runSpec(job) {
             settled = true;
             if (job.watchdog) clearTimeout(job.watchdog);
             reject(error);
-        };
-
-        job.onOfc = message => {
-            if (message.smp === 0) {
-                if (job.s0) return;
-                job.s0 = { sent: message.sent, draws: message.draws };
-                if (message.draws !== sb.guessDraws) {
-                    // the speculative sample 1 used the wrong RNG position: re-run it exactly
-                    job.wantGen += 1;
-                    job.s1 = null;
-                    const target = idleSub() || (subs && subs[0]);
-                    if (!dispatchOfc(job, target, 1, message.draws, job.wantGen)) job.subFailed = true;
-                }
-            } else if (message.gen === job.wantGen) {
-                job.s1 = { sent: message.sent, draws: message.draws };
-            }
-            if (job.s0 && job.s1) {
-                job.bothReady = true;
-                if (job.searchDone && !settled) finish();
-            }
-        };
-
-        job.onWake = () => {
-            if (job.searchDone && (job.bothReady || job.subFailed) && !settled) finish();
         };
 
         const finish = () => {
@@ -307,20 +417,203 @@ function runSpec(job) {
             finish();
         }, SPEC_WATCHDOG_MS);
 
-        // dispatch both halves before the first slice
-        job.wantGen = 0;
-        if (!dispatchOfc(job, subs && subs[0], 0, 0, 0)) job.subFailed = true;
-        if (!job.subFailed) dispatchOfc(job, subs && subs[1], 1, sb.guessDraws, 0);
-        if (job.skipSpecSteps) {
-            // Opening empty board: predictor almost always switches straight to Stack (discarding
-            // any speculative Normal search). Wait event-driven for the two parallel forecast halves
-            // without contending for CPU; specFinish still completes Normal synchronously if needed
-            // (100% bit-identical).
+        wireForecast(job, sb, () => job.searchDone, finish);
+        step();
+    });
+}
+
+/**
+ * Timed Normal decision (`thinkTimeMs > 0`): the two forecast halves run on the helpers while the
+ * search advances in slices. `specBeginTimed` first specializes the pre-rerooted background tree of
+ * this turn's position, so on a hit the search starts at 90k-115k nodes and reaches the full node
+ * budget within a few milliseconds. It finishes as soon as both halves are in AND either the
+ * search is complete or the deadline has passed with `min(botNodes, 15000)` nodes searched.
+ */
+function runTimedNormal(data, job) {
+    return new Promise((resolve, reject) => {
+        let sb = null;
+        const tBegin0 = now();
+        job.timing.preNodes = bridge.bgNodeCount(bot);
+        try {
+            sb = bridge.specBeginTimed(bot, data);
+        } catch (error) {
+            return reject(error);
+        }
+        job.timing.beginMs = now() - tBegin0;
+        if (!sb) {
+            // not a speculatable Normal decision (forced stack start, ...): the blocking path is
+            // the only exact one, so this single decision pays the full budget
+            try { return resolve(bridge.analyze(bot, data)); } catch (error) { return reject(error); }
+        }
+        job.sb = sb;
+        job.speculated = 1;
+        job.bgHit = bridge.bgHitLast(bot) === 1;
+        job.minNodes = Math.min(botNodes, NORMAL_MIN_NODES);
+        const useHelpers = Boolean(subsReady && subs && !subs.some(s => s.dead));
+        job.usedSubs = useHelpers;
+
+        let settled = false;
+        const settle = move => {
+            if (settled) return;
+            settled = true;
+            if (job.watchdog) clearTimeout(job.watchdog);
+            resolve(move);
+        };
+        const fail = error => {
+            if (settled) return;
+            settled = true;
+            if (job.watchdog) clearTimeout(job.watchdog);
+            reject(error);
+        };
+
+        const finish = () => {
+            if (settled) return;
+            if (job.aborted) return settle(null);
+            try {
+                if (!job.s0 || !job.s1) {
+                    if (!job.s0) job.s0 = bridge.oppForecastSample(sb.bytes, 0, 0);
+                    if (!job.s1) job.s1 = bridge.oppForecastSample(sb.bytes, 1, job.s0.draws);
+                }
+                const ofc = bridge.oppForecastCombine(job.s0.sent, job.s1.sent);
+                const t0 = now();
+                const move = bridge.specFinishNow(bot, true, ofc);
+                job.timing.finishMs = now() - t0;
+                settle(move);
+            } catch (error) {
+                fail(error);
+            }
+        };
+
+        // the time budget is spent once the deadline passed with the minimum node count searched
+        const budgetUsed = () => now() - job.startedAt >= job.thinkMs && bridge.specNodes(bot) >= job.minNodes;
+        const canFinish = () => job.searchDone || budgetUsed();
+
+        if (useHelpers) {
+            job.watchdog = setTimeout(() => {
+                job.subFailed = true;
+                finish();
+            }, SPEC_WATCHDOG_MS);
+            wireForecast(job, sb, canFinish, finish);
+        } else {
+            // single-worker host: the forecast first (it is the serial part of a 3-worker
+            // decision), then the search fills what is left of the time slice
+            try {
+                job.s0 = bridge.oppForecastSample(sb.bytes, 0, 0);
+                job.s1 = bridge.oppForecastSample(sb.bytes, 1, job.s0.draws);
+            } catch (error) {
+                return fail(error);
+            }
+            job.bothReady = true;
+        }
+
+        if (isEmptyBoard(data.board)) {
+            // Opening empty board: the predictor almost always switches straight to Stack
+            // (discarding any speculative Normal search). Wait event-driven for the two parallel
+            // forecast halves without wasting CPU on a search that will be dropped; the finish
+            // still completes Normal synchronously if the trigger does not fire.
             job.searchDone = true;
             if (job.bothReady || job.subFailed) finish();
-        } else {
-            step();
+            return;
         }
+
+        // One slice is sized so it takes ~4 ms on this host: 256 expansions install thousands of
+        // nodes at once, which would blow a 50 ms budget by 10-60 ms on a slow machine.
+        let chunk = TIMED_SPEC_CHUNK;
+        const step = () => {
+            if (settled) return;
+            if (job.aborted) return settle(null);
+            if ((job.bothReady || job.subFailed) && canFinish()) return finish();
+            // No more searching: either the search is complete (wait event-driven for the helper
+            // replies, onOfc / onWake / the watchdog finish it) or the budget is spent (pause and
+            // let the helpers have the CPU; their reply finishes the decision).
+            if (job.searchDone || budgetUsed()) return;
+            const t0 = now();
+            let more = false;
+            try {
+                more = bridge.specStep(bot, chunk);
+            } catch (error) {
+                return fail(error);
+            }
+            const dt = now() - t0;
+            if (dt < 2 && chunk < TIMED_SPEC_MAX) chunk = Math.min(TIMED_SPEC_MAX, chunk * 2);
+            else if (dt > 8 && chunk > TIMED_SPEC_MIN) chunk = Math.max(TIMED_SPEC_MIN, chunk >> 1);
+            if (!more) job.searchDone = true;
+            // re-check with the new node count / elapsed time: the slice may have spent the budget
+            if ((job.bothReady || job.subFailed) && canFinish()) return finish();
+            if (!job.searchDone && !budgetUsed()) return yieldNow(step);
+            // If the search is complete but the helpers are still out, wait event-driven for
+            // onOfc / onWake / the watchdog (they call `canFinish` and finish the decision).
+        };
+        step();
+    });
+}
+
+/**
+ * Timed Stack decision: the stepped plan search (`v3_stack_step_begin(use_bg=1)/step/finish`).
+ * `use_bg=1` consumes the pre-searched Stack tree (the position after the previous move, with the
+ * plan shifted by one lock) and specializes it on this position, so a hit starts at 90k-120k
+ * nodes. It stops at `thinkTimeMs` once `min(botNodes, 20000)` nodes are searched, and otherwise
+ * runs to the full node budget. The finish runs the exact stack tail (abort model, plan fire ->
+ * REN, strict stop).
+ */
+function runTimedStack(data, job) {
+    return new Promise((resolve, reject) => {
+        let began = false;
+        const tBegin0 = now();
+        job.timing.preNodes = bridge.bgNodeCount(bot);
+        try {
+            began = bridge.stackStepBegin(bot, data, true);
+        } catch (error) {
+            return reject(error);
+        }
+        job.timing.beginMs = now() - tBegin0;
+        if (!began) {
+            // an early Stack exit (broken stack, V3_SABORT, piece cap): the blocking path handles it
+            try { return resolve(bridge.analyze(bot, data)); } catch (error) { return reject(error); }
+        }
+        job.bgHit = bridge.bgHitLast(bot) === 1;
+        job.minNodes = Math.min(botNodes, STACK_MIN_NODES);
+        let settled = false;
+        const settle = move => { if (settled) return; settled = true; resolve(move); };
+        const fail = error => { if (settled) return; settled = true; reject(error); };
+        const finish = () => {
+            if (settled) return;
+            if (job.aborted) {
+                bridge.stackStepCancel(bot);
+                return settle(null);
+            }
+            try {
+                const t0 = now();
+                const move = bridge.stackStepFinish(bot, false);
+                job.timing.finishMs = now() - t0;
+                settle(move);
+            } catch (error) {
+                fail(error);
+            }
+        };
+        // the slice adapts to the host like the Normal path (target ~4 ms per slice)
+        let chunk = TIMED_STACK_CHUNK;
+        const step = () => {
+            if (settled) return;
+            if (job.aborted) {
+                bridge.stackStepCancel(bot);
+                return settle(null);
+            }
+            const t0 = now();
+            let more = false;
+            try {
+                more = bridge.stackStep(bot, chunk);
+            } catch (error) {
+                return fail(error);
+            }
+            const dt = now() - t0;
+            if (dt < 2 && chunk < TIMED_SPEC_MAX) chunk = Math.min(TIMED_SPEC_MAX, chunk * 2);
+            else if (dt > 8 && chunk > TIMED_SPEC_MIN) chunk = Math.max(TIMED_SPEC_MIN, chunk >> 1);
+            if (!more) return finish();
+            if (now() - job.startedAt >= job.thinkMs && bridge.stackStepNodes(bot) >= job.minNodes) return finish();
+            yieldNow(step);
+        };
+        step();
     });
 }
 
@@ -329,36 +622,41 @@ function runSpec(job) {
 function postOutputs(data, reset, move, job) {
     const elapsed = now() - job.startedAt;
     const modeName = ['normal', 'STACK', 'REN', 'normal (after REN)'][bridge.mode(bot)] || '?';
+    const nodes = move && move.nodes ? move.nodes : bridge.nodeCount(bot);
     self.postMessage({
         type: 'debug',
         message: `${reset ? 'Tree RESET' : 'Tree REUSED'} (v3 REN AI); node budget=${botNodes}; mode=${modeName}` +
+            (job.timed ? `; timed ${job.thinkMs.toFixed(1)} ms, searched=${nodes} nodes${job.bgHit ? ' (background hit)' : ''}` : '') +
             (job.speculated ? `; forecast=${job.speculated} (${job.usedSubs ? '2 helpers' : 'local'}), think=${elapsed.toFixed(1)} ms` : '')
     });
     self.postMessage({
         type: 'decisionWork',
-        nodesAdded: botNodes,
+        nodesAdded: nodes,
         absoluteLimit: botNodes,
         budget: Math.max(1, Math.floor(Number(data.nodeLimit) || 1))
     });
     self.postMessage({ type: 'nodeCount', count: bridge.nodeCount(bot), template: null, shift: 0 });
-    // `mode` and `forecast` are extra fields (the simulator ignores them; diagnostics use them).
+    // `mode`, `forecast` and `timed` are extra fields (the simulator ignores them; diagnostics use them).
     const mode = bridge.mode(bot);
     const forecast = job.speculated ? (job.usedSubs ? 'helpers' : 'local') : null;
+    const timed = job.timed ? { thinkMs: job.thinkMs, nodes, bgHit: Boolean(job.bgHit), ...job.timing, totalMs: elapsed } : null;
     if (!move) {
         self.postMessage({
             type: 'noLegalMove',
             requestId: data.requestId ?? null,
             mode,
             forecast,
+            timed,
             reason: 'no-legal-placement'
         });
         return;
     }
-    self.postMessage({ type: 'move', requestId: data.requestId ?? null, mode, forecast, ...move });
+    self.postMessage({ type: 'move', requestId: data.requestId ?? null, mode, forecast, timed, ...move });
 }
 
 async function postAnalysis(data) {
     // a second analyze before this one finished replaces it (the simulator sends one at a time)
+    stopBackground();
     abortActive();
     const reset = ensureBot(data);
     const job = {
@@ -375,22 +673,48 @@ async function postAnalysis(data) {
         speculated: 0,
         usedSubs: false,
         watchdog: null,
-        onOfc: null
+        onOfc: null,
+        onWake: null,
+        timed: false,
+        thinkMs: 0,
+        minNodes: 0,
+        bgHit: false,
+        timing: { beginMs: 0, finishMs: 0, preNodes: 0 },
+        bg: data.background !== false
     };
     active = job;
     let move = null;
     try {
-        // Speculation is only worthwhile when helper workers are ready AND we are in Normal mode.
-        const useHelpers = Boolean(subsReady && subs && !subs.some(s => s.dead));
-        const maySpeculate = useHelpers && bridge.supported() && bridge.mode(bot) === 0;
-        job.sb = maySpeculate ? bridge.specBegin(bot, data) : null;
-        if (job.sb) {
-            job.speculated = 1;
-            job.usedSubs = true;
-            job.skipSpecSteps = isEmptyBoard(data.board);
-            move = await runSpec(job);
+        const thinkMs = Number(data.thinkTimeMs);
+        // `background: false` explicitly asks for the blocking reference path: no time slicing and
+        // no thinking ahead. The recorded simulator snapshots carry thinkTimeMs=180 with
+        // background:false, and the offline checks must stay 100% bit-identical, so this gate is
+        // what separates "played at simulator pacing" from "the combined-v2 blocking decision".
+        const timed = Number.isFinite(thinkMs) && thinkMs > 0 &&
+            data.background !== false && bridge.timedSupported();
+        job.timed = timed;
+        job.thinkMs = timed ? thinkMs : 0;
+        const mode = bridge.mode(bot);
+        if (!timed) {
+            // EXACT combined-v2 path: one blocking decision at the node budget, no background
+            const useHelpers = Boolean(subsReady && subs && !subs.some(s => s.dead));
+            const maySpeculate = useHelpers && bridge.supported() && mode === 0;
+            job.sb = maySpeculate ? bridge.specBegin(bot, data) : null;
+            if (job.sb) {
+                job.speculated = 1;
+                job.usedSubs = true;
+                job.skipSpecSteps = isEmptyBoard(data.board);
+                move = await runSpec(job);
+            } else {
+                // not a speculatable decision or helpers unavailable: single-worker analyze
+                move = bridge.analyze(bot, data);
+            }
+        } else if (mode === 0) {
+            move = await runTimedNormal(data, job);
+        } else if (mode === 1) {
+            move = await runTimedStack(data, job);
         } else {
-            // not a speculatable decision or helpers unavailable: run single-worker analyze directly
+            // REN executor: ~0.4 ms median, nothing to slice
             move = bridge.analyze(bot, data);
         }
     } finally {
@@ -399,6 +723,13 @@ async function postAnalysis(data) {
     }
     if (job.aborted) return;
     postOutputs(data, reset, move, job);
+    // Start thinking ahead while the simulator animates the piece. Only a timed decision leaves a
+    // pre-searchable position; an untimed (offline) decision must stay bit-identical, so it never
+    // starts the loop even when the caller did not say `background: false`.
+    if (job.timed && job.bg) {
+        const m = bridge.mode(bot);
+        if (m === 0 || m === 1 || m === 3) startBackground(data);
+    }
 }
 
 function handle(data) {
@@ -407,17 +738,23 @@ function handle(data) {
             self.postMessage({ type: 'error', message: String((error && error.stack) || error) });
         });
     } else if (data.type === 'commit') {
-        // No retained tree to re-root. The next analyze carries the authoritative position.
+        // IMPORTANT: `commit` does NOT stop the thinking ahead. The simulator commits the move and
+        // then spends the line-clear delay (500 ms) before the next analyze; that whole window is
+        // background search time. The background loop is only stopped by analyze/reset/pause/stop.
         if (bot) bridge.commit(bot);
     } else if (data.type === 'addNextPiece') {
-        // The next analyze snapshot already contains the full visible queue.
+        // The piece-fall animation reveals the next piece: specialize the pre-searched tree on the
+        // real next position immediately (a no-op when nothing is pre-searched).
         if (bot) bridge.addNextPiece(bot, data.piece);
     } else if (data.type === 'reset') {
         // The simulator sends `reset` on every garbage rise (invalidateAiSearch) as well as at
         // the start of a game; a new game also gets a brand-new Worker. Therefore this is a soft
-        // reset: keep the bot's mode/counters so a garbage rise does not abort a REN plan.
+        // reset: keep the bot's mode/counters so a garbage rise does not abort a REN plan, but
+        // drop any stale pre-search (the board changed under it).
         // `{ type: 'reset', hard: true }` is accepted as an explicit hard reset (test tooling).
+        stopBackground();
         abortActive();
+        if (bot) bridge.bgClear(bot);
         if (data.hard && bot) {
             bridge.destroy(bot);
             bot = 0;
@@ -425,6 +762,7 @@ function handle(data) {
             botSeed = 0;
         }
     } else if (data.type === 'pause' || data.type === 'stop') {
+        stopBackground();
         abortActive();
     } else if (data.type === 'status') {
         // diagnostics / benchmark: are the helper workers ready and is a decision in flight?
@@ -434,7 +772,11 @@ function handle(data) {
             subs: subs ? subs.length : 0,
             subsReady,
             bot: Boolean(bot),
-            nodes: botNodes
+            nodes: botNodes,
+            timed: bridge.timedSupported(),
+            background: backgroundTimer !== null,
+            bgNodes: bot ? bridge.bgNodeCount(bot) : 0,
+            busy: Boolean(active)
         });
     }
 }
