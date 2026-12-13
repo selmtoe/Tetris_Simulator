@@ -22,6 +22,10 @@ use v3::*;
 
 fn init() {
     v3::install_settings();
+    // corpus_120k.txt was recorded before V3_PRED_THR_RE existed (re-stacks used V3_PRED_THR = 2). The static
+    // replay needs the bot to follow the recorded game, so pin the setting it was recorded with; this file
+    // tests the think-ahead machinery, not the start policy.
+    v3core::cfg::set("V3_PRED_THR_RE", Some("2"));
 }
 
 // ---------------------------------------------------------------------------

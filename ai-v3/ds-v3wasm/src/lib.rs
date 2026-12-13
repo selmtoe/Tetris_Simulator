@@ -71,6 +71,9 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("V3_CAND_GAP", "0"),
     ("V3_CAND_MIN", "0"),
     ("V3_PRED_THR", "2"),
+    // re-stacking (any stack after the first of the game) needs a stronger start score: val A 400 seeds,
+    // REN-related deaths 5.5% -> 1.0% (runs/long1/STATUS.md P6d)
+    ("V3_PRED_THR_RE", "6"),
     ("V3_SEEDQ", "0"),
     // prefer a well that contains the latest garbage hole (1800 paired seeds: 101 vs 77 discordant wins)
     ("V3_WELLHOLE", "1"),

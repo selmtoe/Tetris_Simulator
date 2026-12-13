@@ -1,6 +1,6 @@
 # STATUS long1 (newest first)
 
-- 12:40 P3 result: a12 (a1+a2 rows) = no change on val A (0.4: -0.2 pt; 0: +0.5 pt, se 1.5-1.7). Production keeps a1 at 0.4.
+- 12:20 P3 result: a12 (a1+a2 rows) = no change on val A (0.4: -0.2 pt; 0: +0.5 pt, se 1.5-1.7). Production keeps a1 at 0.4.
   P2 redo started (P4a): paired start data, A = start now vs B = skip only this candidate (new Switch.skip_at),
   same redraw, cap 150 s, candidates thinned evenly over the whole game (V3_AF_EVEN), seeds 5_000_100+.
   Speed work (Neon + DeepSeek, reviews/neon-2026-12-13-speed): wave 1 integrated and deployed (2907910, same moves, ~1.8x).
@@ -42,3 +42,16 @@
   then P1a abort data (1500 seeds from 2_000_000, K=2, stride 2, <=8 moments/stack, DIV=1). Progress in
   `runs/long1/progress.log`. Next: analyse P0b with `runs/long1/bench.py p0-old.csv p0-plan.csv`; after P1a,
   death autopsy (dying games: rows where abort beats continue) and `train/abort_pred.py`.
+- 17:40 Speed wave 2 (Neon combined-v2 Tier-1, same moves) shipped: ffeeaa3 / 2e3a8c9 (ren-ai-10, v60, app-v32). Think-ahead w8 needs a win-rate gate: DeepSeek w9 built a deterministic node-budget emulation (V3_PACE="bg=N,fg=M", exe run/abortfork-w8w9pace-2e0a8d50231b.exe; unset = bit-identical). P5a (runs/long1/p5a.sh) waits for P4a to reach 4,000 rows, stops it, then runs 300 seeds 9,000,300+ at 120k: untimed vs paced bg100k/fg30k.
+- 19:45 P5a stopped by the user at 151 paired seeds (base 132W17L, paced 138W12L). Think-ahead shipped: fbb5c47 (source + V3_PACE) / 392a88a (simulator, ren-ai-11 / v61 / app-v33), live. P4a done at 4,036 rows; next: paired start-veto trainer.
+- 20:10 P4b paired start model (train/start_pair.py, 4,036 rows / 1,131 games): held-out R^2 -0.018, no veto threshold helps. By r1 score, start-minus-skip d: [0,1) -0.071, [1,1.5) -0.052, [1.5,2) -0.014, [2,3) -0.003, [3,4) +0.060, [4,6) +0.099 -> r1 at thr 2 already sits at the break-even point; no start-veto shipped. Roadmap step 2 closed with 'current start rule is right'.
+- 22:10 User goal: REN-related deaths -> ~0 (and re-stacking is very weak). bench.py now reports 'REN-related deaths' = lost in stack/REN or in normal mode <=20 s after a REN end. Base a1 0.4: val A 5.5% (22/400), 120k p5-base 7.7% (23/300). P6a (pred thr 99/4/3) and P6b (RESTARTS=0; no RETRIG) running on val A; judge them by this metric first.
+- 23:20 P6a (val A, a1 0.4): base thr2 352-37-11 (REN-rel 5.5%); thr3 344-34-22 (5.2%, dwin -0.6 se 1.7); thr4 300-37-63 (4.0%, dwin -6.5); never stack (99) 59-39-302 (0%, 39 losses!). Losses are about the same with no REN at all: the normal bot alone loses ~10% to this opponent and draws 75%. Paired loss overlap with base is tiny (2-11 seeds), losses are trajectory noise. So 'REN-related' deaths are mostly not extra deaths. P6b (no restarts / one stack) running.
+- 00:05 P6b: RESTARTS=0 351-39-10 (REN-rel 5.8%, no change); one stack per game (no RETRIG) 218-23-159 (REN-rel 0.8%, losses 23 vs 37, wins -15 pt). User: just reduce REN-related deaths. Old arms: a1 thr0 3.5%, a12 thr0 4.2%, s1 veto 3.05 4.0% (wins equal). P6c: cooldown V3_TRIG_GAP 30/60/15 pieces after a REN end.
+- 03:05 P6c cooldown V3_TRIG_GAP 15/30/60: REN-rel 4.8/5.2/4.5% (noise level; wins +2.2/+0.1/+0.5). REN-related deaths are mostly normal-mode deaths 3-15 s after a 9-13 REN in games with 2+ starts (later stacks). P6d: V3_PRED_THR_RE (start threshold for stacks after the first; commit 38b7ee8) 99/6/4.
+
+## P6d (2026-12-14) V3_PRED_THR_RE on val A (a1 0.4)
+- base 352-37-11, REN-related 5.5%
+- re99 218-25-157, 0.8% (dwin -15.2) / re6 237-27-136, 1.0% (-13.1) / re4 301-36-63, 3.8% (-6.2)
+- Later stacks carry most REN-related deaths but also most wins (no-restack games end as draws).
+- P6e running: re4+ab0, re3+ab0, ab0+gap15, re3.
