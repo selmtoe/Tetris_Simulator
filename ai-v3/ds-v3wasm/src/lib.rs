@@ -510,6 +510,27 @@ pub struct V3Bot {
     pub nodes: u32,
     last_nodes: u32,
     decisions: u32,
+    /// Started-but-not-finished speculative decision (`v3_spec_begin`). Nothing in the bot
+    /// (`seen`, `window`, `decisions`) is touched until `v3_spec_finish`, so `v3_spec_cancel`
+    /// leaves it 100% untouched.
+    pending: Option<PendingSpec>,
+}
+
+struct PendingSpec {
+    snap: Snapshot,
+    seen: Vec<Piece>,
+    window: Vec<Piece>,
+    effective_now: u32,
+    spec: v3core::ccsearch::NormalSpec,
+}
+
+/// The one `now` value `V3Bot::analyze` uses (the snapshot's `now`, or the decision count x 250 ms).
+fn effective_now(decisions: u32, snap_now: u32) -> u32 {
+    if snap_now > 0 {
+        snap_now
+    } else {
+        decisions.saturating_mul(250)
+    }
 }
 
 fn empty_player() -> PlayerState {
@@ -617,6 +638,7 @@ impl V3Bot {
             nodes,
             last_nodes: 0,
             decisions: 0,
+            pending: None,
         }
     }
 
@@ -633,11 +655,7 @@ impl V3Bot {
     pub fn analyze(&mut self, snap: &Snapshot) -> Option<SimMove> {
         let _current = snap.me.current?;
         self.update_seen(&snap.me);
-        let now = if snap.now > 0 {
-            snap.now
-        } else {
-            self.decisions.saturating_mul(250)
-        };
+        let now = effective_now(self.decisions, snap.now);
         self.decisions = self.decisions.saturating_add(1);
         let (me, opp) = view_for(snap, &self.seen);
         let mv = self.bot.choose(&View {
@@ -664,6 +682,7 @@ impl V3Bot {
         self.window.clear();
         self.last_nodes = 0;
         self.decisions = 0;
+        self.pending = None;
     }
 
     pub fn seed_game(&mut self, seed: u64) {
@@ -808,6 +827,206 @@ pub unsafe extern "C" fn v3_analyze(
         }
         None => 0,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Speculative multi-worker ABI
+//
+// The main worker starts a Normal decision speculatively (`v3_spec_begin`), runs it in slices
+// (`v3_spec_step`) while helper workers compute the two `opp_forecast` samples
+// (`v3_opp_forecast_sample`), then commits it with the precomputed forecast (`v3_spec_finish`).
+// The result is bit-identical to `v3_analyze` because the forecast value and the Normal search are
+// the same ones `v3_analyze` would compute; only the scheduling and the worker differ.
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpecInfo {
+    /// `View::now` the decision uses (snapshot `now`, or `decisions * 250` when it is 0).
+    pub effective_now: u32,
+    /// Expected number of RNG draws of forecast sample 0 (see `opp_forecast_guess_draws`).
+    pub guess_draws: u32,
+}
+
+fn fill_move(out: &mut V3Move, m: &SimMove, nodes: u32) {
+    out.status = 1;
+    out.piece = m.piece.to_char() as u8;
+    out.hold = m.hold as u8;
+    out.rotation = m.rotation;
+    out.tspin = m.tspin;
+    out.x = m.x;
+    out.y = m.y;
+    out.nodes = nodes;
+    out.depth = 0;
+    out.input_count = m.input_count;
+}
+
+/// Start a speculative Normal decision. Returns 1 when `out_info` was written and the decision is
+/// pending in the bot, 0 when the caller should use `v3_analyze` instead. Mutates nothing the game
+/// can observe (`seen`/`window`/`decisions` are only committed by `v3_spec_finish`).
+#[no_mangle]
+pub unsafe extern "C" fn v3_spec_begin(
+    bot: *mut V3Bot,
+    snapshot: *const u8,
+    snapshot_len: u32,
+    out_info: *mut SpecInfo,
+) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    let bytes = if snapshot.is_null() || snapshot_len == 0 {
+        return 0;
+    } else {
+        slice::from_raw_parts(snapshot, snapshot_len as usize)
+    };
+    let Some(snap) = decode_snapshot(bytes) else {
+        return 0;
+    };
+    if snap.me.current.is_none() {
+        return 0;
+    }
+    let bot = &mut *bot;
+    // the candidate history `analyze` would build, held aside so a cancel is a no-op
+    let mut seen = bot.seen.clone();
+    let mut window = bot.window.clone();
+    advance_history(&mut seen, &mut window, &snap.me);
+    let now = effective_now(bot.decisions, snap.now);
+    let (me, opp) = view_for(&snap, &seen);
+    let view = View { me: &me, opp: &opp, now };
+    let Some(spec) = bot.bot.spec_normal_begin(&view) else {
+        return 0;
+    };
+    let guess_draws = bench::switch::opp_forecast_guess_draws(&view, 15);
+    bot.pending = Some(PendingSpec {
+        snap,
+        seen,
+        window,
+        effective_now: now,
+        spec,
+    });
+    if !out_info.is_null() {
+        *out_info = SpecInfo {
+            effective_now: now,
+            guess_draws,
+        };
+    }
+    1
+}
+
+/// Run up to `max_steps` search expansions of the pending speculative decision.
+/// Returns 1 while work remains, 0 when the search is complete (or nothing is pending).
+#[no_mangle]
+pub unsafe extern "C" fn v3_spec_step(bot: *mut V3Bot, max_steps: u32) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    let bot = &mut *bot;
+    match bot.pending.as_mut() {
+        Some(p) => {
+            if v3core::ccsearch::CcStyleBot::spec_step(&mut p.spec, max_steps) {
+                1
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+/// Finish the pending speculative decision with the forecast computed by the helper workers
+/// (`has_ofc != 0`) or without one. Commits the same state changes as `v3_analyze`.
+/// Returns 1 = move written, 0 = no legal placement, 2 = no pending decision / bad args.
+#[no_mangle]
+pub unsafe extern "C" fn v3_spec_finish(
+    bot: *mut V3Bot,
+    has_ofc: u32,
+    ofc: f32,
+    out: *mut V3Move,
+) -> u32 {
+    if bot.is_null() || out.is_null() {
+        return 2;
+    }
+    let bot = &mut *bot;
+    let out = &mut *out;
+    *out = V3Move::default();
+    let Some(p) = bot.pending.take() else {
+        return 2;
+    };
+    if p.snap.me.current.is_none() {
+        return 0;
+    }
+    bot.seen = p.seen;
+    bot.window = p.window;
+    bot.decisions = bot.decisions.saturating_add(1);
+    let (me, opp) = view_for(&p.snap, &bot.seen);
+    let view = View { me: &me, opp: &opp, now: p.effective_now };
+    let ofc = if has_ofc != 0 { Some(ofc) } else { None };
+    match bot.bot.choose_with_ofc(&view, ofc, Some(p.spec)) {
+        Some(m) => {
+            bot.last_nodes = bot.nodes;
+            let sim = to_sim(&m, (m.inputs as u32).max(1));
+            fill_move(out, &sim, bot.last_nodes);
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Drop a pending speculative decision without changing any bot state.
+#[no_mangle]
+pub unsafe extern "C" fn v3_spec_cancel(bot: *mut V3Bot) {
+    if !bot.is_null() {
+        (*bot).pending = None;
+    }
+}
+
+/// One `opp_forecast(v, 15, 2, now ^ 0x0ff5)` sample, computed in isolation.
+///
+/// The snapshot's `now` field must be the decision's effective `now` (the main worker patches it
+/// from `v3_spec_begin`'s `SpecInfo.effective_now`), so the sample seed matches `v3_analyze`.
+/// `skip_rng` pre-consumes that many RNG draws from the shared forecast RNG. Writes the number of
+/// draws this sample made to `out_draws` and returns its `sent` value.
+#[no_mangle]
+pub unsafe extern "C" fn v3_opp_forecast_sample(
+    snapshot: *const u8,
+    snapshot_len: u32,
+    smp: u32,
+    skip_rng: u32,
+    out_draws: *mut u32,
+) -> u32 {
+    install_settings();
+    if !out_draws.is_null() {
+        *out_draws = 0;
+    }
+    let bytes = if snapshot.is_null() || snapshot_len == 0 {
+        return 0;
+    } else {
+        slice::from_raw_parts(snapshot, snapshot_len as usize)
+    };
+    let Some(snap) = decode_snapshot(bytes) else {
+        return 0;
+    };
+    let seen = initial_seen(&snap.me);
+    let (me, opp) = view_for(&snap, &seen);
+    let view = View { me: &me, opp: &opp, now: snap.now };
+    let (sent, draws) = bench::switch::opp_forecast_sample_at(
+        &view,
+        15,
+        snap.now as u64 ^ 0x0ff5,
+        smp as usize,
+        skip_rng,
+    );
+    if !out_draws.is_null() {
+        *out_draws = draws;
+    }
+    sent
+}
+
+/// Exact `0.5 * (sent0 + sent1)` of `opp_forecast(v, 15, 2, ...)`, as an `f32`
+/// (used by the helpers so the main worker never rounds in JS).
+#[no_mangle]
+pub extern "C" fn v3_opp_forecast_combine(sent0: u32, sent1: u32) -> f32 {
+    bench::switch::opp_forecast_pair(sent0, sent1)
 }
 
 #[cfg(test)]

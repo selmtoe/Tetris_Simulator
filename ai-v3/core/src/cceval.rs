@@ -1,6 +1,6 @@
-//! "Standard"-style evaluator written from the prose specification (ds-ccsearch-spec/SPEC.md §8).
+//! "Standard"-style evaluator written from the prose specification (ds-ccsearch-spec/SPEC.md ﾂｧ8).
 //! No source code was copied. Returns (static value, reward value, attack or -1).
-use crate::board::{Board, FULL};
+use crate::board::Board;
 use crate::piece::{Piece, Spin};
 
 #[derive(Clone, Debug)]
@@ -129,43 +129,364 @@ impl Default for StdW {
 
 pub const COMBO_TABLE: [i32; 12] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5];
 
-/// Same as `Board::occupied`: walls and floor are occupied, rows >= 40 empty.
-#[inline(always)] fn occ(b: &Board, x: i32, y: i32) -> bool {
-    if (y as u32) < 40 && (x as u32) < 10 { return b.rows[y as usize] >> x & 1 == 1; }
-    b.occupied(x, y)
+/// Column bitboards `col[x]` (bit y = cell (x, y)) with the wall/floor trick: `colext[x + 1]`
+/// has bit `y + 4` set iff cell (x, y) is occupied, for every x in -1..=10 and y in -4..=59.
+/// `colext[0]` and `colext[11]` are all-ones (walls and floor).
+#[inline]
+fn colext(col: &[u64; 10]) -> [u64; 12] {
+    let mut ce = [u64::MAX; 12];
+    for x in 0..10 { ce[x + 1] = (col[x] << 4) | 0xF; }
+    ce
 }
-#[inline(always)] fn emp(b: &Board, x: i32, y: i32) -> bool { !occ(b, x, y) }
 
-/// Column `j` (0..5) of a 5-bit index spread to bit 6*j: per-column 6-bit counters.
-const fn spread_tbl(shift: u32) -> [u64; 32] {
-    let mut t = [0u64; 32];
-    let mut i = 0;
-    while i < 32 {
-        let mut j = 0;
-        while j < 5 { if i >> j & 1 == 1 { t[i] |= 1u64 << (6 * (j + shift)); } j += 1; }
-        i += 1;
+/// Occupied test through `colext` (same as `Board::occupied`, including walls and floor).
+#[inline(always)]
+fn ebit(ce: &[u64; 12], x: i32, y: i32) -> bool {
+    if x < -1 || x > 10 || y < -4 { return true; }
+    if y >= 60 { return false; }
+    ce[(x + 1) as usize] >> ((y + 4) as u32) & 1 == 1
+}
+
+#[inline(always)]
+fn fits_ce(ce: &[u64; 12], p: Piece, rot: u8, x: i32, y: i32) -> bool {
+    for &(dx, dy) in crate::piece::CELLS.get(p, rot) {
+        if ebit(ce, x + dx as i32, y + dy as i32) { return false; }
+    }
+    true
+}
+
+#[inline]
+fn drop_y_ce(ce: &[u64; 12], p: Piece, rot: u8, x: i32, mut y: i32) -> i32 {
+    while fits_ce(ce, p, rot, x, y - 1) { y -= 1; }
+    y
+}
+
+/// Column bits of column `x`, with x < 0 or x >= 10 treated as a wall (all occupied).
+#[inline(always)]
+fn cbits(col: &[u64; 10], x: i32) -> u64 {
+    if (x as u32) < 10 { col[x as usize] } else { u64::MAX }
+}
+
+/// T-slot detectors (spec §8.4.1), bitboard form. Every `occ`/`emp` chain of the original
+/// row-based detector becomes one shift-and-mask of the relevant column(s); the height guards
+/// are kept verbatim. Return (rot, x, y) of a T placement with centre (x, y).
+fn sky_left_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+    for c in 0..8usize {
+        let h1 = h[c];
+        if h[c + 1] < h1 && h[c + 2] >= h1 + 2 && (col[c + 2] >> (h1 - 1)) & 7 == 5 {
+            return Some((2, c as i32 + 1, h1));
+        }
+    }
+    None
+}
+fn sky_right_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+    for c in 0..8usize {
+        let h2 = h[c + 2];
+        if h[c + 1] < h2 && h[c] >= h2 + 2 && (col[c] >> (h2 - 1)) & 7 == 5 {
+            return Some((2, c as i32 + 1, h2));
+        }
+    }
+    None
+}
+fn tst_left_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+    for c in 0..8usize {
+        let h2 = h[c + 1];
+        // h2 >= 3: the original chain ends with emp(c+2, h2-3); below row 0 that is never empty
+        if h[c] <= h2 && h[c + 2] >= h2 + 2 && h2 >= 3 {
+            let two = (cbits(col, c as i32 - 1) >> h2) & 3;
+            if (two == 0 || two == 3)
+                && (col[c + 2] >> (h2 - 1)) & 7 == 4
+                && (col[c + 1] >> (h2 - 2)) & 1 == 0
+                && (col[c + 2] >> (h2 - 3)) & 3 == 0 {
+                return Some((3, c as i32 + 2, h2 - 2));
+            }
+        }
+    }
+    None
+}
+fn tst_right_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+    for c in 0..8usize {
+        let h1 = h[c + 1];
+        // h1 >= 3: the original chain ends with emp(c, h1-3)
+        if h[c + 2] <= h1 && h[c] >= h1 + 2 && h1 >= 3 {
+            let two = (cbits(col, c as i32 + 3) >> h1) & 3;
+            if (two == 0 || two == 3)
+                && (col[c] >> (h1 - 1)) & 7 == 4
+                && (col[c + 1] >> (h1 - 2)) & 1 == 0
+                && (col[c] >> (h1 - 3)) & 3 == 0 {
+                return Some((1, c as i32, h1 - 2));
+            }
+        }
+    }
+    None
+}
+fn fin_left_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+    for c in 0..7usize {
+        let h1 = h[c];
+        let h2 = h[c + 1];
+        // h2 >= 2: the original chain needs emp(c+3, h2-2), i.e. not below the floor
+        if h1 <= h2 + 1 && h[c + 2] >= h2 + 3 && h2 >= 2 {
+            let sh = h2 - 2;
+            if (col[c + 2] >> sh) & 0x1F == 0b10001
+                && (col[c + 3] >> sh) & 0x1F == 0b10000
+                && (cbits(col, c as i32 + 4) >> sh) & 0b101 == 0b101 {
+                return Some((3, c as i32 + 3, h2 - 1));
+            }
+        }
+    }
+    None
+}
+fn fin_right_c(col: &[u64; 10], h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+    for c in 0..7usize {
+        let h1 = h[c + 2];
+        let h2 = h[c + 3];
+        // h1 >= 2: the original chain needs emp(c, h1-2)
+        if h2 <= h1 + 1 && h[c] >= h1 + 3 && h1 >= 2 {
+            let sh = h1 - 2;
+            if (cbits(col, c as i32 - 1) >> sh) & 0b101 == 0b101
+                && (col[c] >> sh) & 0x1F == 0b10000
+                && (col[c + 1] >> sh) & 0x1F == 0b10001 {
+                return Some((1, c as i32, h1 - 1));
+            }
+        }
+    }
+    None
+}
+
+fn cave_c(ce: &[u64; 12], t: (u8, i32, i32)) -> Option<(u8, i32, i32)> {
+    let (r, x0, y0) = t;
+    let y = drop_y_ce(ce, Piece::T, r, x0, y0);
+    let x = x0;
+    match r {
+        1 => {
+            if !ebit(ce, x - 1, y) && ebit(ce, x - 1, y - 1) && ebit(ce, x + 1, y - 1) && ebit(ce, x - 1, y + 1) { return Some((2, x, y)); }
+            if !ebit(ce, x + 1, y - 1) && !ebit(ce, x + 2, y - 1) && !ebit(ce, x + 1, y - 2) && ebit(ce, x - 1, y) && ebit(ce, x + 2, y)
+                && ebit(ce, x, y - 2) && ebit(ce, x + 2, y - 2) { return Some((2, x + 1, y - 1)); }
+            None
+        }
+        3 => {
+            if !ebit(ce, x + 1, y) && ebit(ce, x + 1, y + 1) && ebit(ce, x + 1, y - 1) && ebit(ce, x - 1, y - 1) { return Some((2, x, y)); }
+            if !ebit(ce, x - 1, y - 1) && !ebit(ce, x - 2, y - 1) && !ebit(ce, x - 1, y - 2) && ebit(ce, x + 1, y) && ebit(ce, x - 2, y)
+                && ebit(ce, x - 2, y - 2) && ebit(ce, x, y - 2) { return Some((2, x - 1, y - 1)); }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_slot_c(col: &[u64; 10], h: &[i32; 10], ce: &[u64; 12]) -> Option<(u8, i32, i32)> {
+    if let Some(s) = sky_left_c(col, h) { return Some(s); }
+    if let Some(s) = sky_right_c(col, h) { return Some(s); }
+    if let Some(t) = tst_left_c(col, h).or_else(|| tst_right_c(col, h)) {
+        if let Some(c) = cave_c(ce, t) { return Some(c); }
+        let (r, x, y) = t;
+        let corners = [(-1, -1), (1, -1), (-1, 1), (1, 1)].iter().filter(|&&(dx, dy)| ebit(ce, x + dx, y + dy)).count();
+        let on_stack = crate::piece::CELLS.get(Piece::T, r).iter().any(|&(dx, dy)| ebit(ce, x + dx as i32, y + dy as i32 - 1));
+        if corners >= 3 && on_stack { return Some(t); }
+    }
+    if let Some(s) = fin_left_c(col, h) { return Some(s); }
+    fin_right_c(col, h)
+}
+
+/// Row-transition count of one 10-bit row (`((r | 1<<10) ^ ((r<<1) | 1)) & 0x7FF`).
+const ROW_TRANS: [u8; 1024] = build_row_trans();
+const fn build_row_trans() -> [u8; 1024] {
+    let mut t = [0u8; 1024];
+    let mut r = 0usize;
+    while r < 1024 {
+        t[r] = ((((r as u32) | (1 << 10)) ^ (((r as u32) << 1) | 1)) & 0x7FF).count_ones() as u8;
+        r += 1;
     }
     t
 }
-const SPREAD_LO: [u64; 32] = spread_tbl(0);
-const SPREAD_HI: [u64; 32] = spread_tbl(5);
 
-/// Column heights (same as `Board::heights`) when every row >= `top` is empty in columns 0..9.
-/// h[x] = number of rows y < top whose cumulative OR from the top has bit x.
-#[inline]
-fn heights_top(b: &Board, top: i32) -> [i32; 10] {
-    let mut acc: u16 = 0;
-    let mut sum: u64 = 0;
-    let mut y = top.clamp(0, 40) as usize;
-    while y > 0 {
-        y -= 1;
-        acc |= b.rows[y] & FULL;
-        sum += SPREAD_LO[(acc & 31) as usize] | SPREAD_HI[(acc >> 5) as usize];
+/// `static_value` for a board whose rows at index >= max(`h0v`) are all empty, given its
+/// column heights `h0v` and column bitboards `col0` (bit y of `col0[x]` = cell (x, y)).
+/// `plan_out`: Stack mode fills the evaluated `plan_floor` so `ccsearch::plan_terms` can reuse it.
+pub fn static_value_cols(w: &StdW, b0: &Board, h0v: &[i32; 10], col0: &[u64; 10], b2b: bool, ts: u32,
+                         plan_out: Option<&mut crate::features::Plan>) -> i32 {
+    let mut v = 0;
+    let h0 = *h0v.iter().max().unwrap();
+    if b2b { v += w.back_to_back; }
+    v += w.top_quarter * (h0 - 15).max(0);
+    v += w.top_half * (h0 - 10).max(0);
+    // T-slot simulation. Only a clearing T-slot needs a board copy; when `ts == 0` the board is
+    // never touched and no colext is built.
+    struct Sim { b: Board, h: [i32; 10], col: [u64; 10], ce: [u64; 12] }
+    let mut sim: Option<Sim> = None;
+    if ts > 0 {
+        let ce0 = colext(col0);
+        for _ in 0..ts {
+            let (bb, hh, cc, ce): (&Board, &[i32; 10], &[u64; 10], &[u64; 12]) = match &sim {
+                Some(s) => (&s.b, &s.h, &s.col, &s.ce),
+                None => (b0, h0v, col0, &ce0),
+            };
+            let Some((r, x, y)) = find_slot_c(cc, hh, ce) else { break };
+            if !fits_ce(ce, Piece::T, r, x, y) { break; }
+            let mut c = *bb;
+            // solid stand-in garbage rows (search-time rise) are full already: do not count them as cleared
+            let solid = c.rows.iter().take_while(|&&r| r == crate::board::FULL).count() as u32;
+            let lines = c.place(Piece::T, r, x, y) - solid;
+            v += w.tslot[(lines as usize).min(3)];
+            if lines >= 2 {
+                let hm = c.height_max();
+                let (col, h) = crate::ccsearch::board_cols_heights(&c, hm);
+                let ce2 = colext(&col);
+                sim = Some(Sim { b: c, h, col, ce: ce2 });
+            } else { break; }
+        }
     }
-    let mut h = [0i32; 10];
-    for x in 0..10 { h[x] = (sum >> (6 * x) & 63) as i32; }
-    h
+    let (b, h, col): (&Board, &[i32; 10], &[u64; 10]) = match &sim {
+        Some(s) => (&s.b, &s.h, &s.col),
+        None => (b0, h0v, col0),
+    };
+    let hmax = *h.iter().max().unwrap();
+    v += w.height * hmax;
+    // well
+    let mut well = 0usize;
+    for x in 1..10 { if h[x] <= h[well] { well = x; } }
+    let depth;
+    if h[well] < 20 {
+        let mut other_and = u64::MAX;
+        for x in 0..10 { if x != well { other_and &= col[x]; } }
+        depth = (!(other_and >> h[well])).trailing_zeros().min((20 - h[well]) as u32) as i32;
+    } else { depth = 0; }
+    let depth = depth.min(w.max_well_depth);
+    v += w.well_depth * depth;
+    if depth != 0 { v += w.well_column[well]; }
+    // row transitions (rows at or above hmax have no cells in columns 0..9 and give 2 each)
+    if w.row_transitions != 0 {
+        let mut t = 2 * (40 - hmax);
+        for y in 0..hmax as usize { t += ROW_TRANS[(b.rows[y] & 0x3FF) as usize] as i32; }
+        v += w.row_transitions * t;
+    }
+    // bumpiness
+    {
+        let (mut bb, mut bs) = (-1i32, -1i32);
+        let mut prev = if well == 0 { 1 } else { 0 };
+        for i in 1..10 {
+            if i == well { continue; }
+            let d = (h[prev] - h[i]).abs();
+            bb += d; bs += d * d; prev = i;
+        }
+        v += w.bumpiness * bb.abs() + w.bumpiness_sq * bs.abs();
+    }
+    // cavities / overhangs / covered cells: only empty cells below the column surface count
+    {
+        let (mut cav, mut ovh) = (0i32, 0i32);
+        let (mut cov, mut cov2) = (0i32, 0i32);
+        for x in 0..10usize {
+            let hx = h[x];
+            if hx <= 0 { continue; }
+            let mut holes = !col[x] & ((1u64 << hx) - 1);
+            if holes == 0 { continue; }
+            while holes != 0 {
+                let y = holes.trailing_zeros() as i32;
+                holes &= holes - 1;
+                if y <= hx - 3 { let c = (hx - y - 1).min(6); cov += c; cov2 += c * c; }
+                if x > 1 && h[x - 1] <= y - 1 && h[x - 2] <= y { ovh += 1; continue; }
+                if x < 8 && h[x + 1] <= y - 1 && h[x + 2] <= y { ovh += 1; continue; }
+                cav += 1;
+            }
+        }
+        v += w.cavity_cells * cav + w.cavity_cells_sq * cav * cav + w.overhang_cells * ovh + w.overhang_cells_sq * ovh * ovh;
+        v += w.covered_cells * cov + w.covered_cells_sq * cov2;
+    }
+    // own stacking terms: all of them read the ORIGINAL board (b0 / h0v / col0), never the T-slot board
+    let need_plan = w.st_hf != 0 || w.st_seed3 != 0 || (w.st_floor && plan_out.is_some());
+    let p_opt: Option<crate::features::Plan> = if need_plan {
+        let fixed = if w.st_well >= 0 { Some(w.st_well as i32) } else { None };
+        Some(if w.st_floor {
+            crate::features::plan_floor_cols(b0, col0, h0, fixed)
+        } else {
+            crate::features::plan_fast_cols(b0, col0, h0)
+        })
+    } else { None };
+    if let Some(slot) = plan_out { if w.st_floor { if let Some(p) = p_opt { *slot = p; } } }
+    if w.st_hf != 0 || w.st_seed3 != 0 {
+        let p = p_opt.unwrap();
+        if p.hf >= 2 || w.st_floor {
+            v += w.st_hf * p.hf.min(if w.st_floor { 22 } else { 14 }) + w.st_intrude * p.intrude;
+            if w.st_floor {
+                // seed strength from the seed table; cells above the fuel top in side columns that hold a hole
+                // (garbage hole) bury that hole deeper and make that side taller: penalise them
+                v += w.st_seed3 * crate::features::seed_quality(p.res) / 50;
+                // V3_STRICT_W=x: inside the search, every hollow and every row the garbage-hole column stands above the
+                // lowest side column costs x, so the stacker plans around dead ends instead of meeting them at the root
+                let sw = strict_w();
+                if sw != 0 { v -= sw * crate::features::hollows(b0); }
+                if w.st_hollow != 0 || w.st_step != 0 || w.st_hcx != 0 {
+                    let wl = if w.st_well >= 0 { w.st_well as i32 } else { p.s };
+                    if w.st_hollow != 0 { v += w.st_hollow * (crate::features::side_holes_from_cols(col0, h0v, wl, w.st_g0) - w.st_h0).max(0); }
+                    if w.st_step != 0 {
+                        for (a, z) in [(0, wl), (wl + 4, 10)] {
+                            let a = a.max(0) as usize;
+                            let z = z.min(10) as usize;
+                            if a < z {
+                                let mut sum = 0;
+                                for i in a + 1..z { sum += ((h0v[i - 1] - h0v[i]).abs() - 1).max(0); }
+                                v += w.st_step * sum;
+                            }
+                        }
+                    }
+                    let hc = w.st_hc as i32;
+                    if w.st_hcx != 0 && hc >= 0 { v += w.st_hcx * crate::features::hole_col_excess_h(h0v, wl, Some(hc)); }
+                }
+                if w.st_balance != 0 && p.s >= 1 && p.s <= 5 {
+                    // fuel rows need both sides; the stop comes from the higher side: keep the two tops level
+                    let s0 = p.s as usize;
+                    let tl = (0..s0).map(|x| h0v[x]).max().unwrap_or(0);
+                    let tr = (s0 + 4..10).map(|x| h0v[x]).max().unwrap_or(0);
+                    v += w.st_balance * (tl - tr).abs();
+                }
+                if w.st_deficit != 0 && p.s >= 0 {
+                    // each side of the well: cells missing below that side's highest column (towers next to
+                    // an empty column give no fuel rows)
+                    let s0 = p.s as i32;
+                    for (a, z) in [(0, s0), (s0 + 4, 10)] {
+                        if a >= z { continue; }
+                        let (a, z) = (a as usize, z as usize);
+                        let top = *h0v[a..z].iter().max().unwrap();
+                        let mut sum = 0;
+                        for i in a..z { sum += top - h0v[i]; }
+                        v += w.st_deficit * sum;
+                    }
+                }
+                if w.st_holecol != 0 {
+                    let lo = if w.st_holefloor { crate::features::well_floor_cols(col0, p.s) } else { 0 };
+                    let wellmask: u16 = 0b1111u16 << p.s;
+                    for x in 0..10usize {
+                        if wellmask >> x & 1 == 1 { continue; }
+                        let hx = h0v[x];
+                        if hx > p.ftop && hx > lo {
+                            let mask = ((1u64 << hx) - 1) & !((1u64 << lo) - 1);
+                            if (col0[x] & mask) != mask { v += w.st_holecol * (hx - p.ftop); }
+                        }
+                    }
+                }
+            } else if p.seeds % 4 == 3 { v += w.st_seed3; }
+        }
+    }
+    if w.valley != 0 {
+        // normal play: fuel already standing for a centre 4-wide well (sides full, well empty), so a REN can start any time
+        let hf = (2..=4).map(|s| crate::features::plan_floor_cols(b0, col0, h0, Some(s)).hf).max().unwrap_or(0);
+        v += w.valley * hf.min(w.valley_cap);
+    }
+    if w.wcol != 0 { v += w.wcol * crate::features::valley_soft(b0, w.wcol_w, w.wcol_cap).0; }
+    v
 }
+
+/// Static value of a board after a lock. `ts` = number of T pieces assumed available (0..3).
+pub fn static_value(w: &StdW, b0: &Board, b2b: bool, ts: u32) -> i32 {
+    static_value_top(w, b0, b2b, ts, b0.height_max())
+}
+
+/// `static_value` for a board whose rows at index >= `top` are all empty.
+pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i32 {
+    let (col, h) = crate::ccsearch::board_cols_heights(b0, top);
+    static_value_cols(w, b0, &h, &col, b2b, ts, None)
+}
+
 
 /// Reward of one placement. `lines`, `spin`, `pc`, `b2b_continued` (this clear got the B2B bonus),
 /// `ren_after` (sim ren after the lock; >= 0 if a clear), move ticks, piece, max height after lock.
@@ -191,267 +512,6 @@ pub fn reward(w: &StdW, lines: u32, spin: Spin, pc: bool, b2b_continued: bool, r
     acc
 }
 
-/// Each detector loop first tests a height condition implied by the first `occ` test of
-/// its chain (an in-board cell at y >= h[x] is empty), so it only skips failing columns.
-/// T-slot detectors (§8.4.1). Return (rot, x, y) of a T placement with centre (x, y).
-fn sky_left(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..8 {
-        let (h1, h2) = (h[c], h[c + 1]);
-        let c = c as i32;
-        if h2 < h1 && h[c as usize + 2] >= h1 + 2 && occ(b, c + 2, h1 + 1) && emp(b, c + 2, h1) && occ(b, c + 2, h1 - 1) { return Some((2, c + 1, h1)); }
-    }
-    None
-}
-fn sky_right(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..8 {
-        let (h1, h2) = (h[c + 1], h[c + 2]);
-        let c = c as i32;
-        if h1 < h2 && h[c as usize] >= h2 + 2 && occ(b, c, h2 + 1) && emp(b, c, h2) && occ(b, c, h2 - 1) { return Some((2, c + 1, h2)); }
-    }
-    None
-}
-fn tst_left(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..8 {
-        let (h1, h2) = (h[c], h[c + 1]);
-        let c = c as i32;
-        if h1 <= h2 && h[c as usize + 2] >= h2 + 2 && occ(b, c - 1, h2) == occ(b, c - 1, h2 + 1)
-            && occ(b, c + 2, h2 + 1) && emp(b, c + 2, h2) && emp(b, c + 2, h2 - 1)
-            && emp(b, c + 1, h2 - 2) && emp(b, c + 2, h2 - 2) && emp(b, c + 2, h2 - 3) {
-            return Some((3, c + 2, h2 - 2));
-        }
-    }
-    None
-}
-fn tst_right(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..8 {
-        let (h1, h2) = (h[c + 1], h[c + 2]);
-        let c = c as i32;
-        if h2 <= h1 && h[c as usize] >= h1 + 2 && occ(b, c + 3, h1) == occ(b, c + 3, h1 + 1)
-            && occ(b, c, h1 + 1) && emp(b, c, h1) && emp(b, c, h1 - 1)
-            && emp(b, c, h1 - 2) && emp(b, c + 1, h1 - 2) && emp(b, c, h1 - 3) {
-            return Some((1, c, h1 - 2));
-        }
-    }
-    None
-}
-fn fin_left(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..7 {
-        let (h1, h2) = (h[c], h[c + 1]);
-        let c = c as i32;
-        if h1 <= h2 + 1 && h[c as usize + 2] >= h2 + 3
-            && occ(b, c + 2, h2 + 2) && occ(b, c + 3, h2 + 2)
-            && emp(b, c + 2, h2 + 1) && emp(b, c + 3, h2 + 1)
-            && emp(b, c + 2, h2) && emp(b, c + 3, h2) && occ(b, c + 4, h2)
-            && emp(b, c + 2, h2 - 1) && emp(b, c + 3, h2 - 1)
-            && occ(b, c + 2, h2 - 2) && emp(b, c + 3, h2 - 2) && occ(b, c + 4, h2 - 2) {
-            return Some((3, c + 3, h2 - 1));
-        }
-    }
-    None
-}
-fn fin_right(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    for c in 0..7 {
-        let (h1, h2) = (h[c + 2], h[c + 3]);
-        let c = c as i32;
-        if h2 <= h1 + 1 && h[c as usize] >= h1 + 3 && occ(b, c - 1, h1) && occ(b, c - 1, h1 - 2)
-            && occ(b, c, h1 + 2) && occ(b, c + 1, h1 + 2)
-            && emp(b, c, h1 + 1) && emp(b, c + 1, h1 + 1)
-            && emp(b, c, h1) && emp(b, c + 1, h1)
-            && emp(b, c, h1 - 1) && emp(b, c + 1, h1 - 1)
-            && emp(b, c, h1 - 2) && occ(b, c + 1, h1 - 2) {
-            return Some((1, c, h1 - 1));
-        }
-    }
-    None
-}
-
-fn cave(b: &Board, t: (u8, i32, i32)) -> Option<(u8, i32, i32)> {
-    let (r, x0, y0) = t;
-    let y = b.drop_y(Piece::T, r, x0, y0);
-    let x = x0;
-    match r {
-        1 => {
-            if emp(b, x - 1, y) && occ(b, x - 1, y - 1) && occ(b, x + 1, y - 1) && occ(b, x - 1, y + 1) { return Some((2, x, y)); }
-            if emp(b, x + 1, y - 1) && emp(b, x + 2, y - 1) && emp(b, x + 1, y - 2) && occ(b, x - 1, y) && occ(b, x + 2, y)
-                && occ(b, x, y - 2) && occ(b, x + 2, y - 2) { return Some((2, x + 1, y - 1)); }
-            None
-        }
-        3 => {
-            if emp(b, x + 1, y) && occ(b, x + 1, y + 1) && occ(b, x + 1, y - 1) && occ(b, x - 1, y - 1) { return Some((2, x, y)); }
-            if emp(b, x - 1, y - 1) && emp(b, x - 2, y - 1) && emp(b, x - 1, y - 2) && occ(b, x + 1, y) && occ(b, x - 2, y)
-                && occ(b, x - 2, y - 2) && occ(b, x, y - 2) { return Some((2, x - 1, y - 1)); }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn find_slot(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
-    if let Some(s) = sky_left(b, h) { return Some(s); }
-    if let Some(s) = sky_right(b, h) { return Some(s); }
-    if let Some(t) = tst_left(b, h).or_else(|| tst_right(b, h)) {
-        if let Some(c) = cave(b, t) { return Some(c); }
-        let (r, x, y) = t;
-        let corners = [(-1, -1), (1, -1), (-1, 1), (1, 1)].iter().filter(|&&(dx, dy)| occ(b, x + dx, y + dy)).count();
-        let on_stack = crate::piece::CELLS.get(Piece::T, r).iter().any(|&(dx, dy)| occ(b, x + dx as i32, y + dy as i32 - 1));
-        if corners >= 3 && on_stack { return Some(t); }
-    }
-    if let Some(s) = fin_left(b, h) { return Some(s); }
-    fin_right(b, h)
-}
-
-/// Static value of a board after a lock. `ts` = number of T pieces assumed available (0..3).
-pub fn static_value(w: &StdW, b0: &Board, b2b: bool, ts: u32) -> i32 {
-    static_value_top(w, b0, b2b, ts, b0.height_max())
-}
-
-/// `static_value` for a board whose rows at index >= `top` are all empty.
-pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i32 {
-    let mut v = 0;
-    let h0v = heights_top(b0, top);
-    let h0 = *h0v.iter().max().unwrap();
-    if b2b { v += w.back_to_back; }
-    v += w.top_quarter * (h0 - 15).max(0);
-    v += w.top_half * (h0 - 10).max(0);
-    // T-slot simulation
-    let mut b = *b0;
-    let mut h = h0v; // heights of the current `b`
-    for _ in 0..ts {
-        let Some((r, x, y)) = find_slot(&b, &h) else { break };
-        if !b.fits(Piece::T, r, x, y) { break; }
-        let mut c = b;
-        // solid stand-in garbage rows (search-time rise) are full already: do not count them as cleared
-        let solid = b.rows.iter().take_while(|&&r| r == crate::board::FULL).count() as u32;
-        let lines = c.place(Piece::T, r, x, y) - solid;
-        v += w.tslot[(lines as usize).min(3)];
-        if lines >= 2 { b = c; h = heights_top(&b, 40); } else { break; }
-    }
-    let hmax = *h.iter().max().unwrap();
-    v += w.height * hmax;
-    // well
-    let mut well = 0usize;
-    for x in 1..10 { if h[x] <= h[well] { well = x; } }
-    let mut depth = 0;
-    let mask = FULL & !(1 << well);
-    for y in h[well]..20 { if b.rows[y as usize] & mask == mask { depth += 1; } else { break; } }
-    let depth = depth.min(w.max_well_depth);
-    v += w.well_depth * depth;
-    if depth != 0 { v += w.well_column[well]; }
-    // row transitions (rows at or above hmax have no cells in columns 0..9 and give 2 each)
-    if w.row_transitions != 0 {
-        let mut t = 2 * (40 - hmax);
-        for y in 0..hmax as usize {
-            let r = b.rows[y];
-            t += (((r | (1 << 10)) ^ ((r << 1) | 1)) & 0x7FF).count_ones() as i32;
-        }
-        v += w.row_transitions * t;
-    }
-    // bumpiness
-    {
-        let (mut bb, mut bs) = (-1i32, -1i32);
-        let mut prev = if well == 0 { 1 } else { 0 };
-        for i in 1..10 {
-            if i == well { continue; }
-            let d = (h[prev] - h[i]).abs();
-            bb += d; bs += d * d; prev = i;
-        }
-        v += w.bumpiness * bb.abs() + w.bumpiness_sq * bs.abs();
-    }
-    // cavities / overhangs / covered cells: only empty cells below the column surface count
-    {
-        let (mut cav, mut ovh) = (0i32, 0i32);
-        let (mut cov, mut cov2) = (0i32, 0i32);
-        // at_h[k] = columns whose height is k; under = columns with height > y
-        let mut at_h = [0u16; 41];
-        for x in 0..10 { at_h[h[x] as usize] |= 1 << x; }
-        let mut under: u16 = FULL & !at_h[0];
-        for y in 0..hmax {
-            if y > 0 { under &= !at_h[y as usize]; }
-            let mut holes = !b.rows[y as usize] & under;
-            while holes != 0 {
-                let x = holes.trailing_zeros() as i32;
-                holes &= holes - 1;
-                let hx = h[x as usize];
-                if y <= hx - 3 { let c = (hx - y - 1).min(6); cov += c; cov2 += c * c; }
-                if x > 1 && h[(x - 1) as usize] <= y - 1 && h[(x - 2) as usize] <= y { ovh += 1; continue; }
-                if x < 8 && h[(x + 1) as usize] <= y - 1 && h[(x + 2) as usize] <= y { ovh += 1; continue; }
-                cav += 1;
-            }
-        }
-        v += w.cavity_cells * cav + w.cavity_cells_sq * cav * cav + w.overhang_cells * ovh + w.overhang_cells_sq * ovh * ovh;
-        v += w.covered_cells * cov + w.covered_cells_sq * cov2;
-    }
-    // own stacking terms
-    if w.st_hf != 0 || w.st_seed3 != 0 {
-        let p = if w.st_floor { crate::features::plan_floor(b0, 4, if w.st_well >= 0 { Some(w.st_well as i32) } else { None }) } else { crate::features::plan(b0, 4) };
-        if p.hf >= 2 || w.st_floor {
-            v += w.st_hf * p.hf.min(if w.st_floor { 22 } else { 14 }) + w.st_intrude * p.intrude;
-            if w.st_floor {
-                // seed strength from the seed table; cells above the fuel top in side columns that hold a hole
-                // (garbage hole) bury that hole deeper and make that side taller: penalise them
-                v += w.st_seed3 * crate::features::seed_quality(p.res) / 50;
-                // V3_STRICT_W=x: inside the search, every hollow and every row the garbage-hole column stands above the
-                // lowest side column costs x, so the stacker plans around dead ends instead of meeting them at the root
-                let sw = strict_w();
-                if sw != 0 {
-                    let wl = if w.st_well >= 0 { w.st_well as i32 } else { p.s };
-                    let _ = wl; v -= sw * crate::features::hollows(b0);
-                }
-                if w.st_hollow != 0 || w.st_step != 0 || w.st_hcx != 0 {
-                    let wl = if w.st_well >= 0 { w.st_well as i32 } else { p.s };
-                    if w.st_hollow != 0 { v += w.st_hollow * (crate::features::side_holes_from(b0, wl, w.st_g0) - w.st_h0).max(0); }
-                    let hh = b0.heights();
-                    let hc = w.st_hc as i32;
-                    if w.st_step != 0 {
-                        for (a, z) in [(0, wl), (wl + 4, 10)] {
-                            let cols: Vec<i32> = (a.max(0)..z.min(10)).map(|x| hh[x as usize]).collect();
-                            v += w.st_step * cols.windows(2).map(|q| ((q[0] - q[1]).abs() - 1).max(0)).sum::<i32>();
-                        }
-                    }
-                    if w.st_hcx != 0 && hc >= 0 { v += w.st_hcx * crate::features::hole_col_excess(b0, wl, Some(hc)); }
-                }
-                if w.st_balance != 0 && p.s >= 1 && p.s <= 5 {
-                    // fuel rows need both sides; the stop comes from the higher side: keep the two tops level
-                    let colh = |x: i32| (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
-                    let s0 = p.s as i32;
-                    let tl = (0..s0).map(colh).max().unwrap_or(0);
-                    let tr = (s0 + 4..10).map(colh).max().unwrap_or(0);
-                    v += w.st_balance * (tl - tr).abs();
-                }
-                if w.st_deficit != 0 && p.s >= 0 {
-                    // each side of the well: cells missing below that side's highest column (towers next to
-                    // an empty column give no fuel rows)
-                    let colh = |x: i32| (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
-                    let s0 = p.s as i32;
-                    for (a, z) in [(0, s0), (s0 + 4, 10)] {
-                        if a >= z { continue; }
-                        let hs: Vec<i32> = (a..z).map(colh).collect();
-                        let top = *hs.iter().max().unwrap();
-                        v += w.st_deficit * hs.iter().map(|h| top - h).sum::<i32>();
-                    }
-                }
-                if w.st_holecol != 0 {
-                    let well: u16 = 0b1111 << p.s;
-                    for x in 0..10 {
-                        if well >> x & 1 == 1 { continue; }
-                        let h = (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
-                        let lo = if w.st_holefloor { crate::features::well_floor(b0, p.s) } else { 0 };
-                        let hole = (lo..h).any(|y| b0.rows[y as usize] >> x & 1 == 0);
-                        if hole && h > p.ftop { v += w.st_holecol * (h - p.ftop); }
-                    }
-                }
-            } else if p.seeds % 4 == 3 { v += w.st_seed3; }
-        }
-    }
-    if w.valley != 0 {
-        // normal play: fuel already standing for a centre 4-wide well (sides full, well empty), so a REN can start any time
-        let hf = (2..=4).map(|s| crate::features::plan_floor(b0, 4, Some(s)).hf).max().unwrap_or(0);
-        v += w.valley * hf.min(w.valley_cap);
-    }
-    if w.wcol != 0 { v += w.wcol * crate::features::valley_soft(b0, w.wcol_w, w.wcol_cap).0; }
-    v
-}
-
 /// Rough attack of a clear, for the opponent-pressure term.
 fn attack_hint(lines: u32, spin: Spin, ren_after: i32, pc: bool) -> i32 {
     if lines == 0 { return 0; }
@@ -461,3 +521,439 @@ fn attack_hint(lines: u32, spin: Spin, ren_after: i32, pc: bool) -> i32 {
 }
 
 fn strict_w() -> i32 { static W: std::sync::OnceLock<i32> = std::sync::OnceLock::new(); *W.get_or_init(|| crate::cfg::var("V3_STRICT_W").ok().and_then(|x| x.parse().ok()).unwrap_or(0)) }
+
+#[cfg(test)]
+mod reference {
+    //! Verbatim copies of the row-based evaluator (the pre-optimisation implementation).
+    //! Only the differential tests use them.
+    use super::*;
+    use crate::board::FULL;
+
+    #[inline(always)] pub fn occ(b: &Board, x: i32, y: i32) -> bool {
+        if (y as u32) < 40 && (x as u32) < 10 { return b.rows[y as usize] >> x & 1 == 1; }
+        b.occupied(x, y)
+    }
+    #[inline(always)] pub fn emp(b: &Board, x: i32, y: i32) -> bool { !occ(b, x, y) }
+
+    const fn spread_tbl(shift: u32) -> [u64; 32] {
+        let mut t = [0u64; 32];
+        let mut i = 0;
+        while i < 32 {
+            let mut j = 0;
+            while j < 5 { if i >> j & 1 == 1 { t[i] |= 1u64 << (6 * (j + shift)); } j += 1; }
+            i += 1;
+        }
+        t
+    }
+    const SPREAD_LO: [u64; 32] = spread_tbl(0);
+    const SPREAD_HI: [u64; 32] = spread_tbl(5);
+
+    #[inline]
+    fn heights_top(b: &Board, top: i32) -> [i32; 10] {
+        let mut acc: u16 = 0;
+        let mut sum: u64 = 0;
+        let mut y = top.clamp(0, 40) as usize;
+        while y > 0 {
+            y -= 1;
+            acc |= b.rows[y] & FULL;
+            sum += SPREAD_LO[(acc & 31) as usize] | SPREAD_HI[(acc >> 5) as usize];
+        }
+        let mut h = [0i32; 10];
+        for x in 0..10 { h[x] = (sum >> (6 * x) & 63) as i32; }
+        h
+    }
+
+    fn sky_left(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+        for c in 0..8 {
+            let (h1, h2) = (h[c], h[c + 1]);
+            let c = c as i32;
+            if h2 < h1 && h[c as usize + 2] >= h1 + 2 && occ(b, c + 2, h1 + 1) && emp(b, c + 2, h1) && occ(b, c + 2, h1 - 1) { return Some((2, c + 1, h1)); }
+        }
+        None
+    }
+    fn sky_right(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+        for c in 0..8 {
+            let (h1, h2) = (h[c + 1], h[c + 2]);
+            let c = c as i32;
+            if h1 < h2 && h[c as usize] >= h2 + 2 && occ(b, c, h2 + 1) && emp(b, c, h2) && occ(b, c, h2 - 1) { return Some((2, c + 1, h2)); }
+        }
+        None
+    }
+    fn tst_left(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+        for c in 0..8 {
+            let (h1, h2) = (h[c], h[c + 1]);
+            let c = c as i32;
+            if h1 <= h2 && h[c as usize + 2] >= h2 + 2 && occ(b, c - 1, h2) == occ(b, c - 1, h2 + 1)
+                && occ(b, c + 2, h2 + 1) && emp(b, c + 2, h2) && emp(b, c + 2, h2 - 1)
+                && emp(b, c + 1, h2 - 2) && emp(b, c + 2, h2 - 2) && emp(b, c + 2, h2 - 3) {
+                return Some((3, c + 2, h2 - 2));
+            }
+        }
+        None
+    }
+    fn tst_right(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+        for c in 0..8 {
+            let (h1, h2) = (h[c + 1], h[c + 2]);
+            let c = c as i32;
+            if h2 <= h1 && h[c as usize] >= h1 + 2 && occ(b, c + 3, h1) == occ(b, c + 3, h1 + 1)
+                && occ(b, c, h1 + 1) && emp(b, c, h1) && emp(b, c, h1 - 1)
+                && emp(b, c, h1 - 2) && emp(b, c + 1, h1 - 2) && emp(b, c, h1 - 3) {
+                return Some((1, c, h1 - 2));
+            }
+        }
+        None
+    }
+    fn fin_left(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+        for c in 0..7 {
+            let (h1, h2) = (h[c], h[c + 1]);
+            let c = c as i32;
+            if h1 <= h2 + 1 && h[c as usize + 2] >= h2 + 3
+                && occ(b, c + 2, h2 + 2) && occ(b, c + 3, h2 + 2)
+                && emp(b, c + 2, h2 + 1) && emp(b, c + 3, h2 + 1)
+                && emp(b, c + 2, h2) && emp(b, c + 3, h2) && occ(b, c + 4, h2)
+                && emp(b, c + 2, h2 - 1) && emp(b, c + 3, h2 - 1)
+                && occ(b, c + 2, h2 - 2) && emp(b, c + 3, h2 - 2) && occ(b, c + 4, h2 - 2) {
+                return Some((3, c + 3, h2 - 1));
+            }
+        }
+        None
+    }
+    fn fin_right(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+        for c in 0..7 {
+            let (h1, h2) = (h[c + 2], h[c + 3]);
+            let c = c as i32;
+            if h2 <= h1 + 1 && h[c as usize] >= h1 + 3 && occ(b, c - 1, h1) && occ(b, c - 1, h1 - 2)
+                && occ(b, c, h1 + 2) && occ(b, c + 1, h1 + 2)
+                && emp(b, c, h1 + 1) && emp(b, c + 1, h1 + 1)
+                && emp(b, c, h1) && emp(b, c + 1, h1)
+                && emp(b, c, h1 - 1) && emp(b, c + 1, h1 - 1)
+                && emp(b, c, h1 - 2) && occ(b, c + 1, h1 - 2) {
+                return Some((1, c, h1 - 1));
+            }
+        }
+        None
+    }
+    fn cave(b: &Board, t: (u8, i32, i32)) -> Option<(u8, i32, i32)> {
+        let (r, x0, y0) = t;
+        let y = b.drop_y(Piece::T, r, x0, y0);
+        let x = x0;
+        match r {
+            1 => {
+                if emp(b, x - 1, y) && occ(b, x - 1, y - 1) && occ(b, x + 1, y - 1) && occ(b, x - 1, y + 1) { return Some((2, x, y)); }
+                if emp(b, x + 1, y - 1) && emp(b, x + 2, y - 1) && emp(b, x + 1, y - 2) && occ(b, x - 1, y) && occ(b, x + 2, y)
+                    && occ(b, x, y - 2) && occ(b, x + 2, y - 2) { return Some((2, x + 1, y - 1)); }
+                None
+            }
+            3 => {
+                if emp(b, x + 1, y) && occ(b, x + 1, y + 1) && occ(b, x + 1, y - 1) && occ(b, x - 1, y - 1) { return Some((2, x, y)); }
+                if emp(b, x - 1, y - 1) && emp(b, x - 2, y - 1) && emp(b, x - 1, y - 2) && occ(b, x + 1, y) && occ(b, x - 2, y)
+                    && occ(b, x - 2, y - 2) && occ(b, x, y - 2) { return Some((2, x - 1, y - 1)); }
+                None
+            }
+            _ => None,
+        }
+    }
+    pub fn find_slot(b: &Board, h: &[i32; 10]) -> Option<(u8, i32, i32)> {
+        if let Some(s) = sky_left(b, h) { return Some(s); }
+        if let Some(s) = sky_right(b, h) { return Some(s); }
+        if let Some(t) = tst_left(b, h).or_else(|| tst_right(b, h)) {
+            if let Some(c) = cave(b, t) { return Some(c); }
+            let (r, x, y) = t;
+            let corners = [(-1, -1), (1, -1), (-1, 1), (1, 1)].iter().filter(|&&(dx, dy)| occ(b, x + dx, y + dy)).count();
+            let on_stack = crate::piece::CELLS.get(Piece::T, r).iter().any(|&(dx, dy)| occ(b, x + dx as i32, y + dy as i32 - 1));
+            if corners >= 3 && on_stack { return Some(t); }
+        }
+        if let Some(s) = fin_left(b, h) { return Some(s); }
+        fin_right(b, h)
+    }
+
+    pub fn static_value_top(w: &StdW, b0: &Board, b2b: bool, ts: u32, top: i32) -> i32 {
+        let mut v = 0;
+        let h0v = heights_top(b0, top);
+        let h0 = *h0v.iter().max().unwrap();
+        if b2b { v += w.back_to_back; }
+        v += w.top_quarter * (h0 - 15).max(0);
+        v += w.top_half * (h0 - 10).max(0);
+        // T-slot simulation
+        let mut b = *b0;
+        let mut h = h0v; // heights of the current `b`
+        for _ in 0..ts {
+            let Some((r, x, y)) = find_slot(&b, &h) else { break };
+            if !b.fits(Piece::T, r, x, y) { break; }
+            let mut c = b;
+            // solid stand-in garbage rows (search-time rise) are full already: do not count them as cleared
+            let solid = b.rows.iter().take_while(|&&r| r == crate::board::FULL).count() as u32;
+            let lines = c.place(Piece::T, r, x, y) - solid;
+            v += w.tslot[(lines as usize).min(3)];
+            if lines >= 2 { b = c; h = heights_top(&b, 40); } else { break; }
+        }
+        let hmax = *h.iter().max().unwrap();
+        v += w.height * hmax;
+        // well
+        let mut well = 0usize;
+        for x in 1..10 { if h[x] <= h[well] { well = x; } }
+        let mut depth = 0;
+        let mask = FULL & !(1 << well);
+        for y in h[well]..20 { if b.rows[y as usize] & mask == mask { depth += 1; } else { break; } }
+        let depth = depth.min(w.max_well_depth);
+        v += w.well_depth * depth;
+        if depth != 0 { v += w.well_column[well]; }
+        // row transitions (rows at or above hmax have no cells in columns 0..9 and give 2 each)
+        if w.row_transitions != 0 {
+            let mut t = 2 * (40 - hmax);
+            for y in 0..hmax as usize {
+                let r = b.rows[y];
+                t += (((r | (1 << 10)) ^ ((r << 1) | 1)) & 0x7FF).count_ones() as i32;
+            }
+            v += w.row_transitions * t;
+        }
+        // bumpiness
+        {
+            let (mut bb, mut bs) = (-1i32, -1i32);
+            let mut prev = if well == 0 { 1 } else { 0 };
+            for i in 1..10 {
+                if i == well { continue; }
+                let d = (h[prev] - h[i]).abs();
+                bb += d; bs += d * d; prev = i;
+            }
+            v += w.bumpiness * bb.abs() + w.bumpiness_sq * bs.abs();
+        }
+        // cavities / overhangs / covered cells: only empty cells below the column surface count
+        {
+            let (mut cav, mut ovh) = (0i32, 0i32);
+            let (mut cov, mut cov2) = (0i32, 0i32);
+            // at_h[k] = columns whose height is k; under = columns with height > y
+            let mut at_h = [0u16; 41];
+            for x in 0..10 { at_h[h[x] as usize] |= 1 << x; }
+            let mut under: u16 = FULL & !at_h[0];
+            for y in 0..hmax {
+                if y > 0 { under &= !at_h[y as usize]; }
+                let mut holes = !b.rows[y as usize] & under;
+                while holes != 0 {
+                    let x = holes.trailing_zeros() as i32;
+                    holes &= holes - 1;
+                    let hx = h[x as usize];
+                    if y <= hx - 3 { let c = (hx - y - 1).min(6); cov += c; cov2 += c * c; }
+                    if x > 1 && h[(x - 1) as usize] <= y - 1 && h[(x - 2) as usize] <= y { ovh += 1; continue; }
+                    if x < 8 && h[(x + 1) as usize] <= y - 1 && h[(x + 2) as usize] <= y { ovh += 1; continue; }
+                    cav += 1;
+                }
+            }
+            v += w.cavity_cells * cav + w.cavity_cells_sq * cav * cav + w.overhang_cells * ovh + w.overhang_cells_sq * ovh * ovh;
+            v += w.covered_cells * cov + w.covered_cells_sq * cov2;
+        }
+        // own stacking terms
+        if w.st_hf != 0 || w.st_seed3 != 0 {
+            let p = if w.st_floor { crate::features::plan_floor(b0, 4, if w.st_well >= 0 { Some(w.st_well as i32) } else { None }) } else { crate::features::plan(b0, 4) };
+            if p.hf >= 2 || w.st_floor {
+                v += w.st_hf * p.hf.min(if w.st_floor { 22 } else { 14 }) + w.st_intrude * p.intrude;
+                if w.st_floor {
+                    v += w.st_seed3 * crate::features::seed_quality(p.res) / 50;
+                    let sw = strict_w();
+                    if sw != 0 {
+                        let wl = if w.st_well >= 0 { w.st_well as i32 } else { p.s };
+                        let _ = wl; v -= sw * crate::features::hollows(b0);
+                    }
+                    if w.st_hollow != 0 || w.st_step != 0 || w.st_hcx != 0 {
+                        let wl = if w.st_well >= 0 { w.st_well as i32 } else { p.s };
+                        if w.st_hollow != 0 { v += w.st_hollow * (crate::features::side_holes_from(b0, wl, w.st_g0) - w.st_h0).max(0); }
+                        let hh = b0.heights();
+                        let hc = w.st_hc as i32;
+                        if w.st_step != 0 {
+                            for (a, z) in [(0, wl), (wl + 4, 10)] {
+                                let cols: Vec<i32> = (a.max(0)..z.min(10)).map(|x| hh[x as usize]).collect();
+                                v += w.st_step * cols.windows(2).map(|q| ((q[0] - q[1]).abs() - 1).max(0)).sum::<i32>();
+                            }
+                        }
+                        if w.st_hcx != 0 && hc >= 0 { v += w.st_hcx * crate::features::hole_col_excess(b0, wl, Some(hc)); }
+                    }
+                    if w.st_balance != 0 && p.s >= 1 && p.s <= 5 {
+                        let colh = |x: i32| (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
+                        let s0 = p.s as i32;
+                        let tl = (0..s0).map(colh).max().unwrap_or(0);
+                        let tr = (s0 + 4..10).map(colh).max().unwrap_or(0);
+                        v += w.st_balance * (tl - tr).abs();
+                    }
+                    if w.st_deficit != 0 && p.s >= 0 {
+                        let colh = |x: i32| (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
+                        let s0 = p.s as i32;
+                        for (a, z) in [(0, s0), (s0 + 4, 10)] {
+                            if a >= z { continue; }
+                            let hs: Vec<i32> = (a..z).map(colh).collect();
+                            let top = *hs.iter().max().unwrap();
+                            v += w.st_deficit * hs.iter().map(|h| top - h).sum::<i32>();
+                        }
+                    }
+                    if w.st_holecol != 0 {
+                        let well: u16 = 0b1111 << p.s;
+                        for x in 0..10 {
+                            if well >> x & 1 == 1 { continue; }
+                            let h = (0..40).rev().find(|&y| b0.rows[y] >> x & 1 == 1).map_or(0, |y| y as i32 + 1);
+                            let lo = if w.st_holefloor { crate::features::well_floor(b0, p.s) } else { 0 };
+                            let hole = (lo..h).any(|y| b0.rows[y as usize] >> x & 1 == 0);
+                            if hole && h > p.ftop { v += w.st_holecol * (h - p.ftop); }
+                        }
+                    }
+                } else if p.seeds % 4 == 3 { v += w.st_seed3; }
+            }
+        }
+        if w.valley != 0 {
+            let hf = (2..=4).map(|s| crate::features::plan_floor(b0, 4, Some(s)).hf).max().unwrap_or(0);
+            v += w.valley * hf.min(w.valley_cap);
+        }
+        if w.wcol != 0 { v += w.wcol * crate::features::valley_soft(b0, w.wcol_w, w.wcol_cap).0; }
+        v
+    }
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::reference as r;
+    use super::*;
+    use crate::features::testutil::{cols_heights, random_board, Rng};
+    use crate::features::Plan;
+
+    fn plan_eq(a: &Plan, b: &Plan) -> bool {
+        a.w == b.w && a.s == b.s && a.hf == b.hf && a.seeds == b.seeds && a.intrude == b.intrude
+            && a.g == b.g && a.centre == b.centre && a.out_bump == b.out_bump && a.res == b.res && a.ftop == b.ftop
+    }
+
+    fn pick(rng: &mut Rng, lo: i32, hi: i32) -> i32 { lo + rng.below((hi - lo + 1) as u32) as i32 }
+
+    fn random_w(rng: &mut Rng, stack: bool) -> StdW {
+        let mut w = StdW::default();
+        w.back_to_back = pick(rng, -200, 200);
+        w.bumpiness = pick(rng, -60, 60);
+        w.bumpiness_sq = pick(rng, -20, 20);
+        w.row_transitions = if rng.below(6) == 0 { 0 } else { pick(rng, -20, 20) };
+        w.height = pick(rng, -80, 80);
+        w.top_half = pick(rng, -300, 0);
+        w.top_quarter = pick(rng, -900, 0);
+        w.jeopardy = pick(rng, -30, 0);
+        w.cavity_cells = pick(rng, -400, 0);
+        w.cavity_cells_sq = pick(rng, -10, 10);
+        w.overhang_cells = pick(rng, -100, 0);
+        w.overhang_cells_sq = pick(rng, -10, 10);
+        w.covered_cells = pick(rng, -100, 0);
+        w.covered_cells_sq = pick(rng, -10, 10);
+        for i in 0..4 { w.tslot[i] = pick(rng, -100, 500); }
+        w.well_depth = pick(rng, -20, 120);
+        w.max_well_depth = pick(rng, 0, 12);
+        for i in 0..10 { w.well_column[i] = pick(rng, -60, 80); }
+        w.combo_garbage = pick(rng, 0, 200);
+        w.wasted_t = pick(rng, -300, 0);
+        w.st_hf = pick(rng, -300, 300);
+        w.st_intrude = pick(rng, -300, 300);
+        w.st_seed3 = pick(rng, -300, 300);
+        w.st_floor = stack;
+        w.st_well = if stack { pick(rng, -1, 7) as i8 } else { -1 };
+        w.st_holecol = if stack || rng.below(3) == 0 { pick(rng, -600, 0) } else { 0 };
+        w.st_deficit = if stack { pick(rng, -300, 0) } else { 0 };
+        w.st_holefloor = rng.below(2) == 0;
+        w.st_balance = if stack { pick(rng, -300, 0) } else { 0 };
+        w.st_hollow = if stack { pick(rng, -300, 0) } else { 0 };
+        w.st_step = if stack { pick(rng, -300, 0) } else { 0 };
+        w.st_hcx = if stack { pick(rng, -300, 0) } else { 0 };
+        w.st_h0 = pick(rng, 0, 10);
+        w.st_hc = pick(rng, -1, 9) as i8;
+        w.st_g0 = pick(rng, 0, 20);
+        w.valley = if rng.below(2) == 0 { pick(rng, 0, 40) } else { 0 };
+        w.valley_cap = pick(rng, 0, 10);
+        w.wcol = if rng.below(4) == 0 { pick(rng, -20, 20) } else { 0 };
+        w.wcol_w = pick(rng, 2, 5);
+        w.wcol_cap = pick(rng, 0, 10);
+        w
+    }
+
+    /// The tuned Normal-mode theta (runs/tune5/theta_snap_0850.json).
+    fn theta_w() -> StdW {
+        let mut w = StdW::default();
+        let t: [f64; 25] = [37.478894935211656, -19.576204570130983, -5.618040974627367, -9.797254613908676, -31.500206309262808,
+            -102.78289791208776, -490.4523395433514, -10.217196986631157, -193.63687648003395, -39.716823642081934,
+            -11.592881139723817, 118.89849938096913, 166.14859715526399, 291.4713049060517, 80.19980613028126,
+            114.41262294667635, 483.5957772585052, 219.95880065326227, 588.0241029246106, 174.22452657751052,
+            -162.6881512382137, -2.326255842134328, -1.5814084411516773, 11.590779326126789, -9.026677163155254];
+        let g = |i: usize| t[i].round() as i32;
+        w.back_to_back = g(0); w.bumpiness = g(1); w.bumpiness_sq = g(2); w.row_transitions = g(3); w.height = g(4);
+        w.top_half = g(5); w.top_quarter = g(6); w.jeopardy = g(7); w.cavity_cells = g(8); w.overhang_cells = g(9);
+        w.covered_cells = g(10); w.tslot[1] = g(11); w.tslot[2] = g(12); w.tslot[3] = g(13); w.well_depth = g(14);
+        w.b2b_clear = g(15); w.clear[4] = g(16); w.tspin[2] = g(17); w.tspin[3] = g(18); w.combo_garbage = g(19);
+        w.wasted_t = g(20); w.st_hf = g(21); w.st_intrude = g(22); w.st_seed3 = g(23); w.kill = g(24);
+        w.valley = 0; w.wcol = 0;
+        w
+    }
+
+    /// The stacker profile (bench::switch::stacker, default env values, V3_WELL=3).
+    fn stack_w() -> StdW {
+        let mut w = theta_w();
+        let k = 120;
+        w.st_hf = k; w.st_intrude = -k; w.st_seed3 = k;
+        for i in 1..5 { w.clear[i] -= 3 * k; }
+        w.tspin = [0, w.tspin[1] - 3 * k, w.tspin[2] - 3 * k, w.tspin[3] - 3 * k];
+        w.combo_garbage = 0; w.st_floor = true; w.tall_ok = true; w.valley = 0; w.wcol = 0;
+        w.st_holecol = -k / 2;
+        w.st_holefloor = true;
+        w.st_balance = -300;
+        w.st_deficit = -150;
+        w.st_hollow = -120; w.st_step = -120; w.st_hcx = -120;
+        w.st_well = 3;
+        w.top_half /= 10; w.top_quarter /= 10; w.height /= 10; w.jeopardy /= 10;
+        w.cavity_cells *= 5; w.overhang_cells *= 5; w.covered_cells *= 5;
+        w
+    }
+
+    #[test]
+    fn find_slot_bitboard_matches_reference() {
+        let mut rng = Rng::new(0x5107);
+        for i in 0..2_000_000u32 {
+            let b = random_board(&mut rng);
+            let (col, h) = cols_heights(&b);
+            let ce = colext(&col);
+            let want = r::find_slot(&b, &h);
+            let got = find_slot_c(&col, &h, &ce);
+            assert_eq!(want, got, "i={i}\nboard={b:?}\nh={h:?}");
+        }
+    }
+
+    #[test]
+    fn static_value_cols_matches_reference_500k() {
+        let mut rng = Rng::new(0x5eed_c011);
+        for i in 0..500_000u32 {
+            let b = random_board(&mut rng);
+            let (col, h) = cols_heights(&b);
+            let top = b.height_max();
+            let stack = i % 2 == 1;
+            let w = match i % 100 {
+                0 => theta_w(),
+                1 => stack_w(),
+                _ => random_w(&mut rng, stack),
+            };
+            let ts = rng.below(4);
+            let b2b = rng.below(2) == 1;
+            let want = r::static_value_top(&w, &b, b2b, ts, top);
+            let got = static_value_cols(&w, &b, &h, &col, b2b, ts, None);
+            assert_eq!(want, got, "i={i} stack={stack} ts={ts} b2b={b2b}\nboard={b:?}\nh={h:?}\nw={w:?}");
+        }
+    }
+
+    #[test]
+    fn static_value_cols_plan_out_matches_plan_floor_cols() {
+        let mut rng = Rng::new(0x91a11);
+        for i in 0..200_000u32 {
+            let b = random_board(&mut rng);
+            let (col, h) = cols_heights(&b);
+            let top = b.height_max();
+            let mut w = random_w(&mut rng, true);
+            w.st_floor = true;
+            let fixed = if w.st_well >= 0 { Some(w.st_well as i32) } else { None };
+            let ts = rng.below(4);
+            let b2b = rng.below(2) == 1;
+            let want = r::static_value_top(&w, &b, b2b, ts, top);
+            let mut slot = Plan::default();
+            let got = static_value_cols(&w, &b, &h, &col, b2b, ts, Some(&mut slot));
+            assert_eq!(want, got, "i={i}\nboard={b:?}\nw={w:?}");
+            let p = crate::features::plan_floor_cols(&b, &col, top, fixed);
+            assert!(plan_eq(&slot, &p), "i={i} fixed={fixed:?} slot={slot:?} plan={p:?}");
+        }
+    }
+}

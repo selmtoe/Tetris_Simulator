@@ -1,0 +1,10 @@
+{
+ "rows": 11760,
+ "games": 629,
+ "heldout_nll": 0.8145133256912231,
+ "constant": 0.815269410610199,
+ "files": [
+  "runs/long1/a1-rows.csv",
+  "runs/long1/a2-rows.csv"
+ ]
+}

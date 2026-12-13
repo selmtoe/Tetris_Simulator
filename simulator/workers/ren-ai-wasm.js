@@ -116,6 +116,16 @@ function v3EncodeSnapshot(snapshot) {
     return new Uint8Array(buffer, 0, o);
 }
 
+/** Copy the encoded snapshot and replace its trailing `now` field (the last 8 bytes are now, seed). */
+function v3PatchSnapshotNow(bytes, now) {
+    const out = new Uint8Array(bytes.length);
+    out.set(bytes);
+    if (out.length >= 8) {
+        new DataView(out.buffer).setUint32(out.length - 8, Number(now) >>> 0, true);
+    }
+    return out;
+}
+
 class V3WasmBridge {
     constructor(instance) {
         this.instance = instance;
@@ -127,9 +137,12 @@ class V3WasmBridge {
         }
         this.movePtr = this.exports.v3_alloc(this.moveSize);
         if (!this.movePtr) throw new Error('v3 WASM move buffer allocation failed.');
+        // 8 bytes: SpecInfo { effective_now, guess_draws }; 4 bytes: out_draws of a forecast sample
+        this.specInfoPtr = this.exports.v3_spec_begin ? this.exports.v3_alloc(8) : 0;
+        this.drawsPtr = this.exports.v3_opp_forecast_sample ? this.exports.v3_alloc(4) : 0;
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-8') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-9') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
@@ -137,6 +150,31 @@ class V3WasmBridge {
         // The module is freestanding (no wasi/env imports).
         const result = await WebAssembly.instantiate(bytes, {});
         return new V3WasmBridge(result.instance);
+    }
+
+    /** Build a bridge from wasm bytes (used by the Node benchmark; the browser uses `load`). */
+    static async fromBytes(bytes) {
+        const result = await WebAssembly.instantiate(bytes, {});
+        return new V3WasmBridge(result.instance);
+    }
+
+    /** Fill the outgoing move object from `movePtr` (fresh views: memory can grow during a search). */
+    readMove() {
+        const view = new DataView(this.memory.buffer, this.movePtr, this.moveSize);
+        const raw = new Uint8Array(this.memory.buffer, this.movePtr, this.moveSize);
+        return {
+            piece: String.fromCharCode(raw[4]),
+            hold: raw[5] !== 0,
+            rotation: raw[6],
+            tspin: raw[7] === 2 ? 'full' : (raw[7] === 1 ? 'mini' : null),
+            x: view.getInt32(8, true),
+            y: view.getInt32(12, true),
+            inputs: [],
+            inputCount: view.getUint32(24, true),
+            nodes: view.getUint32(16, true),
+            depth: view.getUint32(20, true),
+            controllerInputs: null
+        };
     }
 
     allocBytes(bytes) {
@@ -184,33 +222,113 @@ class V3WasmBridge {
 
     /** Run one decision. Returns a Cold Clear shaped move or null when nothing fits. */
     analyze(handle, snapshot) {
-        const bytes = v3EncodeSnapshot(snapshot);
+        return this.analyzeBytes(handle, v3EncodeSnapshot(snapshot));
+    }
+
+    /** [`V3WasmBridge.analyze`] on an already-encoded snapshot (benchmark / tools). */
+    analyzeBytes(handle, bytes) {
         const ptr = this.allocBytes(bytes);
         try {
             const status = this.exports.v3_analyze(handle, ptr, bytes.length, this.movePtr) >>> 0;
             if (status === 0) return null;
             if (status !== 1) throw new Error(`v3 WASM rejected the snapshot (status ${status}).`);
             // Memory can grow during analyze(): take fresh views of the move buffer.
-            const view = new DataView(this.memory.buffer, this.movePtr, this.moveSize);
-            const raw = new Uint8Array(this.memory.buffer, this.movePtr, this.moveSize);
-            return {
-                piece: String.fromCharCode(raw[4]),
-                hold: raw[5] !== 0,
-                rotation: raw[6],
-                tspin: raw[7] === 2 ? 'full' : (raw[7] === 1 ? 'mini' : null),
-                x: view.getInt32(8, true),
-                y: view.getInt32(12, true),
-                inputs: [],
-                inputCount: view.getUint32(24, true),
-                nodes: view.getUint32(16, true),
-                depth: view.getUint32(20, true),
-                controllerInputs: null
-            };
+            return this.readMove();
         } finally {
             this.free(ptr, bytes.length);
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Speculative Normal decision (multi-worker path). Every one of these is a
+    // thin wrapper over a new export; old modules simply report `supported()`
+    // false and the worker falls back to `analyze`.
+    // -----------------------------------------------------------------------
+
+    supported() {
+        return Boolean(this.exports.v3_spec_begin && this.exports.v3_spec_step &&
+            this.exports.v3_spec_finish && this.exports.v3_spec_cancel &&
+            this.exports.v3_opp_forecast_sample);
+    }
+
+    /**
+     * Start a speculative Normal decision.
+     * Returns null when the decision cannot be speculated (use `analyze`), else
+     * `{ effectiveNow, guessDraws, bytes }` where `bytes` is the snapshot with its
+     * `now` field patched to the decision's effective now (what the helper workers
+     * must use for `oppForecastSample`).
+     */
+    specBegin(handle, snapshot) {
+        return this.specBeginBytes(handle, v3EncodeSnapshot(snapshot));
+    }
+
+    /** [`V3WasmBridge.specBegin`] on an already-encoded snapshot (benchmark / tools). */
+    specBeginBytes(handle, bytes) {
+        if (!handle || !this.exports.v3_spec_begin) return null;
+        const ptr = this.allocBytes(bytes);
+        try {
+            const status = this.exports.v3_spec_begin(handle, ptr, bytes.length, this.specInfoPtr) >>> 0;
+            if (status !== 1) return null;
+            const info = new DataView(this.memory.buffer, this.specInfoPtr, 8);
+            const effectiveNow = info.getUint32(0, true) >>> 0;
+            const guessDraws = info.getUint32(4, true) >>> 0;
+            return { effectiveNow, guessDraws, bytes: v3PatchSnapshotNow(bytes, effectiveNow) };
+        } finally {
+            this.free(ptr, bytes.length);
+        }
+    }
+
+    /** Advance the pending speculative search. True while work remains. */
+    specStep(handle, maxSteps) {
+        if (!handle) return false;
+        return this.exports.v3_spec_step(handle, maxSteps >>> 0) !== 0;
+    }
+
+    /** Finish the pending speculative decision with (or without) a precomputed forecast. */
+    specFinish(handle, hasOfc, ofc) {
+        if (!handle) return null;
+        const status = this.exports.v3_spec_finish(handle, hasOfc ? 1 : 0, Number(ofc) || 0, this.movePtr) >>> 0;
+        if (status === 0) return null;
+        if (status !== 1) throw new Error(`v3_spec_finish rejected the pending decision (status ${status}).`);
+        return this.readMove();
+    }
+
+    /** Drop a pending speculative decision without changing bot state. */
+    specCancel(handle) {
+        if (handle && this.exports.v3_spec_cancel) this.exports.v3_spec_cancel(handle);
+    }
+
+    /**
+     * One `opp_forecast` sample. `bytes` must be the (now-patched) snapshot from `specBegin`.
+     * `skipRng` = RNG draws of all earlier samples. Returns `{ sent, draws }`.
+     */
+    oppForecastSample(bytes, smp, skipRng) {
+        if (!this.exports.v3_opp_forecast_sample) throw new Error('v3 WASM has no v3_opp_forecast_sample.');
+        const ptr = this.allocBytes(bytes);
+        try {
+            const sent = this.exports.v3_opp_forecast_sample(ptr, bytes.length, smp >>> 0, skipRng >>> 0, this.drawsPtr) >>> 0;
+            const draws = new DataView(this.memory.buffer, this.drawsPtr, 4).getUint32(0, true) >>> 0;
+            return { sent, draws };
+        } finally {
+            this.free(ptr, bytes.length);
+        }
+    }
+
+    /** Exact f32 `0.5 * (sent0 + sent1)` of `opp_forecast(v, 15, 2, ...)`. */
+    oppForecastCombine(sent0, sent1) {
+        if (this.exports.v3_opp_forecast_combine) {
+            return +this.exports.v3_opp_forecast_combine(sent0 >>> 0, sent1 >>> 0);
+        }
+        return (Number(sent0) + Number(sent1)) / 2;
+    }
 }
 
-self.V3WasmBridge = V3WasmBridge;
-self.v3EncodeSnapshot = v3EncodeSnapshot;
+if (typeof self !== 'undefined') {
+    self.V3WasmBridge = V3WasmBridge;
+    self.v3EncodeSnapshot = v3EncodeSnapshot;
+    self.v3PatchSnapshotNow = v3PatchSnapshotNow;
+}
+// Node (benchmark / tools): allow `require('./ren-ai-wasm.js')`.
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { V3WasmBridge, v3EncodeSnapshot, v3PatchSnapshotNow };
+}

@@ -1,5 +1,8 @@
 # STATUS long1 (newest first)
 
+- 01:05 P2c (val A): veto 3.05 = no change (348-33-19 vs 352-37-11, dwin 0.0), veto 4.11 = worse (-6.4 pt, draws 62).
+  Start veto s1 NOT adopted (production stays r1 + a1). P3a started: on-policy abort data (a1 on), 4_000_000+, K=2,
+  stride 2, <=8/stack -> stop at ~4,500 rows, then train a2 on a1+a2 rows (a2 weight 2) and sweep on val A / val B.
 - 00:20 (12-13) P2a stopped at 3,008 rows / 744 games. Start-veto sveto_s1 (h16 wd.05 ep8): held-out NLL gain +0.025;
   among r1 starts the lowest 20% by score lose within 90 s 6.0% vs 3.2% for the rest (weak). P2c: val A 400 seeds,
   veto thr 3.05 (~10% of r1 starts) and 4.11 (~20%), base = vA-a1-0.4.csv (a1 on).

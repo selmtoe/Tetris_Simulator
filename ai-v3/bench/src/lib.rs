@@ -124,7 +124,7 @@ pub fn start_for(seed: u64) -> Option<v3core::board::Board> {
 /// Forced 4-wide stacking for the branch experiment.
 pub mod switch {
     use std::sync::{Arc, Mutex};
-    use v3core::ccsearch::CcStyleBot;
+    use v3core::ccsearch::{CcStyleBot, NormalSpec};
     use v3core::features::{features_full, plan_floor, side_summary, NF};
     use v3core::game::{Bot, View};
     use v3core::movegen::Move;
@@ -221,7 +221,7 @@ pub mod switch {
             let ov = View { me: o, opp: v.me, now: v.now };
             let root = v3core::ccsearch::root_from_view(&ov);
             let seed = (o.pieces as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (o.board.rows.iter().fold(0u64, |a, r| a.rotate_left(7) ^ *r as u64));
-            let mut s = v3core::ccsearch::CcSearch::new(root.clone(), self.w.clone(), seed);
+            let mut s = v3core::ccsearch::CcSearch::new_with_cap(root.clone(), self.w.clone(), seed, self.nodes.min(1 << 16));
             let mut fails = 0;
             while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
             let mut sb = root;
@@ -295,37 +295,86 @@ pub mod switch {
             fire_danger: pw.fire_danger, vuln_slots: (pw.vuln_ms as f32 / slot).round() as u8, min_hf: pw.min_hf }
     }
 
-    pub fn opp_forecast(v: &View, k: usize, samples: usize, seed: u64) -> f32 {
+    /// The opponent-forecast search weights (V3_OSIM_SPEC, default `own2` with the tuned theta).
+    fn opp_forecast_weights() -> (usize, v3core::cceval::StdW) {
         static W: std::sync::OnceLock<(usize, v3core::cceval::StdW)> = std::sync::OnceLock::new();
-        let (nodes, w) = W.get_or_init(|| {
+        W.get_or_init(|| {
             let spec = v3core::cfg::var("V3_OSIM_SPEC").unwrap_or("2#theta=runs/tune5/theta_snap_0850.json".into());
             let b = crate::make_own(&spec); (b.nodes, b.w.clone())
-        }).clone();
+        }).clone()
+    }
+
+    /// One sample of [`opp_forecast`], restartable at an arbitrary RNG position.
+    ///
+    /// The only state carried from sample to sample in `opp_forecast` is the `Rng` (each sample
+    /// starts from a fresh clone of the root and of `root.bag`). `skip_rng_draws` pre-consumes that
+    /// many `rng.next_u64()` calls, so `(sample 0, skip 0)` and `(sample 1, skip = draws of sample 0)`
+    /// reproduce the samples of a single `opp_forecast` run exactly.
+    ///
+    /// Returns `(sent, rng_calls_made_in_this_sample)`.
+    pub fn opp_forecast_sample_at(v: &View, k: usize, seed: u64, smp: usize, skip_rng_draws: u32) -> (u32, u32) {
+        let (nodes, w) = opp_forecast_weights();
         let ov = View { me: v.opp, opp: v.me, now: v.now };
         let root = v3core::ccsearch::root_from_view(&ov);
         let mut rng = v3core::game::Rng::new(seed);
-        let mut tot = 0.0f32;
-        for smp in 0..samples {
-            let mut sb = root.clone();
-            let mut bag = sb.bag;
-            let mut sent = 0u32;
-            for i in 0..k {
-                while sb.queue.len() < 7 {
-                    if bag == 0 { bag = 127; }
-                    let opts: Vec<u8> = (0..7u8).filter(|b| bag >> b & 1 == 1).collect();
-                    let b = opts[(rng.next_u64() % opts.len() as u64) as usize];
-                    bag &= !(1 << b);
-                    sb.queue.push(v3core::piece::Piece::from_index(b as usize));
-                }
-                let mut s = v3core::ccsearch::CcSearch::new(sb.clone(), w.clone(), seed ^ (smp * 977 + i) as u64);
-                let mut fails = 0;
-                while s.node_count() < nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
-                let c = s.candidates();
-                let Some(m) = c.first().map(|c| c.0) else { break };
-                let before = sb.inc;
-                let (_, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
-                sent += atk.saturating_sub(before - sb.inc);
+        for _ in 0..skip_rng_draws { rng.next_u64(); }
+        let mut sb = root.clone();
+        let mut bag = sb.bag;
+        let mut sent = 0u32;
+        let mut draws = 0u32;
+        for i in 0..k {
+            while sb.queue.len() < 7 {
+                if bag == 0 { bag = 127; }
+                let opts: Vec<u8> = (0..7u8).filter(|b| bag >> b & 1 == 1).collect();
+                let b = opts[(rng.next_u64() % opts.len() as u64) as usize];
+                draws += 1;
+                bag &= !(1 << b);
+                sb.queue.push(v3core::piece::Piece::from_index(b as usize));
             }
+            let mut s = v3core::ccsearch::CcSearch::new_with_cap(sb.clone(), w.clone(), seed ^ (smp * 977 + i) as u64, nodes.min(1 << 16));
+            let mut fails = 0;
+            while s.node_count() < nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+            let c = s.candidates();
+            let Some(m) = c.first().map(|c| c.0) else { break };
+            let before = sb.inc;
+            let (_, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
+            sent += atk.saturating_sub(before - sb.inc);
+        }
+        (sent, draws)
+    }
+
+    /// One sample of [`opp_forecast`] identified by index; the RNG is advanced through the earlier
+    /// samples exactly as the sequential implementation would (used by tests and single-thread tools).
+    pub fn opp_forecast_sample(v: &View, k: usize, samples: usize, seed: u64, sample_idx: usize) -> u32 {
+        let mut skip = 0u32;
+        for smp in 0..sample_idx.min(samples) { skip += opp_forecast_sample_at(v, k, seed, smp, skip).1; }
+        opp_forecast_sample_at(v, k, seed, sample_idx, skip).0
+    }
+
+    /// How many pieces `opp_forecast` draws for one sample when every step plays and no hold-from-empty
+    /// pops a second piece. The true count is verified by `opp_forecast_sample_at` (it returns the
+    /// actual draws); the caller re-runs sample 1 when the guess was wrong.
+    pub fn opp_forecast_guess_draws(v: &View, k: usize) -> u32 {
+        // root queue = current + preview; each step pops one piece, and from the moment the queue has
+        // 6 pieces the `while queue.len() < 7` loop draws exactly one piece per step.
+        let q0 = 1 + v.opp.queue.len();
+        let n = k as i64 + 6 - q0 as i64;
+        n.max(0) as u32
+    }
+
+    /// The multi-sample value from two already-computed samples: the exact `sum(sent) / samples`
+    /// of [`opp_forecast`] for `samples = 2` (the only sample count the Normal path uses).
+    pub fn opp_forecast_pair(sent0: u32, sent1: u32) -> f32 {
+        ((sent0 as f32) + (sent1 as f32)) / 2.0
+    }
+
+    /// The sequential implementation (kept as the reference every split path is checked against).
+    pub fn opp_forecast(v: &View, k: usize, samples: usize, seed: u64) -> f32 {
+        let mut tot = 0.0f32;
+        let mut skip = 0u32;
+        for smp in 0..samples {
+            let (sent, draws) = opp_forecast_sample_at(v, k, seed, smp, skip);
+            skip += draws;
             tot += sent as f32;
         }
         tot / samples.max(1) as f32
@@ -406,9 +455,8 @@ pub mod switch {
         fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; }
         fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); }
         fn choose(&mut self, v: &View) -> Option<Move> {
-            let m = self.choose_inner(v);
-            let code = match self.mode { Mode::Normal => 0, Mode::Stack => 1, Mode::Ren => 2, Mode::Done => 3 };
-            self.info.lock().unwrap().mode_now = code;
+            let m = self.choose_impl(v, None, None);
+            self.record_mode();
             m
         }
     }
@@ -439,12 +487,18 @@ pub mod switch {
                         best as i8
         }
         /// Decision features of starting the stack now in well w: [xf (8)] as recorded with V3_XF.
+        #[allow(dead_code)]
         fn xf_now(v: &View, w: i32) -> Vec<f32> {
+            Self::xf_now_ofc(v, w, None)
+        }
+        /// [`Switch::xf_now`] with an optional precomputed `opp_forecast(v, 15, 2, v.now ^ 0x0ff5)`
+        /// (bit-identical: the value comes from the same two samples).
+        fn xf_now_ofc(v: &View, w: i32, precomputed_ofc: Option<f32>) -> Vec<f32> {
             let me = v.me;
             let h = me.board.heights();
             let top = (w..w + 4).map(|x| h[x as usize]).max().unwrap_or(0);
             let soft: i32 = (0..10).filter(|&x| x < w || x >= w + 4).map(|x| (h[x as usize] - top).clamp(0, 8)).sum();
-            let ofc = opp_forecast(v, 15, 2, v.now as u64 ^ 0x0ff5);
+            let ofc = precomputed_ofc.unwrap_or_else(|| opp_forecast(v, 15, 2, v.now as u64 ^ 0x0ff5));
             vec![w as f32, plan_floor(&me.board, 4, Some(w)).hf as f32, soft as f32, ofc, v.opp.board.height_max() as f32,
                  me.total_incoming() as f32, v.opp.total_incoming() as f32, v3core::features::well_floor(&me.board, w) as f32]
         }
@@ -477,7 +531,69 @@ pub mod switch {
             features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
             f.to_vec()
         }
-        fn choose_inner(&mut self, v: &View) -> Option<Move> {
+        /// True when this decision will run the Normal bot *and* compute `opp_forecast(v, 15, 2)`
+        /// for the start predictor, so the forecast can be precomputed on helper workers.
+        ///
+        /// This mirrors the guard of the candidate block in [`Switch::choose_impl`]: mode Normal,
+        /// the rule/ridge triggers disabled (they are not part of the deployed settings), no forced
+        /// stack decision (`at`/`force`), and the V3_CANDTHR candidate condition true.
+        pub fn can_speculate_normal(&self, v: &View) -> bool {
+            if self.mode != Mode::Normal { return false; }
+            if pred_model().is_none() { return false; }
+            // a rule trigger (V3_TRIG) or the ridge model (V3_TMODEL) may start stacking on a
+            // different schedule and would make the precomputed forecast ambiguous
+            if v3core::cfg::var("V3_TRIG").is_ok() || tmodel().is_some() { return false; }
+            if self.at == Some(self.n) || self.force.contains(&self.n) { return false; }
+            let me = v.me;
+            let Some(thr) = v3core::cfg::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) else { return false; };
+            let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let max_inc: u32 = v3core::cfg::var("V3_CAND_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let cmin: u32 = v3core::cfg::var("V3_CAND_MIN").ok().and_then(|x| x.parse().ok()).unwrap_or(15);
+            let cgap: u32 = v3core::cfg::var("V3_CAND_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let rgap: u32 = v3core::cfg::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
+            let last_c = self.info.lock().unwrap().cand.last().map(|c| c.0);
+            let spaced = last_c.map_or(true, |c| self.n >= c + cgap) && (self.last_end == 0 || self.n >= self.last_end + rgap);
+            self.n >= cmin && spaced && me.pending + me.total_incoming() <= max_inc
+                && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr)
+        }
+
+        /// Prepare the Normal search without mutating the switch (that is `choose_with_ofc`'s job).
+        pub fn spec_normal_begin(&mut self, v: &View) -> Option<NormalSpec> {
+            if !self.can_speculate_normal(v) { return None; }
+            let cc = self.normal.as_any_mut()?.downcast_mut::<CcStyleBot>()?;
+            Some(cc.spec_begin(v))
+        }
+
+        /// [`Bot::choose`] with a precomputed opponent forecast and an optional speculative Normal
+        /// search. Identical to `choose` when `precomputed_ofc` is the same value `xf_now` would
+        /// compute and `spec` is the search `normal.choose` would run. If the stack trigger fires,
+        /// the speculative search is simply dropped (the normal bot is not called, exactly as in
+        /// `choose`) and the switch enters Stack mode with the already-known forecast.
+        pub fn choose_with_ofc(&mut self, v: &View, precomputed_ofc: Option<f32>, spec: Option<NormalSpec>) -> Option<Move> {
+            let m = self.choose_impl(v, precomputed_ofc, spec);
+            self.record_mode();
+            m
+        }
+
+        /// Publish the current mode for `v3_mode` (the same bookkeeping `Bot::choose` does).
+        fn record_mode(&mut self) {
+            let code = match self.mode { Mode::Normal => 0, Mode::Stack => 1, Mode::Ren => 2, Mode::Done => 3 };
+            self.info.lock().unwrap().mode_now = code;
+        }
+
+        pub fn choose_inner(&mut self, v: &View) -> Option<Move> { self.choose_impl(v, None, None) }
+
+        /// Run `self.normal.choose` (or the speculative equivalent, which is bit-identical).
+        fn normal_move(&mut self, v: &View, spec: &mut Option<NormalSpec>) -> Option<Move> {
+            if let Some(sp) = spec.take() {
+                if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+                    return cc.spec_finish(v, sp);
+                }
+            }
+            self.normal.choose(v)
+        }
+
+        fn choose_impl(&mut self, v: &View, precomputed_ofc: Option<f32>, mut spec: Option<NormalSpec>) -> Option<Move> {
             let me = v.me;
             // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision
             let skip_g: Option<u32> = v3core::cfg::var("V3_ATSKIP").ok().and_then(|x| x.parse().ok());
@@ -500,7 +616,11 @@ pub mod switch {
                         let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
                         let ko = (k * avg(me) / avg(v.opp).max(1.0)).round().clamp(4.0, 40.0) as usize;
                         let smp: usize = v3core::cfg::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
-                        let fc = opp_forecast(v, ko, smp, v.now as u64 ^ 0x0ff5);
+                        // reuse the speculative forecast only for the exact parameters xf_now uses
+                        let fc = match precomputed_ofc {
+                            Some(o) if ko == 15 && smp == 2 => o,
+                            _ => opp_forecast(v, ko, smp, v.now as u64 ^ 0x0ff5),
+                        };
                         self.info.lock().unwrap().ofc = fc;
                         fc <= mx
                     })
@@ -524,6 +644,9 @@ pub mod switch {
                     s > thr
                 }));
             // candidate moments (V3_CANDTHR): low well floor, nothing incoming; recorded for the start-decision data
+            // cache of the predictor's start features (well, xf, side) so the start block below does not run
+            // the opponent forecast and the 4 REN rollouts of `features_full` a second time for the same position
+            let mut cached_pred: Option<(i32, Vec<f32>, Vec<f32>)> = None;
             if self.mode == Mode::Normal && !trig {
                 if let Some(thr) = v3core::cfg::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
                     let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -539,8 +662,11 @@ pub mod switch {
                         if let Some(m) = pred_model() {
                             let thr: f32 = self.pred_thr.unwrap_or_else(|| v3core::cfg::var("V3_PRED_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(2.0));
                             let w = self.pick_well(me) as i32;
+                            let xf = Self::xf_now_ofc(v, w, precomputed_ofc);
+                            let side = Self::side_now(v);
                             let mut x = vec![v.now as f32 / 1000.0, self.n as f32];
-                            x.extend(Self::xf_now(v, w)); x.extend(Self::side_now(v));
+                            x.extend_from_slice(&xf); x.extend_from_slice(&side);
+                            cached_pred = Some((w, xf, side));
                             let e = m.predict(&x);
                             if v3core::cfg::var("V3_PREDLOG").is_ok() { eprintln!("PRED g{} n{} t{} well {} -> {:+.2}", self.gseed, self.n, v.now, w, e); }
                             // start-veto features: [r1 score, r1 input..., forecast rise within 4/8/16 slots of a stack in well w]
@@ -577,11 +703,17 @@ pub mod switch {
                 let mut i = self.info.lock().unwrap(); i.t = v.now; i.f = f.to_vec();
             }
             if self.mode == Mode::Normal && ((self.at == Some(self.n) && skip_g.is_none()) || self.force.contains(&self.n) || trig) {
-                let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
-                let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
+                // the predictor already computed exactly these side features on this position: reuse them
                 let mut f = [0f32; NF];
-                let bag = v3core::ccsearch::root_from_view(v).bag;
-                features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+                match cached_pred.as_ref() {
+                    Some((_, _, side)) => f.copy_from_slice(side),
+                    None => {
+                        let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                        let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
+                        let bag = v3core::ccsearch::root_from_view(v).bag;
+                        features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+                    }
+                }
                 let mut i = self.info.lock().unwrap();
                 if self.at.map_or(true, |a| a == self.n) { i.t = v.now; i.f = f.to_vec(); }
                 drop(i);
@@ -601,7 +733,12 @@ pub mod switch {
                 if v3core::cfg::var("V3_XF").is_ok() {
                     // extra decision features: chosen well, its standing fuel rows, how far the sides tower over it,
                     // opponent attack forecast over 15 of our pieces, opponent max height, garbage on its way to each side
-                    let xf = Self::xf_now(v, self.stack.w.st_well as i32);
+                    // the predictor already ran this exact forecast for the same well: do not search it again (60k nodes)
+                    let well = self.stack.w.st_well as i32;
+                    let xf = match cached_pred.as_ref() {
+                        Some((cw, xf, _)) if *cw == well => xf.clone(),
+                        _ => Self::xf_now_ofc(v, well, precomputed_ofc),
+                    };
                     self.info.lock().unwrap().xf = xf;
                 }
             }
@@ -621,7 +758,7 @@ pub mod switch {
                     if dead > dk {
                         if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK BROKEN n{} sp {} fuel {} dead {} -> normal", self.n, self.sp, p.hf, dead); }
                         self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                        return self.normal.choose(v);
+                        return self.normal_move(v, &mut spec);
                     }
                 }
                 if let Some(ab) = v3core::cfg::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
@@ -636,7 +773,7 @@ pub mod switch {
                             if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} sp {} fuel {} threat {:.1} -> {}", self.n, self.sp, p.hf, threat, if p.hf >= fmin { "ren" } else { "normal" }); }
                             if p.hf >= fmin { abort_ren = true; } else {
                                 self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                                return self.normal.choose(v);
+                                return self.normal_move(v, &mut spec);
                             }
                         }
                     }
@@ -729,7 +866,7 @@ pub mod switch {
                             drop(i);
                             if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} fuel {} -> normal", self.n, p.hf); }
                             self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                            return self.normal.choose(v);
+                            return self.normal_move(v, &mut spec);
                         }
                     }
                     if plan_on && self.stack.fire_now {
@@ -761,7 +898,7 @@ pub mod switch {
                                     self.mode = Mode::Ren;
                                 } else {
                                     self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                                    return self.normal.choose(v);
+                                    return self.normal_move(v, &mut spec);
                                 }
                             }
                         }
@@ -804,16 +941,16 @@ pub mod switch {
                         let rend: Option<f32> = v3core::cfg::var("V3_REND").ok().and_then(|x| x.parse().ok());
                         match ren_exec_best(v, self.stack.w.st_well as i32) {
                             Some((val, m)) => {
-                                if let (Some(th), true) = (rend, me.ren >= 0) { if val - 1.0 < th { return self.normal.choose(v); } }
+                                if let (Some(th), true) = (rend, me.ren >= 0) { if val - 1.0 < th { return self.normal_move(v, &mut spec); } }
                                 return Some(m);
                             }
-                            None => if rend.is_some() && me.ren >= 0 { return self.normal.choose(v); }
+                            None => if rend.is_some() && me.ren >= 0 { return self.normal_move(v, &mut spec); }
                         }
                     }
                     return self.renner.choose(v);
                 }
             }
-            self.normal.choose(v)
+            self.normal_move(v, &mut spec)
         }
     }
 

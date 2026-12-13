@@ -81,6 +81,114 @@ pub fn plan_floor(b: &Board, w: i32, fixed: Option<i32>) -> Plan {
     best.map(|b| b.1).unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Bitboard variants: column bitboards `col[x]` (bit y = cell (x, y)) instead of per-row scans.
+// All of these are exact rewrites of the row-based functions above (checked by the differential
+// tests at the bottom of this file); the evaluator uses them on the hot path.
+
+/// `plan(b, 4)` from column bitboards: skips `Board::heights()` and the unused `out_bump`.
+/// `top` must be `b.height_max()` (all rows at index >= top empty).
+pub fn plan_fast_cols(b: &Board, col: &[u64; 10], top: i32) -> Plan {
+    let mut g = 0;
+    while g < top && b.rows[g as usize].count_ones() == 9 { g += 1; }
+    let top_mask: u64 = if top >= 64 { u64::MAX } else { (1u64 << top) - 1 };
+    let mut pref = [u64::MAX; 11];
+    for i in 0..10 { pref[i + 1] = pref[i] & col[i]; }
+    let mut suff = [u64::MAX; 11];
+    for i in (0..10).rev() { suff[i] = suff[i + 1] & col[i]; }
+    let mut best: Option<((i32, i32, i32), Plan)> = None;
+    for s in 0..=6usize {
+        let out_full = pref[s] & suff[s + 4];
+        let well_full = col[s] & col[s + 1] & col[s + 2] & col[s + 3];
+        let valid = out_full & !well_full;
+        let hf = if g < top { (!(valid >> g)).trailing_zeros().min((top - g) as u32) as i32 } else { 0 };
+        let fuel_mask = if hf > 0 { ((1u64 << hf) - 1) << g } else { 0 };
+        let seeds = ((col[s] & fuel_mask).count_ones() + (col[s + 1] & fuel_mask).count_ones()
+            + (col[s + 2] & fuel_mask).count_ones() + (col[s + 3] & fuel_mask).count_ones()) as i32;
+        let above_mask = if g + hf < top { top_mask & !((1u64 << (g + hf)) - 1) } else { 0 };
+        let intrude = ((col[s] & above_mask).count_ones() + (col[s + 1] & above_mask).count_ones()
+            + (col[s + 2] & above_mask).count_ones() + (col[s + 3] & above_mask).count_ones()) as i32;
+        let centre = ((s as f32 + 2.0) - 5.0).abs();
+        let key = (hf, -intrude, -(centre * 2.0) as i32);
+        if best.as_ref().map_or(true, |(k, _)| key > *k) {
+            best = Some((key, Plan { w: 4, s: s as i32, hf, seeds, intrude, g, centre, out_bump: 0, res: 0, ftop: 0 }));
+        }
+    }
+    best.map(|b| b.1).unwrap_or_default()
+}
+
+/// `plan_floor(b, 4, fixed)` from column bitboards. `top` must be `b.height_max()`.
+pub fn plan_floor_cols(b: &Board, col: &[u64; 10], top: i32, fixed: Option<i32>) -> Plan {
+    if let Some(f) = fixed { if !(0..=6).contains(&f) { return Plan::default(); } }
+    let top_mask: u64 = if top >= 64 { u64::MAX } else { (1u64 << top) - 1 };
+    let mut pref = [u64::MAX; 11];
+    for i in 0..10 { pref[i + 1] = pref[i] & col[i]; }
+    let mut suff = [u64::MAX; 11];
+    for i in (0..10).rev() { suff[i] = suff[i + 1] & col[i]; }
+    let mut best: Option<((i32, i32, i32), Plan)> = None;
+    for s in 0..=6usize {
+        if let Some(f) = fixed { if f != s as i32 { continue; } }
+        let out_full = pref[s] & suff[s + 4];
+        let well_any = col[s] | col[s + 1] | col[s + 2] | col[s + 3];
+        let clean = out_full & !well_any;
+        let out_in = out_full & top_mask;
+        let ftop = if out_in == 0 { 0 } else { 64 - out_in.leading_zeros() as i32 };
+        let low_mask: u64 = if ftop >= 64 { u64::MAX } else { (1u64 << ftop) - 1 };
+        let not_clean = !clean & low_mask;
+        let stop_y = if not_clean == 0 { -1 } else { 63 - not_clean.leading_zeros() as i32 };
+        let mut hf = ftop - 1 - stop_y;
+        let mut y = stop_y;
+        let above = top_mask & !low_mask;
+        let mut intrude = ((col[s] & above).count_ones() + (col[s + 1] & above).count_ones()
+            + (col[s + 2] & above).count_ones() + (col[s + 3] & above).count_ones()) as i32;
+        let wellmask: u16 = 0b1111u16 << s;
+        let outside: u16 = FULL & !wellmask;
+        let mut r: i32 = 0;
+        let mut res_rows: [u16; 2] = [0; 2]; // upper first
+        let mut seeds = 0;
+        while r < 2 && y >= 0 && b.rows[y as usize] & outside == outside && b.rows[y as usize] & wellmask != wellmask {
+            res_rows[r as usize] = (b.rows[y as usize] & wellmask) >> s;
+            hf += 1; seeds += (b.rows[y as usize] & wellmask).count_ones() as i32; y -= 1; r += 1;
+        }
+        let res = match r { 1 => res_rows[0] as i32, 2 => (res_rows[1] | res_rows[0] << 4) as i32, _ => 0 };
+        if seeds != 0 && (seeds != 3 && seeds != 6 || (seedq() && seed_quality(res) == 0)) { hf -= r; intrude += seeds; }
+        let centre = ((s as f32 + 2.0) - 5.0).abs();
+        let key = (hf - intrude, -intrude, -(centre * 2.0) as i32);
+        if best.as_ref().map_or(true, |(k, _)| key > *k) {
+            best = Some((key, Plan { w: 4, s: s as i32, hf, seeds, intrude, g: y + 1, centre, out_bump: 0, res, ftop }));
+        }
+    }
+    best.map(|b| b.1).unwrap_or_default()
+}
+
+/// `well_floor(b, well)` from column bitboards.
+pub fn well_floor_cols(col: &[u64; 10], well: i32) -> i32 {
+    let occ = col[well as usize] | col[well as usize + 1] | col[well as usize + 2] | col[well as usize + 3];
+    (!occ).trailing_zeros().min(40) as i32
+}
+
+/// `side_holes_from(b, well, y0)` from column bitboards / heights.
+pub fn side_holes_from_cols(col: &[u64; 10], h: &[i32; 10], well: i32, y0: i32) -> i32 {
+    let y0 = y0.max(0);
+    let mut n = 0;
+    for x in 0..10i32 {
+        if x >= well && x < well + 4 { continue; }
+        let hx = h[x as usize];
+        if hx > y0 {
+            let mask = ((1u64 << hx) - 1) & !((1u64 << y0) - 1);
+            n += (!col[x as usize] & mask).count_ones() as i32;
+        }
+    }
+    n
+}
+
+/// `hole_col_excess(b, well, hc)` from column heights.
+pub fn hole_col_excess_h(h: &[i32; 10], well: i32, hc: Option<i32>) -> i32 {
+    let Some(hc) = hc else { return 0 };
+    let m = (0..10).filter(|&x| (x < well || x >= well + 4) && x != hc).map(|x| h[x as usize]).min().unwrap_or(0);
+    (h[hc as usize] - m).max(0)
+}
+
 fn seedq() -> bool { static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *Q.get_or_init(|| crate::cfg::var("V3_SEEDQ").map_or(false, |x| x == "1")) }
 
 /// Strength of a centre 4-wide seed (residue code from `plan_floor`): % of samples reaching 15+ REN on
@@ -165,6 +273,174 @@ pub fn features_full(b: &Board, cur: Option<Piece>, queue: &[Piece], bag_left: u
     };
     put(ec / 4.0);
     put(ea / 4.0);
+}
+
+#[cfg(test)]
+pub mod testutil {
+    use super::*;
+
+    /// xorshift64*: deterministic and dependency-free (tests only).
+    pub struct Rng(pub u64);
+    impl Rng {
+        pub fn new(seed: u64) -> Rng { Rng(seed | 1) }
+        pub fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        pub fn below(&mut self, n: u32) -> u32 { (self.next() % n as u64) as u32 }
+        pub fn f(&mut self) -> f64 { (self.next() >> 11) as f64 / 9_007_199_254_740_992.0 }
+    }
+
+    /// Column bitboards and heights from a board (same definition as `Board::heights`).
+    pub fn cols_heights(b: &Board) -> ([u64; 10], [i32; 10]) {
+        let mut col = [0u64; 10];
+        for y in 0..40usize {
+            let mut r = b.rows[y];
+            while r != 0 {
+                let x = r.trailing_zeros() as usize;
+                col[x] |= 1u64 << y;
+                r &= r - 1;
+            }
+        }
+        let mut h = [0i32; 10];
+        for x in 0..10 { h[x] = if col[x] == 0 { 0 } else { 64 - col[x].leading_zeros() as i32 }; }
+        (col, h)
+    }
+
+    /// Random board, mixing per-column stacks (with holes), a 4-wide well with side towers,
+    /// garbage rows (9 cells), random row masks and the empty board.
+    pub fn random_board(rng: &mut Rng) -> Board {
+        let mut b = Board::default();
+        match rng.below(8) {
+            0 => return b,
+            1 => {
+                let n = rng.below(41) as usize;
+                for y in 0..n { b.rows[y] = rng.next() as u16 & FULL; }
+                return b;
+            }
+            _ => {}
+        }
+        if rng.below(3) == 0 {
+            let g = rng.below(5) as usize;
+            let hole = rng.below(10);
+            let mask = FULL & !(1u16 << hole);
+            for y in 0..g { b.rows[y] = mask; }
+        }
+        let well_mode = rng.below(2) == 0;
+        let s = rng.below(7) as i32;
+        let base = if well_mode { rng.below(7) as i32 } else { 0 };
+        for x in 0..10i32 {
+            let inwell = well_mode && x >= s && x < s + 4;
+            let h = if inwell {
+                base + rng.below(5) as i32
+            } else if well_mode {
+                (base + 2 + rng.below(23) as i32).min(24)
+            } else {
+                rng.below(25) as i32
+            };
+            let dense = 0.55 + rng.f() * 0.45;
+            for y in 0..h {
+                let solid_bottom = (y as usize) < base as usize;
+                let p = if inwell { 0.10 } else { dense };
+                if solid_bottom || rng.f() < p { b.rows[y as usize] |= 1u16 << x; }
+            }
+        }
+        b
+    }
+}
+
+#[cfg(test)]
+mod bitboard_tests {
+    use super::testutil::{cols_heights, random_board, Rng};
+    use super::*;
+
+    fn same_plan(a: &Plan, b: &Plan) -> bool {
+        a.w == b.w && a.s == b.s && a.hf == b.hf && a.seeds == b.seeds && a.intrude == b.intrude
+            && a.g == b.g && a.centre == b.centre && a.out_bump == b.out_bump && a.res == b.res && a.ftop == b.ftop
+    }
+    /// `plan_fast_cols` deliberately skips `out_bump` (unused by the evaluator).
+    fn same_plan_core(a: &Plan, b: &Plan) -> bool {
+        a.w == b.w && a.s == b.s && a.hf == b.hf && a.seeds == b.seeds && a.intrude == b.intrude
+            && a.g == b.g && a.centre == b.centre && a.res == b.res && a.ftop == b.ftop
+    }
+
+    #[test]
+    fn cols_heights_matches_board() {
+        let mut rng = Rng::new(0xc011);
+        for _ in 0..20_000 {
+            let b = random_board(&mut rng);
+            let (col, h) = cols_heights(&b);
+            assert_eq!(h, b.heights());
+            for x in 0..10 {
+                for y in 0..40 { assert_eq!(col[x] >> y & 1 == 1, b.rows[y] >> x & 1 == 1); }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_fast_cols_matches_plan() {
+        let mut rng = Rng::new(0x9a11);
+        for i in 0..500_000u32 {
+            let b = random_board(&mut rng);
+            let (col, _) = cols_heights(&b);
+            let top = b.height_max();
+            let want = plan(&b, 4);
+            let got = plan_fast_cols(&b, &col, top);
+            assert!(same_plan_core(&want, &got), "i={i}\nboard={b:?}\nwant={want:?}\ngot={got:?}");
+        }
+    }
+
+    #[test]
+    fn plan_floor_cols_matches_plan_floor() {
+        let mut rng = Rng::new(0xf100);
+        let fixeds: [Option<i32>; 9] = [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7)];
+        for i in 0..500_000u32 {
+            let b = random_board(&mut rng);
+            let (col, _) = cols_heights(&b);
+            let top = b.height_max();
+            let fixed = fixeds[i as usize % fixeds.len()];
+            let want = plan_floor(&b, 4, fixed);
+            let got = plan_floor_cols(&b, &col, top, fixed);
+            assert!(same_plan(&want, &got), "i={i} fixed={fixed:?}\nboard={b:?}\nwant={want:?}\ngot={got:?}");
+        }
+    }
+
+    #[test]
+    fn well_floor_cols_matches_well_floor() {
+        let mut rng = Rng::new(0xf1002);
+        for _ in 0..500_000u32 {
+            let b = random_board(&mut rng);
+            let (col, _) = cols_heights(&b);
+            let well = rng.below(7) as i32;
+            assert_eq!(well_floor(&b, well), well_floor_cols(&col, well));
+        }
+    }
+
+    #[test]
+    fn side_holes_from_cols_matches_side_holes_from() {
+        let mut rng = Rng::new(0xf1003);
+        for _ in 0..500_000u32 {
+            let b = random_board(&mut rng);
+            let (col, h) = cols_heights(&b);
+            let well = rng.below(7) as i32;
+            let y0 = rng.below(45) as i32 - 3;
+            assert_eq!(side_holes_from(&b, well, y0), side_holes_from_cols(&col, &h, well, y0));
+        }
+    }
+
+    #[test]
+    fn hole_col_excess_h_matches_hole_col_excess() {
+        let mut rng = Rng::new(0xf1004);
+        for _ in 0..500_000u32 {
+            let b = random_board(&mut rng);
+            let (_, h) = cols_heights(&b);
+            let well = rng.below(7) as i32;
+            let hc = if rng.below(4) == 0 { None } else { Some(rng.below(10) as i32) };
+            assert_eq!(hole_col_excess(&b, well, hc), hole_col_excess_h(&h, well, hc));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -9,11 +9,18 @@
 //!   * per-rotation collision masks precomputed for every legal centre x
 //!     (one AND per occupied row),
 //!   * per-column bitboards for O(1)-ish hard-drop distance,
-//!   * a `u32` packed BFS state and a fixed visited bitset,
+//!   * a `u32` packed BFS state and fixed visited bitsets with power-of-two
+//!     indexing (no multiplications/divisions on the hot path),
 //!   * a small open-addressing dedupe table instead of a linear scan,
 //!   * a bottom-state flag that skips re-computing the drop for soft-dropped
 //!     states,
-//!   * reusable thread-local scratch buffers.
+//!   * reusable thread-local scratch buffers and a short touched-slot list for
+//!     the dedupe table,
+//!   * a phase-1 replay table (the empty-board BFS, projected onto the first
+//!     pop of every `(x, y, rot)`),
+//!   * a phase-1-only shortcut on overhang-free boards, where phase 2 provably
+//!     adds neither a placement nor a better time,
+//!   * a `BoardCtx` shared by every piece generated on the same board.
 //!
 //! No code from `third_party/` was read or used.
 
@@ -23,12 +30,17 @@ use crate::board::{Board, Placement, H, W};
 use crate::movegen::{Move, INPUT_MS, SOFT_ROW_MS};
 use crate::piece::{kicks, Piece, Spin, ALL_PIECES, CELLS};
 
+/// Power-of-two state layout: `((y + 2) << 6) | ((x + 2) << 2) | rot`.
+/// x in -2..12 (4 bits with the +2 bias), y in -2..42, rot in 0..4.
+const NBASE: usize = 44 * 16 * 4; // 2816
+const SEEN3_WORDS: usize = (NBASE * 3 + 63) / 64; // 132
+const EXP_WORDS: usize = NBASE / 64; // 44
 
-const NX: usize = 14; // x in -2..12, same layout as the reference visited array
-const NY: usize = 44; // y in -2..42
-const NSTATE: usize = NX * NY * 4 * 3;
-const SEEN_WORDS: usize = (NSTATE + 63) / 64;
-const EXP_WORDS: usize = (NX * NY * 4 + 63) / 64;
+#[inline(always)]
+fn bidx(x: i32, y: i32, r: u8) -> usize {
+    debug_assert!(x >= -2 && x < 14 && y >= -2 && y < 42 && r < 4);
+    (((y + 2) as usize) << 6) | (((x + 2) as usize) << 2) | (r as usize)
+}
 
 // ---------------------------------------------------------------------------
 // Precomputed piece geometry
@@ -161,6 +173,7 @@ fn build_tables() -> Tables {
 // Board context: rows plus per-column occupancy bitboards
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Ctx {
     rows: [u16; H as usize],
     col: [u64; 10],
@@ -244,6 +257,46 @@ impl Ctx {
     }
 }
 
+/// Board-derived context shared by every piece generated on one board.
+/// Scans only the occupied rows (`0..board.height_max()`) and caches the top.
+#[derive(Clone)]
+pub struct BoardCtx {
+    ctx: Ctx,
+    top: i32,
+}
+
+impl BoardCtx {
+    pub fn new(board: &Board) -> BoardCtx {
+        let top = board.height_max();
+        let mut col = [0u64; 10];
+        for y in 0..top as usize {
+            let mut m = board.rows[y];
+            while m != 0 {
+                let x = m.trailing_zeros() as usize;
+                col[x] |= 1u64 << y;
+                m &= m - 1;
+            }
+        }
+        BoardCtx { ctx: Ctx { rows: board.rows, col }, top }
+    }
+
+    #[inline]
+    pub fn cols(&self) -> &[u64; 10] { &self.ctx.col }
+
+    #[inline]
+    pub fn top(&self) -> i32 { self.top }
+
+    #[inline]
+    pub fn heights(&self) -> [i32; 10] {
+        let mut h = [0i32; 10];
+        for x in 0..10 {
+            let c = self.ctx.col[x];
+            h[x] = if c == 0 { 0 } else { 64 - c.leading_zeros() as i32 };
+        }
+        h
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-piece blocked bitboards: bit (y + 4) of blk[r][x] is set iff the piece in
 // rotation r with centre (x, y) overlaps a block or the floor.  Rows >= 40 are empty.
@@ -269,6 +322,23 @@ impl Blk {
             }
         }
         Blk { b, xmin, xmax }
+    }
+
+    /// True when the blocked y-states of every (rotation, centre x) are a
+    /// contiguous run from bit 0, i.e. the piece meets no overhang or pocket
+    /// anywhere on this board: every column is solid from the floor up as far
+    /// as this piece can reach.
+    #[inline]
+    fn no_overhang(&self, nrot: usize) -> bool {
+        for r in 0..nrot {
+            for x in self.xmin[r]..=self.xmax[r] {
+                let v = self.b[r][x as usize];
+                if v & v.wrapping_add(1) != 0 {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Same result as `Ctx::fits(&shapes[r], x, y)`.
@@ -314,12 +384,6 @@ fn unpack(s: u32) -> (i32, i32, u8, u8, u8, bool, bool) {
     (x, y, r, k, inputs, dropped, bottom)
 }
 
-#[inline(always)]
-fn state_idx(x: i32, y: i32, r: u8, k: u8) -> usize {
-    debug_assert!(x >= -2 && x < 12 && y >= -2 && y < 42);
-    ((((y + 2) as usize * NX + (x + 2) as usize) * 4 + r as usize) * 3) + k as usize
-}
-
 // ---------------------------------------------------------------------------
 // Dedupe table
 // ---------------------------------------------------------------------------
@@ -327,6 +391,8 @@ fn state_idx(x: i32, y: i32, r: u8, k: u8) -> usize {
 struct Dedup {
     /// (key << 16) | (relative output index + 1); 0 = empty.
     entries: Vec<u64>,
+    /// Slots written since the last clear (only these need zeroing).
+    touched: Vec<u16>,
     mask: usize,
     len: usize,
 }
@@ -335,6 +401,7 @@ impl Dedup {
     fn new() -> Dedup {
         Dedup {
             entries: vec![0u64; 128],
+            touched: Vec::with_capacity(64),
             mask: 127,
             len: 0,
         }
@@ -342,7 +409,8 @@ impl Dedup {
 
     #[inline]
     fn clear(&mut self) {
-        self.entries.fill(0);
+        for &i in self.touched.iter() { self.entries[i as usize] = 0; }
+        self.touched.clear();
         self.len = 0;
     }
 
@@ -357,6 +425,7 @@ impl Dedup {
             if e == 0 {
                 let rel = (out.len() - base) as u64;
                 self.entries[h] = (key << 16) | (rel + 1);
+                self.touched.push(h as u16);
                 out.push(mv);
                 self.len += 1;
                 return;
@@ -388,6 +457,10 @@ impl Dedup {
             }
             new_entries[h] = e;
         }
+        self.touched.clear();
+        for (i, &e) in new_entries.iter().enumerate() {
+            if e != 0 { self.touched.push(i as u16); }
+        }
         self.entries = new_entries;
         self.mask = new_mask;
     }
@@ -398,36 +471,45 @@ impl Dedup {
 // ---------------------------------------------------------------------------
 
 struct Work {
-    seen: [u64; SEEN_WORDS],
-    /// (x, y, rot) whose successors were already generated (by a state of any kind)
+    /// Three bits per (x, y, rot): the reference's last-input-kind 0/1/2.
+    /// (Kept for non-T pieces too: a cheaper phase-2 arrival with another kind
+    /// must still be queued, exactly like the reference.)
+    seen3: [u64; SEEN3_WORDS],
+    /// (x, y, rot) whose successors were already generated.  Generating them
+    /// twice is a no-op in the reference (every push hits `seen`), so once is
+    /// enough.
     expanded: [u64; EXP_WORDS],
     q: Vec<u32>,
     q2: Vec<u32>,
     dedup: Dedup,
     /// Hard-drop landing y at spawn height for each (x, rot), or -1000.
     spawn_land: [i32; 40],
+    /// Inputs of the phase-1 state at spawn height for each (x, rot), or 255.
+    spawn_inputs: [u8; 40],
 }
 
 impl Work {
     fn new() -> Work {
         Work {
-            seen: [0; SEEN_WORDS],
+            seen3: [0; SEEN3_WORDS],
             expanded: [0; EXP_WORDS],
             q: Vec::with_capacity(512),
             q2: Vec::with_capacity(128),
             dedup: Dedup::new(),
             spawn_land: [-1000; 40],
+            spawn_inputs: [255; 40],
         }
     }
 
     #[inline]
     fn reset(&mut self) {
-        self.seen.fill(0);
+        self.seen3.fill(0);
         self.expanded.fill(0);
         self.q.clear();
         self.q2.clear();
         self.dedup.clear();
         self.spawn_land.fill(-1000);
+        self.spawn_inputs.fill(255);
     }
 }
 
@@ -438,7 +520,7 @@ thread_local! {
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn try_push(
-    seen: &mut [u64; SEEN_WORDS],
+    seen: &mut [u64; SEEN3_WORDS],
     q: &mut Vec<u32>,
     x: i32,
     y: i32,
@@ -448,7 +530,7 @@ fn try_push(
     dropped: bool,
     bottom: bool,
 ) {
-    let i = state_idx(x, y, r, k);
+    let i = bidx(x, y, r) * 3 + k as usize;
     let w = i >> 6;
     let b = 1u64 << (i & 63);
     if seen[w] & b == 0 {
@@ -528,9 +610,17 @@ fn emit_move(
 
 struct P1Trace {
     sy: i32,
-    /// (x, y, rot, kind, inputs) in BFS pop order
+    /// (x, y, rot, kind, inputs) in BFS pop order.
     states: Vec<(i8, i8, u8, u8, u8)>,
-    seen: [u64; SEEN_WORDS],
+    /// First pop of each (x, y, rot) in BFS pop order (non-T).  Within phase 1 the
+    /// BFS depth is non-decreasing, so the first pop of a state has the fewest
+    /// inputs; later pops of the same non-T state emit the identical move.
+    states1: Vec<(i8, i8, u8, u8)>,
+    /// First pop of each (x, rot) in BFS pop order (non-T).  On a board with no
+    /// overhang every state with a given (x, rot) hard-drops to the same cells, so
+    /// only the first (cheapest) one can ever win the dedupe.
+    emit1: Vec<(i8, i8, u8, u8)>,
+    seen3: [u64; SEEN3_WORDS],
     expanded: [u64; EXP_WORDS],
     rowmin: i32,
     miny: i32,
@@ -554,10 +644,10 @@ fn build_p1_trace(p: Piece) -> P1Trace {
         ctx.fits(sh, x, y)
     };
     let (sx, sy) = if test(&shapes[0], 4, 19) { (4, 19) } else { (4, 20) };
-    let mut seen = [0u64; SEEN_WORDS];
+    let mut seen = [0u64; SEEN3_WORDS];
     let mut expanded = [0u64; EXP_WORDS];
     let mut q: Vec<u32> = Vec::new();
-    let i = state_idx(sx, sy, 0, 0);
+    let i = bidx(sx, sy, 0) * 3;
     seen[i >> 6] |= 1u64 << (i & 63);
     q.push(pack(sx, sy, 0, 0, 0, false, false));
     let mut states = Vec::new();
@@ -567,9 +657,9 @@ fn build_p1_trace(p: Piece) -> P1Trace {
         head += 1;
         let (x, y, r, k, inputs, dropped, _) = unpack(s);
         states.push((x as i8, y as i8, r, k, inputs));
-        let ei = state_idx(x, y, r, 0) / 3;
-        if expanded[ei >> 6] >> (ei & 63) & 1 == 1 { continue; }
-        expanded[ei >> 6] |= 1u64 << (ei & 63);
+        let bi = bidx(x, y, r);
+        if expanded[bi >> 6] >> (bi & 63) & 1 == 1 { continue; }
+        expanded[bi >> 6] |= 1u64 << (bi & 63);
         let ni = inputs.saturating_add(1);
         let sh = &shapes[r as usize];
         if test(sh, x - 1, y) { try_push(&mut seen, &mut q, x - 1, y, r, 0, ni, dropped, false); }
@@ -591,45 +681,118 @@ fn build_p1_trace(p: Piece) -> P1Trace {
         }
     }
     let miny = states.iter().map(|s| s.1 as i32).min().unwrap_or(i32::MIN);
-    P1Trace { sy, states, seen, expanded, rowmin, miny }
+    // Projections for non-T pieces: one state per (x, y, rot), then one per (x, rot).
+    let mut states1 = Vec::with_capacity(states.len());
+    let mut emit1 = Vec::with_capacity(states.len());
+    if p != Piece::T {
+        let mut have_xy = [0u64; EXP_WORDS];
+        let mut have_x: u64 = 0;
+        for &(x, y, r, _k, inputs) in states.iter() {
+            let bi = bidx(x as i32, y as i32, r);
+            if have_xy[bi >> 6] >> (bi & 63) & 1 == 0 {
+                have_xy[bi >> 6] |= 1u64 << (bi & 63);
+                states1.push((x, y, r, inputs));
+            }
+            let xi = ((x as i32 + 2) as u32) * 4 + r as u32;
+            if have_x & (1u64 << xi) == 0 {
+                have_x |= 1u64 << xi;
+                emit1.push((x, y, r, inputs));
+            }
+        }
+    }
+    P1Trace { sy, states, states1, emit1, seen3: seen, expanded, rowmin, miny }
 }
 
-fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &mut Work) {
+fn gen_piece_ctx(ctx: &BoardCtx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &mut Work) {
     let tbl = tables();
     let pidx = p as usize;
     let shapes = &tbl.shapes[pidx];
     let sh0 = &shapes[0];
 
-    let (sx, sy) = if ctx.fits(sh0, 4, 19) {
+    let (sx, sy) = if ctx.ctx.fits(sh0, 4, 19) {
         (4, 19)
-    } else if ctx.fits(sh0, 4, 20) {
+    } else if ctx.ctx.fits(sh0, 4, 20) {
         (4, 20)
     } else {
         return;
     };
 
-    w.reset();
-    let blk = Blk::new(ctx, shapes, if p == Piece::O { 1 } else { 4 });
     let base = out.len();
     let hold_in = hold_flag as u8;
-
     let tr = &p1_traces()[pidx];
-    let top = ctx.col.iter().map(|&c| 64 - c.leading_zeros() as i32).max().unwrap();
-    let first_phase = if sy == tr.sy && top <= tr.rowmin && top + 5 < tr.miny {
-        w.seen = tr.seen;
+    let blk = Blk::new(&ctx.ctx, shapes, if p == Piece::O { 1 } else { 4 });
+
+    // --- Fast path on overhang-free boards ---------------------------------
+    // When no column has a hole/pocket anywhere this piece can reach, every
+    // legal placement is already emitted by phase 1 (moves and rotations at
+    // spawn height, then a hard drop) as soon as the spawn area is empty:
+    // top <= tr.rowmin makes every phase-1 state of the empty-board trace fit
+    // (its lowest tested cells are at row >= rowmin).  On such a board any
+    // legal placement has the same cells as its hard drop from spawn height,
+    // so phase 1 already emitted it; and any phase-2 path reaching it pays one
+    // extra input for its soft drop plus `sy - fy` soft rows, so it can never
+    // beat the phase-1 time of the same placement in the dedupe.
+    // T is excluded: a late rotation can turn the same cells into a T-spin,
+    // which is a distinct dedupe key.
+    if p != Piece::T && sy == tr.sy && ctx.top <= tr.rowmin
+        && blk.no_overhang(if p == Piece::O { 1 } else { 4 })
+    {
+        w.dedup.clear();
+        if p == Piece::O {
+            // O never rotates: phase 1 is the 9 horizontal placements in BFS order.
+            const O_ORDER: [i8; 9] = [4, 3, 5, 2, 6, 1, 7, 0, 8];
+            let sh = &shapes[0];
+            for &x in O_ORDER.iter() {
+                let x = x as i32;
+                let fy = blk.drop_y(0, x, sy);
+                let inputs = (x - 4).unsigned_abs() as u8;
+                emit_move(&ctx.ctx, p, sh, x, sy, fy, 0, 0, inputs, false, sy, hold_in, hold_flag, out, &mut w.dedup, base);
+            }
+        } else {
+            for &(x, y, r, inputs) in tr.emit1.iter() {
+                let (xi, yi) = (x as i32, y as i32);
+                let fy = blk.drop_y(r as usize, xi, yi);
+                emit_move(&ctx.ctx, p, &shapes[r as usize], xi, yi, fy, r, 0, inputs, false, sy, hold_in, hold_flag, out, &mut w.dedup, base);
+            }
+        }
+        return;
+    }
+
+    // --- General path -------------------------------------------------------
+    w.reset();
+
+    let first_phase = if sy == tr.sy && ctx.top <= tr.rowmin && ctx.top + 5 < tr.miny {
+        // Phase 1 is the empty-board BFS: replay it (and queue its soft drops).
+        w.seen3 = tr.seen3;
         w.expanded = tr.expanded;
-        for &(x, y, r, k, inputs) in tr.states.iter() {
-            let (x, y) = (x as i32, y as i32);
-            let fy = blk.drop_y(r as usize, x, y);
-            emit_move(ctx, p, &shapes[r as usize], x, y, fy, r, k, inputs, false, sy, hold_in, hold_flag, out, &mut w.dedup, base);
-            if fy != y {
-                try_push(&mut w.seen, &mut w.q2, x, fy, r, 0, inputs.saturating_add(1), true, true);
+        if p == Piece::T {
+            for &(x, y, r, k, inputs) in tr.states.iter() {
+                let (xi, yi) = (x as i32, y as i32);
+                let fy = blk.drop_y(r as usize, xi, yi);
+                emit_move(&ctx.ctx, p, &shapes[r as usize], xi, yi, fy, r, k, inputs, false, sy, hold_in, hold_flag, out, &mut w.dedup, base);
+                if fy != y as i32 {
+                    try_push(&mut w.seen3, &mut w.q2, xi, fy, r, 0, inputs.saturating_add(1), true, true);
+                }
+            }
+        } else {
+            for &(x, y, r, inputs) in tr.states1.iter() {
+                let (xi, yi) = (x as i32, y as i32);
+                let fy = blk.drop_y(r as usize, xi, yi);
+                emit_move(&ctx.ctx, p, &shapes[r as usize], xi, yi, fy, r, 0, inputs, false, sy, hold_in, hold_flag, out, &mut w.dedup, base);
+                if yi == sy {
+                    let ci = (xi as usize) * 4 + r as usize;
+                    w.spawn_land[ci] = fy;
+                    w.spawn_inputs[ci] = inputs;
+                }
+                if fy != yi {
+                    try_push(&mut w.seen3, &mut w.q2, xi, fy, r, 0, inputs.saturating_add(1), true, true);
+                }
             }
         }
         1u8
     } else {
-        let i = state_idx(sx, sy, 0, 0);
-        w.seen[i >> 6] |= 1u64 << (i & 63);
+        let i = bidx(sx, sy, 0) * 3;
+        w.seen3[i >> 6] |= 1u64 << (i & 63);
         w.q.push(pack(sx, sy, 0, 0, 0, false, false));
         0u8
     };
@@ -659,46 +822,58 @@ fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &
                     cached
                 } else {
                     let f = blk.drop_y(r as usize, x, y);
-                    if y == sy {
+                    if y == sy && phase == 0 {
                         w.spawn_land[ci] = f;
+                        w.spawn_inputs[ci] = inputs;
                     }
                     f
                 }
             };
 
-            emit_move(
-                ctx,
-                p,
-                sh,
-                x,
-                y,
-                fy,
-                r,
-                k,
-                inputs,
-                dropped,
-                sy,
-                hold_in,
-                hold_flag,
-                out,
-                &mut w.dedup,
-                base,
-            );
+            // A phase-2 state that hard-drops to the same placement phase 1
+            // already emitted (from the spawn-height state, with spawn_inputs)
+            // can never win the dedupe when its own time is not smaller.
+            let mut skip_emit = false;
+            if phase == 1 && p != Piece::T && fy == w.spawn_land[ci] {
+                let soft = (sy - fy).max(0) as u32;
+                if inputs as u32 + soft >= w.spawn_inputs[ci] as u32 { skip_emit = true; }
+            }
+            if !skip_emit {
+                emit_move(
+                    &ctx.ctx,
+                    p,
+                    sh,
+                    x,
+                    y,
+                    fy,
+                    r,
+                    k,
+                    inputs,
+                    dropped,
+                    sy,
+                    hold_in,
+                    hold_flag,
+                    out,
+                    &mut w.dedup,
+                    base,
+                );
+            }
 
-            // Successors depend only on (x, y, rot): if a state with another last-input
-            // kind already generated them, every push below would hit `seen` and do nothing.
-            let ei = state_idx(x, y, r, 0) / 3;
-            if w.expanded[ei >> 6] >> (ei & 63) & 1 == 1 { continue; }
-            w.expanded[ei >> 6] |= 1u64 << (ei & 63);
+            // Successors depend only on (x, y, rot); the reference re-expands
+            // states that differ only in the last-input kind, but every push of
+            // the second expansion hits `seen`, so once is enough.
+            let bi = bidx(x, y, r);
+            if w.expanded[bi >> 6] >> (bi & 63) & 1 == 1 { continue; }
+            w.expanded[bi >> 6] |= 1u64 << (bi & 63);
 
             let ni = inputs.saturating_add(1);
 
             // left / right
             if blk.fits(r as usize, x - 1, y) {
-                try_push(&mut w.seen, &mut w.q, x - 1, y, r, 0, ni, dropped, false);
+                try_push(&mut w.seen3, &mut w.q, x - 1, y, r, 0, ni, dropped, false);
             }
             if blk.fits(r as usize, x + 1, y) {
-                try_push(&mut w.seen, &mut w.q, x + 1, y, r, 0, ni, dropped, false);
+                try_push(&mut w.seen3, &mut w.q, x + 1, y, r, 0, ni, dropped, false);
             }
 
             // rotations (O never rotates in the reference search)
@@ -712,7 +887,7 @@ fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &
                         let ny = y + ky as i32;
                         if blk.fits(to as usize, nx, ny) {
                             let kind = if ki == 4 { 2 } else { 1 };
-                            try_push(&mut w.seen, &mut w.q, nx, ny, to, kind, ni, dropped, false);
+                            try_push(&mut w.seen3, &mut w.q, nx, ny, to, kind, ni, dropped, false);
                             break;
                         }
                     }
@@ -722,9 +897,9 @@ fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &
             // soft drop (phase 2 only)
             if fy != y {
                 if phase == 0 {
-                    try_push(&mut w.seen, &mut w.q2, x, fy, r, 0, ni, true, true);
+                    try_push(&mut w.seen3, &mut w.q2, x, fy, r, 0, ni, true, true);
                 } else {
-                    try_push(&mut w.seen, &mut w.q, x, fy, r, 0, ni, true, true);
+                    try_push(&mut w.seen3, &mut w.q, x, fy, r, 0, ni, true, true);
                 }
             }
         }
@@ -733,10 +908,19 @@ fn gen_piece_ctx(ctx: &Ctx, p: Piece, hold_flag: bool, out: &mut Vec<Move>, w: &
 
 /// Same signature and result set as `v3core::movegen::gen_piece`.
 pub fn fast_gen_piece(board: &Board, p: Piece, hold_flag: bool, out: &mut Vec<Move>) {
-    let ctx = Ctx::new(board);
+    let ctx = BoardCtx::new(board);
     WORK.with(|w| {
         let mut w = w.borrow_mut();
         gen_piece_ctx(&ctx, p, hold_flag, out, &mut w);
+    });
+}
+
+/// Generate one piece on a board whose context is already built (shared by
+/// every piece of the same board).
+pub fn fast_gen_piece_ctx(ctx: &BoardCtx, p: Piece, hold_flag: bool, out: &mut Vec<Move>) {
+    WORK.with(|w| {
+        let mut w = w.borrow_mut();
+        gen_piece_ctx(ctx, p, hold_flag, out, &mut w);
     });
 }
 
@@ -750,7 +934,7 @@ pub fn fast_gen_moves(
     out: &mut Vec<Move>,
 ) {
     out.clear();
-    let ctx = Ctx::new(board);
+    let ctx = BoardCtx::new(board);
     WORK.with(|w| {
         let mut w = w.borrow_mut();
         gen_piece_ctx(&ctx, current, false, out, &mut w);
@@ -767,4 +951,125 @@ pub fn fast_gen_moves(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+    use crate::board::FULL;
+    use crate::game::Rng;
+
+    fn random_rows(rng: &mut Rng, maxh: u32) -> Board {
+        let mut b = Board::default();
+        let top = rng.below(maxh + 1) as usize;
+        for y in 0..top {
+            b.rows[y] = (rng.next_u64() as u16) & FULL;
+            if b.rows[y] == FULL { b.rows[y] &= !(1 << rng.below(10)); }
+        }
+        b
+    }
+
+    fn random_cols(rng: &mut Rng, maxh: u32) -> Board {
+        let mut b = Board::default();
+        for x in 0..10usize {
+            let h = rng.below(maxh + 1);
+            for y in 0..h as usize { b.rows[y] |= 1 << x; }
+        }
+        b
+    }
+
+    fn random_holes(rng: &mut Rng, maxh: u32) -> Board {
+        let mut b = random_cols(rng, maxh);
+        for x in 0..10usize {
+            if rng.below(3) == 0 {
+                let h = b.height(x as i32);
+                if h >= 2 { let y = rng.below(h as u32 - 1) as usize; b.rows[y] &= !(1 << x); }
+            }
+        }
+        b
+    }
+
+    /// A 4-wide stack: sides at `minh..=maxh`, well columns low (sometimes with garbage).
+    fn random_well(rng: &mut Rng, minh: u32, maxh: u32) -> Board {
+        let mut b = Board::default();
+        let wl = rng.below(7) as usize;
+        let h = minh + rng.below(maxh - minh + 1);
+        for x in 0..10usize {
+            let inwell = x >= wl && x < wl + 4;
+            let hh = if inwell { if rng.below(4) == 0 { rng.below(4) } else { 0 } } else { h };
+            for y in 0..hh as usize { b.rows[y] |= 1 << x; }
+        }
+        b
+    }
+
+    fn board(rng: &mut Rng, i: usize) -> Board {
+        match i % 5 {
+            0 => random_rows(rng, 22),
+            1 => random_cols(rng, 22),
+            2 => random_holes(rng, 22),
+            3 => random_well(rng, 8, 20),
+            _ => random_well(rng, 13, 18),
+        }
+    }
+
+    fn check(board: &Board, what: &str) {
+        let mut a = Vec::new();
+        let mut c = Vec::new();
+        for &p in ALL_PIECES.iter() {
+            for hold in [false, true] {
+                a.clear();
+                c.clear();
+                crate::movegen::gen_piece_ref(board, p, hold, &mut a);
+                fast_gen_piece(board, p, hold, &mut c);
+                assert_eq!(a, c, "{what}: piece {p:?} hold {hold} board {board:?}");
+            }
+        }
+        // gen_moves is the same two-piece concatenation in both implementations
+        let mut a = Vec::new();
+        let mut c = Vec::new();
+        crate::movegen::gen_moves(board, Piece::T, Some(Piece::I), Some(Piece::L), true, &mut a);
+        fast_gen_moves(board, Piece::T, Some(Piece::I), Some(Piece::L), true, &mut c);
+        assert_eq!(a, c, "{what}: gen_moves board {board:?}");
+    }
+
+    #[test]
+    fn fast_matches_reference_exactly_on_random_boards() {
+        let mut rng = Rng::new(0x5eed_1234);
+        for i in 0..2000 {
+            let b = board(&mut rng, i);
+            check(&b, &format!("random board {i}"));
+        }
+    }
+
+    #[test]
+    fn fast_matches_reference_exactly_on_tall_4wide_stacks() {
+        let mut rng = Rng::new(0xc0ff_ee11);
+        for i in 0..4000 {
+            let mut b = random_well(&mut rng, 10, 20);
+            // half get garbage holes / overhangs
+            if i % 2 == 0 {
+                for x in 0..10usize {
+                    if rng.below(4) == 0 {
+                        let h = b.height(x as i32);
+                        if h >= 3 { let y = 1 + rng.below(h as u32 - 2) as usize; b.rows[y] &= !(1 << x); }
+                    }
+                }
+            }
+            check(&b, &format!("tall stack {i}"));
+        }
+    }
+
+    #[test]
+    fn fast_matches_reference_exactly_on_tspin_setups() {
+        let boards = [
+            Board::from_strings(&["##........", "#...######", "##.#######"]),
+            Board::from_strings(&["###....###", "###....###", "###....###", "###....###", "###....###"]),
+            Board::from_strings(&["..........", "..........", "####..####", "####..####", "####..####"]),
+            Board::from_strings(&["#........#", "#........#", "#...##...#", "##.#####.#", "##########"]),
+            Board::from_strings(&["#########.", "#########.", "#########.", "#########."]),
+        ];
+        for (i, &b) in boards.iter().enumerate() {
+            check(&b, &format!("tspin setup {i}"));
+        }
+    }
 }
