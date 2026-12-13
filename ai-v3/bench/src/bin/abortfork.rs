@@ -89,9 +89,13 @@ fn main() {
     let games = Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[10]).unwrap()));
     let next = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(done);
+    // V3_PACE ("bg=N,fg=M"): per-mode [decisions, bg hits, pre/effective nodes (all), pre/effective
+    // nodes (hits)], summed over every finished game of this run and printed to stderr at the end.
+    let pace = bench::switch::pace_cfg();
+    let pace_tot = Arc::new(Mutex::new([[0u64; 6]; 4]));
     let mut hs = Vec::new();
     for _ in 0..threads {
-        let (me, opp, next, rows, games, done) = (me.clone(), opp.clone(), next.clone(), rows.clone(), games.clone(), done.clone());
+        let (me, opp, next, rows, games, done, pace_tot) = (me.clone(), opp.clone(), next.clone(), rows.clone(), games.clone(), done.clone(), pace_tot.clone());
         hs.push(std::thread::spawn(move || loop {
             let i = next.fetch_add(1, Ordering::SeqCst) as u64;
             if i >= seeds { break; }
@@ -101,6 +105,10 @@ fn main() {
             let dv = div && i % 5 < 2;
             let thr = if dv { Some(0.0) } else { None };
             let (r, info) = play(&me, &opp, seed, side, thr, None, None, None);
+            {
+                let mut tot = pace_tot.lock().unwrap();
+                for m in 0..4 { for k in 0..6 { tot[m][k] += info.pace[m][k]; } }
+            }
             // moments: sp = 1, 1 + stride, ... (sp counts the piece being placed), at most max_ps per stack
             let mut moments: Vec<(u32, u32, u32, Vec<f32>)> = Vec::new();
             if k > 0 && max_ps > 0 {
@@ -177,4 +185,27 @@ fn main() {
         }));
     }
     for h in hs { h.join().unwrap(); }
+    if let Some(p) = pace {
+        let tot = pace_tot.lock().unwrap();
+        eprintln!("PACE bg={} fg={} total={} (node-budget emulation of the browser timed+background path)", p.bg, p.fg, p.total);
+        eprintln!("PACE mode        decisions   bg hits   hit%   avg pre   avg eff |  pre(hit)  eff(hit)");
+        let names = ["normal", "stack", "ren", "done"];
+        let (mut dn, mut dh, mut dp, mut de, mut dph, mut deh) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        for m in 0..4 {
+            let (n, h, s_pre, s_eff, s_ph, s_eh) = (tot[m][0], tot[m][1], tot[m][2], tot[m][3], tot[m][4], tot[m][5]);
+            if n == 0 { continue; }
+            let hitp = 100.0 * h as f64 / n as f64;
+            if m <= 1 {
+                let (ph, eh) = if h > 0 { (format!("{}", s_ph / h), format!("{}", s_eh / h)) } else { ("-".into(), "-".into()) };
+                eprintln!("PACE {:<10} {:>10} {:>10} {:>6.1} {:>9} {:>9} | {:>9} {:>9}", names[m], n, h, hitp, s_pre / n, s_eff / n, ph, eh);
+                dn += n; dh += h; dp += s_pre; de += s_eff; dph += s_ph; deh += s_eh;
+            } else {
+                eprintln!("PACE {:<10} {:>10} {:>10} {:>6.1} {:>9} {:>9} | {:>9} {:>9}", names[m], n, h, hitp, "-", "-", "-", "-");
+            }
+        }
+        if dn > 0 {
+            let (ph, eh) = if dh > 0 { (format!("{}", dph / dh), format!("{}", deh / dh)) } else { ("-".into(), "-".into()) };
+            eprintln!("PACE {:<10} {:>10} {:>10} {:>6.1} {:>9} {:>9} | {:>9} {:>9}", "normal+stack", dn, dh, 100.0 * dh as f64 / dn as f64, dp / dn, de / dn, ph, eh);
+        }
+    }
 }

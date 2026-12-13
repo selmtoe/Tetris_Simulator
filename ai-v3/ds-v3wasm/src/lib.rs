@@ -244,6 +244,9 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         pred_thr: None,
         skip_at: Vec::new(),
         info,
+        bg_next: None,
+        bg_stack: None,
+        last_stack_seed_plan: None,
     }
 }
 
@@ -515,6 +518,9 @@ pub struct V3Bot {
     /// (`seen`, `window`, `decisions`) is touched until `v3_spec_finish`, so `v3_spec_cancel`
     /// leaves it 100% untouched.
     pending: Option<PendingSpec>,
+    /// Started-but-not-finished stepped Stack decision (`v3_stack_step_begin`). Same rule: the
+    /// game state is only committed by `v3_stack_step_finish`.
+    pending_stack: Option<PendingStackStep>,
 }
 
 struct PendingSpec {
@@ -523,6 +529,14 @@ struct PendingSpec {
     window: Vec<Piece>,
     effective_now: u32,
     spec: v3core::ccsearch::NormalSpec,
+}
+
+struct PendingStackStep {
+    snap: Snapshot,
+    seen: Vec<Piece>,
+    window: Vec<Piece>,
+    effective_now: u32,
+    spec: v3core::ccsearch::StackSpec,
 }
 
 /// The one `now` value `V3Bot::analyze` uses (the snapshot's `now`, or the decision count x 250 ms).
@@ -640,6 +654,7 @@ impl V3Bot {
             last_nodes: 0,
             decisions: 0,
             pending: None,
+            pending_stack: None,
         }
     }
 
@@ -658,6 +673,10 @@ impl V3Bot {
         self.update_seen(&snap.me);
         let now = effective_now(self.decisions, snap.now);
         self.decisions = self.decisions.saturating_add(1);
+        // the diagnostic flag is per timed decision; a blocking decision never hits a pre-search
+        if let Ok(mut i) = self.bot.info.lock() {
+            i.bg_hit_last = false;
+        }
         let (me, opp) = view_for(snap, &self.seen);
         let mv = self.bot.choose(&View {
             me: &me,
@@ -679,11 +698,20 @@ impl V3Bot {
 
     pub fn reset(&mut self) {
         self.bot.reset();
+        self.bot.clear_bg();
         self.seen.clear();
         self.window.clear();
         self.last_nodes = 0;
         self.decisions = 0;
         self.pending = None;
+        self.pending_stack = None;
+    }
+
+    /// After a *timed* decision: drop the consumed pre-searches and, when the decision stayed in
+    /// Stack mode, capture the recipe for the next Stack move (the background loop builds it lazily).
+    fn post_timed_decision(&mut self, view: &View, m: &v3core::movegen::Move) {
+        self.bot.clear_bg();
+        self.bot.capture_stack_seed(view, m);
     }
 
     pub fn seed_game(&mut self, seed: u64) {
@@ -776,9 +804,31 @@ pub unsafe extern "C" fn v3_commit(_bot: *mut V3Bot) -> u32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn v3_add_next_piece(_bot: *mut V3Bot, _piece: u8) -> u32 {
-    // The next snapshot already contains the full visible queue.
-    1
+pub unsafe extern "C" fn v3_add_next_piece(bot: *mut V3Bot, piece: u8) -> u32 {
+    // The next snapshot already contains the full visible queue, but the *timed* path also keeps a
+    // background pre-search alive across the animation: specialize it on the newly revealed piece
+    // right away. A no-op for untimed bots (both background trees are None there).
+    if bot.is_null() {
+        return 0;
+    }
+    let p = match Piece::from_char(piece as char) {
+        Some(p) => p,
+        None => return 0,
+    };
+    let bot = &mut *bot;
+    if bot.pending.is_some() || bot.pending_stack.is_some() {
+        return 0;
+    }
+    if bot.bot.bg_add_next_piece(p) { 1 } else { 0 }
+}
+
+/// Drop every background pre-search (soft simulator reset on a garbage rise: invalidates a stale
+/// pre-search without touching the bot's mode/counters).
+#[no_mangle]
+pub unsafe extern "C" fn v3_bg_clear(bot: *mut V3Bot) {
+    if !bot.is_null() {
+        (*bot).bot.clear_bg();
+    }
 }
 
 #[no_mangle]
@@ -978,6 +1028,264 @@ pub unsafe extern "C" fn v3_spec_finish(
 pub unsafe extern "C" fn v3_spec_cancel(bot: *mut V3Bot) {
     if !bot.is_null() {
         (*bot).pending = None;
+    }
+}
+
+/// Like `v3_spec_begin`, but consumes and specializes the background pre-search (`bg_next`) when it
+/// matches this position. `v3_spec_begin` stays untouched for the untimed bit-identical path.
+#[no_mangle]
+pub unsafe extern "C" fn v3_spec_begin_timed(
+    bot: *mut V3Bot,
+    snapshot: *const u8,
+    snapshot_len: u32,
+    out_info: *mut SpecInfo,
+) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    let bytes = if snapshot.is_null() || snapshot_len == 0 {
+        return 0;
+    } else {
+        slice::from_raw_parts(snapshot, snapshot_len as usize)
+    };
+    let Some(snap) = decode_snapshot(bytes) else {
+        return 0;
+    };
+    if snap.me.current.is_none() {
+        return 0;
+    }
+    let bot = &mut *bot;
+    let mut seen = bot.seen.clone();
+    let mut window = bot.window.clone();
+    advance_history(&mut seen, &mut window, &snap.me);
+    let now = effective_now(bot.decisions, snap.now);
+    let (me, opp) = view_for(&snap, &seen);
+    let view = View { me: &me, opp: &opp, now };
+    let Some(spec) = bot.bot.spec_normal_begin_timed(&view) else {
+        return 0;
+    };
+    let guess_draws = bench::switch::opp_forecast_guess_draws(&view, 15);
+    bot.pending = Some(PendingSpec { snap, seen, window, effective_now: now, spec });
+    if !out_info.is_null() {
+        *out_info = SpecInfo { effective_now: now, guess_draws };
+    }
+    1
+}
+
+/// Current `node_count()` of the pending speculative Normal search (0 when none is pending).
+#[no_mangle]
+pub unsafe extern "C" fn v3_spec_nodes(bot: *const V3Bot) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    (*bot).pending.as_ref().map_or(0, |p| p.spec.s.node_count() as u32)
+}
+
+/// Like `v3_spec_finish`, but the Normal search stops at the nodes already searched instead of
+/// topping up to the node limit (Cold-Clear-style `thinkTimeMs`). `last_nodes` reports the nodes
+/// the retained tree holds, i.e. what this decision actually searched.
+#[no_mangle]
+pub unsafe extern "C" fn v3_spec_finish_now(
+    bot: *mut V3Bot,
+    has_ofc: u32,
+    ofc: f32,
+    out: *mut V3Move,
+) -> u32 {
+    if bot.is_null() || out.is_null() {
+        return 2;
+    }
+    let bot = &mut *bot;
+    let out = &mut *out;
+    *out = V3Move::default();
+    let Some(p) = bot.pending.take() else {
+        return 2;
+    };
+    if p.snap.me.current.is_none() {
+        return 0;
+    }
+    let searched = p.spec.s.node_count().max(1) as u32;
+    bot.seen = p.seen;
+    bot.window = p.window;
+    bot.decisions = bot.decisions.saturating_add(1);
+    let (me, opp) = view_for(&p.snap, &bot.seen);
+    let view = View { me: &me, opp: &opp, now: p.effective_now };
+    let ofc = if has_ofc != 0 { Some(ofc) } else { None };
+    match bot.bot.choose_with_ofc_now(&view, ofc, Some(p.spec)) {
+        Some(m) => {
+            // the retained tree is the search that just ran; when the trigger switched straight
+            // into Stack (running a full `stack.choose`), report `bot.nodes`; otherwise report the
+            // node count observed before the finish
+            let kept = bot.bot.bg_node_count();
+            let mode_now = bot.bot.info.lock().map(|i| i.mode_now).unwrap_or(0);
+            bot.last_nodes = if kept > 0 {
+                kept as u32
+            } else if mode_now == 1 {
+                bot.nodes
+            } else {
+                searched
+            };
+            bot.post_timed_decision(&view, &m);
+            let sim = to_sim(&m, (m.inputs as u32).max(1));
+            fill_move(out, &sim, bot.last_nodes);
+            1
+        }
+        None => {
+            bot.last_nodes = searched;
+            0
+        }
+    }
+}
+
+/// Background thinking between moves: expand the retained Normal tree *or* the pre-searched Stack
+/// tree by at most `max_steps` nodes while it holds fewer than `max_nodes` nodes. Refused while a
+/// decision is pending. Returns the nodes added (0 = nothing to do / budget reached).
+#[no_mangle]
+pub unsafe extern "C" fn v3_bg_step(bot: *mut V3Bot, max_steps: u32, max_nodes: u32) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    let bot = &mut *bot;
+    if bot.pending.is_some() || bot.pending_stack.is_some() {
+        return 0;
+    }
+    bot.bot.bg_think_step(max_steps, max_nodes as usize)
+}
+
+/// Node count of the tree `v3_bg_step` is deepening (0 outside Normal/Done/Stack mode).
+#[no_mangle]
+pub unsafe extern "C" fn v3_bg_node_count(bot: *mut V3Bot) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    (*bot).bot.bg_node_count() as u32
+}
+
+/// 1 when the last timed decision hit and specialized a background pre-search, else 0.
+#[no_mangle]
+pub unsafe extern "C" fn v3_bg_hit_last(bot: *const V3Bot) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    (*bot)
+        .bot
+        .info
+        .lock()
+        .map(|i| i.bg_hit_last as u32)
+        .unwrap_or(0)
+}
+
+/// Prepare a stepped Stack decision (V3_PLAN stacking) from a snapshot. `use_bg != 0` tries the
+/// pre-searched `bg_stack` tree (specialized on this position); 0 always searches fresh, which is
+/// the bit-identical `v3_analyze` path. Returns 1 when a `pending_stack` was installed, 0 when the
+/// decision is not a plain stepped Stack decision (the caller then uses `v3_analyze`).
+#[no_mangle]
+pub unsafe extern "C" fn v3_stack_step_begin(
+    bot: *mut V3Bot,
+    snapshot: *const u8,
+    snapshot_len: u32,
+    use_bg: u32,
+) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    let bytes = if snapshot.is_null() || snapshot_len == 0 {
+        return 0;
+    } else {
+        slice::from_raw_parts(snapshot, snapshot_len as usize)
+    };
+    let Some(snap) = decode_snapshot(bytes) else {
+        return 0;
+    };
+    if snap.me.current.is_none() {
+        return 0;
+    }
+    let bot = &mut *bot;
+    let mut seen = bot.seen.clone();
+    let mut window = bot.window.clone();
+    advance_history(&mut seen, &mut window, &snap.me);
+    let now = effective_now(bot.decisions, snap.now);
+    let (me, opp) = view_for(&snap, &seen);
+    let view = View { me: &me, opp: &opp, now };
+    let Some(spec) = bot.bot.stack_step_begin(&view, use_bg != 0) else {
+        return 0;
+    };
+    bot.pending_stack = Some(PendingStackStep { snap, seen, window, effective_now: now, spec });
+    1
+}
+
+/// Run up to `max_steps` expansions of the pending stepped Stack search. Returns 1 while work
+/// remains (< the node budget and fewer than 200 consecutive failed descents), 0 when done.
+#[no_mangle]
+pub unsafe extern "C" fn v3_stack_step(bot: *mut V3Bot, max_steps: u32) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    let bot = &mut *bot;
+    match bot.pending_stack.as_mut() {
+        Some(p) => {
+            if v3core::ccsearch::stack_spec_step(&mut p.spec, max_steps) { 1 } else { 0 }
+        }
+        None => 0,
+    }
+}
+
+/// Current node count of the pending stepped Stack search.
+#[no_mangle]
+pub unsafe extern "C" fn v3_stack_step_nodes(bot: *const V3Bot) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    (*bot).pending_stack.as_ref().map_or(0, |p| v3core::ccsearch::stack_spec_nodes(&p.spec) as u32)
+}
+
+/// Commit the pending stepped Stack decision. `finish_to_target != 0` tops the search up to the
+/// node budget (bit-identical to `v3_analyze`); 0 stops at the nodes already searched.
+/// Returns 1 = move written, 0 = no legal placement, 2 = no pending decision / bad args.
+#[no_mangle]
+pub unsafe extern "C" fn v3_stack_step_finish(
+    bot: *mut V3Bot,
+    finish_to_target: u32,
+    out: *mut V3Move,
+) -> u32 {
+    if bot.is_null() || out.is_null() {
+        return 2;
+    }
+    let bot = &mut *bot;
+    let out = &mut *out;
+    *out = V3Move::default();
+    let Some(p) = bot.pending_stack.take() else {
+        return 2;
+    };
+    if p.snap.me.current.is_none() {
+        return 0;
+    }
+    bot.seen = p.seen;
+    bot.window = p.window;
+    bot.decisions = bot.decisions.saturating_add(1);
+    let (me, opp) = view_for(&p.snap, &bot.seen);
+    let view = View { me: &me, opp: &opp, now: p.effective_now };
+    let m = bot.bot.stack_step_finish(&view, p.spec, finish_to_target != 0);
+    // nodes actually searched (written by stack_step_finish once the search is finished)
+    let searched = bot.bot.info.lock().map(|i| i.stack_nodes).unwrap_or(0).max(1);
+    bot.last_nodes = searched;
+    match m {
+        Some(m) => {
+            if finish_to_target == 0 {
+                bot.post_timed_decision(&view, &m);
+            }
+            let sim = to_sim(&m, (m.inputs as u32).max(1));
+            fill_move(out, &sim, searched);
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Drop the pending stepped Stack decision without changing any bot state.
+#[no_mangle]
+pub unsafe extern "C" fn v3_stack_step_cancel(bot: *mut V3Bot) {
+    if !bot.is_null() {
+        (*bot).pending_stack = None;
     }
 }
 

@@ -3,7 +3,10 @@
 use crate::board::Board;
 use crate::piece::{Piece, Spin};
 
-#[derive(Clone, Debug)]
+/// PartialEq compares every field (including the `f32` opponent-pressure term) exactly. It is used
+/// by the think-ahead code to decide whether a background tree was scored with the same weights as
+/// the current decision; callers that need tolerance compare `opp_danger` by hand.
+#[derive(Clone, Debug, PartialEq)]
 pub struct StdW {
     pub back_to_back: i32, pub bumpiness: i32, pub bumpiness_sq: i32, pub row_transitions: i32,
     pub height: i32, pub top_half: i32, pub top_quarter: i32, pub jeopardy: i32,

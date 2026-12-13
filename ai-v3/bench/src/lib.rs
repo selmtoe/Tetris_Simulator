@@ -124,7 +124,7 @@ pub fn start_for(seed: u64) -> Option<v3core::board::Board> {
 /// Forced 4-wide stacking for the branch experiment.
 pub mod switch {
     use std::sync::{Arc, Mutex};
-    use v3core::ccsearch::{CcStyleBot, NormalSpec};
+    use v3core::ccsearch::{CcSearch, CcStyleBot, NormalSpec, StackPlan, StackSpec};
     use v3core::features::{features_full, plan_floor, side_summary, NF};
     use v3core::game::{Bot, View};
     use v3core::movegen::Move;
@@ -175,6 +175,61 @@ pub mod switch {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum Mode { Normal, Stack, Ren, Done }
 
+    /// Node budget for the stack search of a decision that *becomes* a stacking decision (the
+    /// predictor trigger fires inside the Normal decision, so that one search cannot be stepped).
+    /// The original stacker tuning used 30k nodes; the timed path keeps that bound.
+    pub const TIMED_STACK_NODES: usize = 30_000;
+
+    // ------------------------------------------------------------------
+    // Deterministic node-budget emulation of the worker's timed+background path
+    // (V3_PACE="bg=<N>,fg=<M>")
+    // ------------------------------------------------------------------
+
+    /// The worker's `NORMAL_MIN_NODES`: a timed Normal decision searches at least this many nodes
+    /// even when its time budget expired (Cold Clear's thinkTimeMs alone is far too shallow on a
+    /// cold root). The actual floor is `min(botNodes, this)`.
+    pub const PACE_NORMAL_MIN_NODES: usize = 15_000;
+    /// The worker's `STACK_MIN_NODES` (same rule for the stepped Stack decision).
+    pub const PACE_STACK_MIN_NODES: usize = 20_000;
+    /// The worker's `BG_STEP`: search expansions per `v3_bg_step` call (~10k-30k nodes).
+    pub const PACE_BG_STEP: u32 = 128;
+    /// The production browser bot's node budget: `V3_DEFAULT_NODES` in ren-ai-worker.js (the
+    /// simulator's default nodeLimit). The native bench's `own30` spec only sizes the *blocking*
+    /// bench path; the paced path follows the browser's budget unless `V3_PACE_NODES` says otherwise.
+    pub const PACE_TOTAL_NODES: usize = 120_000;
+
+    /// `V3_PACE="bg=N,fg=M"`: emulate the worker's timed+background path with node budgets instead
+    /// of wall-clock time. `bg` = nodes the between-move background pre-search may add to the next
+    /// position's tree; `fg` = nodes the foreground decision may add on top of the pre-searched tree.
+    /// `total` = the node budget of the browser bot (120k by default, `V3_PACE_NODES` override).
+    #[derive(Clone, Copy, Debug)]
+    pub struct Pace { pub bg: usize, pub fg: usize, pub total: usize }
+
+    /// Parse `V3_PACE` (None when unset/empty = the original, bit-identical path).
+    pub fn pace_cfg() -> Option<Pace> {
+        let s = v3core::cfg::var("V3_PACE").ok()?;
+        let s = s.trim();
+        if s.is_empty() { return None; }
+        let total = match v3core::cfg::var("V3_PACE_NODES") {
+            Ok(t) => t.trim().parse().unwrap_or_else(|_| panic!("V3_PACE_NODES: bad value {t:?}")),
+            Err(_) => PACE_TOTAL_NODES,
+        };
+        let mut p = Pace { bg: 0, fg: 0, total };
+        let mut seen = false;
+        for kv in s.split(',') {
+            let (k, v) = kv.split_once('=').unwrap_or_else(|| panic!("V3_PACE: expected bg=<N>,fg=<M> (got {s:?})"));
+            let n: usize = v.trim().parse().unwrap_or_else(|_| panic!("V3_PACE: bad number in {kv:?}"));
+            match k.trim() {
+                "bg" => { p.bg = n; seen = true; }
+                "fg" => { p.fg = n; seen = true; }
+                "total" => p.total = n,
+                _ => panic!("V3_PACE: unknown key {k:?}"),
+            }
+        }
+        if !seen { panic!("V3_PACE: neither bg= nor fg= given (got {s:?})"); }
+        Some(p)
+    }
+
     /// What happened at the branch point (side features) and during stacking.
     #[derive(Clone, Default)]
     pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)>, pub ofc: f32, pub xf: Vec<f32>,
@@ -185,7 +240,16 @@ pub mod switch {
         /// time the last REN ended and its length
         pub ren_end_t: u32, pub ren_end_max: i32,
         /// start candidates judged by the predictor: (decision, time, start-veto features); starts vetoed
-        pub cand_x: Vec<(u32, u32, Vec<f32>)>, pub vetoes: u32 }
+        pub cand_x: Vec<(u32, u32, Vec<f32>)>, pub vetoes: u32,
+        /// nodes the last stepped Stack decision searched (written by `stack_step_finish`)
+        pub stack_nodes: u32,
+        /// true when the last timed decision consumed a specialized background pre-search
+        pub bg_hit_last: bool,
+        /// V3_PACE per-mode counters (`normal`, `stack`, `ren`, `done` as indexed by
+        /// [`Mode` as usize]): [decisions, background hits, pre-searched nodes (all), effective
+        /// nodes (all), pre-searched nodes (hits), effective nodes (hits)]. Filled only by the
+        /// paced driver, so it stays all-zero on the bit-identical path.
+        pub pace: [[u64; 6]; 4] }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
@@ -443,6 +507,28 @@ pub mod switch {
         static M: std::sync::OnceLock<Option<PredModel>> = std::sync::OnceLock::new();
         M.get_or_init(|| v3core::cfg::var("V3_PRED").ok().map(|p| PredModel::load(&p))).as_ref()
     }
+    /// Is the pre-searched Stack plan still the one this decision would use? The schedule `ev` must
+    /// match exactly (the garbage rise is what the stop value is about). The slot-derived fields
+    /// (`clear_slots`, `vuln_slots`) only matter when an event exists, so an empty schedule is
+    /// accepted even if the average piece time (and with it the slot length) moved a little.
+    fn plan_compatible(a: &StackPlan, b: &StackPlan) -> bool {
+        a.ev == b.ev
+            && a.well == b.well && a.knee == b.knee && a.cap == b.cap && a.w_overcap == b.w_overcap
+            && a.hcx_unk == b.hcx_unk && a.step_risk == b.step_risk && a.fire == b.fire
+            && a.fire_hcx == b.fire_hcx && a.fire_unk == b.fire_unk && a.fire_hollow == b.fire_hollow
+            && a.fire_danger == b.fire_danger && a.min_hf == b.min_hf
+            && (a.ev.is_empty() || (a.clear_slots == b.clear_slots && a.vuln_slots == b.vuln_slots))
+    }
+
+    /// Pre-searched Stack tree for the *next* decision (`bg_stack`): the search object, the weights
+    /// it scores with (including the post-move root shape terms) and the garbage plan it knows.
+    pub struct BgStack { pub s: CcSearch, pub w: v3core::cceval::StdW, pub plan: StackPlan, pub well: i32 }
+
+    /// Lightweight recipe captured at the end of a timed Stack decision, so the background worker
+    /// can lazily build the `BgStack` search during the animation window (zero cost in the reply).
+    #[derive(Clone)]
+    pub struct BgStackSeed { pub root: v3core::ccsearch::SB, pub w: v3core::cceval::StdW, pub plan: StackPlan, pub well: i32, pub seed: u64 }
+
     pub struct Switch {
         pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32, pub max_h0: i32,
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32, pub sp: u32, pub force: Vec<u32>,
@@ -450,15 +536,26 @@ pub mod switch {
         pub abort_at: Vec<u32>, pub pred_thr: Option<f32>,
         /// decisions at which a stack start is forbidden (paired start data: "skip this candidate")
         pub skip_at: Vec<u32>,
+        /// Thinking ahead (timed + background path only; all None on the untimed path):
+        /// pre-rerooted Normal tree of the next turn, pre-searched Stack tree, and the recipe the
+        /// background loop builds the Stack tree from.
+        pub bg_next: Option<CcSearch>, pub bg_stack: Option<BgStack>, pub last_stack_seed_plan: Option<BgStackSeed>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
         /// A fork gets its own BranchInfo (a copy of the current one).
         fn box_clone(&self) -> Box<dyn Bot> { Box::new(self.fork()) }
         fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
-        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; }
-        fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); }
+        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; self.clear_bg(); }
+        fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); self.clear_bg(); }
         fn choose(&mut self, v: &View) -> Option<Move> {
+            // Opt-in deterministic emulation of the browser worker's timed+background path
+            // (V3_PACE="bg=N,fg=M"). Unset -> the original path, bit-identical to the production build.
+            if let Some(p) = pace_cfg() {
+                let m = self.choose_paced(v, p);
+                self.record_mode();
+                return m;
+            }
             let m = self.choose_impl(v, None, None);
             self.record_mode();
             m
@@ -469,7 +566,9 @@ pub mod switch {
             Switch { normal: self.normal.box_clone(), stack: self.stack.clone(), renner: self.renner.clone(), ren_started: self.ren_started, ren_wait: self.ren_wait,
                      restarts: self.restarts, e_max: self.e_max, last_end: self.last_end, force_stop: self.force_stop, at: self.at, target: self.target,
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
-                     gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone() }
+                     gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
+                     // background pre-searches are per-instance work in progress, never shared
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None }
         }
         /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
         fn pick_well(&self, me: &v3core::game::PlayerState) -> i8 {
@@ -568,7 +667,7 @@ pub mod switch {
             Some(cc.spec_begin(v))
         }
 
-        /// [`Bot::choose`] with a precomputed opponent forecast and an optional speculative Normal
+        /// [`Switch::choose_with_ofc`] with a precomputed opponent forecast and an optional speculative Normal
         /// search. Identical to `choose` when `precomputed_ofc` is the same value `xf_now` would
         /// compute and `spec` is the search `normal.choose` would run. If the stack trigger fires,
         /// the speculative search is simply dropped (the normal bot is not called, exactly as in
@@ -577,6 +676,482 @@ pub mod switch {
             let m = self.choose_impl(v, precomputed_ofc, spec);
             self.record_mode();
             m
+        }
+
+        /// [`Switch::choose_with_ofc`] for a Normal decision whose speculative search was stopped at
+        /// a time budget (`thinkTimeMs`): it finishes with `CcStyleBot::spec_finish_now` instead of
+        /// topping the search up to the node limit, so the move reflects the nodes actually searched.
+        /// Everything else (trigger, predictor, stack mode) is byte-for-byte the same code.
+        pub fn choose_with_ofc_now(&mut self, v: &View, precomputed_ofc: Option<f32>, spec: Option<NormalSpec>) -> Option<Move> {
+            let m = self.choose_impl_mode(v, precomputed_ofc, spec, true);
+            self.record_mode();
+            m
+        }
+
+        // ------------------------------------------------------------------
+        // Deterministic pace emulation: V3_PACE="bg=<N>,fg=<M>"
+        //
+        // Mirrors `simulator/workers/ren-ai-worker.js` with node budgets in place of wall-clock
+        // time, reusing the same Rust functions the wasm worker calls:
+        //   addNextPiece / reset -> `bg_add_next_piece` / `clear_bg`
+        //   Normal  -> `spec_normal_begin_timed` (specializes `bg_next`) + nodes + `choose_with_ofc_now`
+        //   Stack   -> `stack_step_begin(use_bg=1)` + nodes + `stack_step_finish(false)`
+        //   REN/Done-> the blocking `choose_impl` path, exactly as the worker's `bridge.analyze`
+        //   after every timed decision -> `capture_stack_seed` + `bg_think_step` for `bg` nodes
+        // ------------------------------------------------------------------
+
+        /// One decision of the worker's timed+background path with node budgets.
+        fn choose_paced(&mut self, v: &View, p: Pace) -> Option<Move> {
+            let mode0 = self.mode;
+            let sn0 = self.info.lock().unwrap().stack_nodes;
+            // --- the next real position arrives: worker's addNextPiece / soft-reset rule ---
+            if self.pace_garbage_rose(v) {
+                // the simulator sends `reset` on every garbage rise: v3_bg_clear (stale pre-search)
+                if v3core::cfg::var("V3_BGDBG").is_ok() { eprintln!("PACERESET n{} garbage rise -> clear bg", self.n); }
+                self.clear_bg();
+            } else {
+                // the piece reveal during the animation: specialize the pre-search now
+                self.pace_reveal(v);
+            }
+            let pre = self.bg_node_count(); // the worker's `job.timing.preNodes`
+            let mut hit = false;
+            let mut searched = 0usize;
+            let m = match mode0 {
+                Mode::Normal => match self.spec_normal_begin_timed(v) {
+                    Some(mut spec) => {
+                        hit = self.info.lock().unwrap().bg_hit_last;
+                        let floor = PACE_NORMAL_MIN_NODES.min(p.total);
+                        // M more nodes from the tree this decision actually starts with: on a hit
+                        // that is the specialized pre-search, on a miss the fresh 1-node root (the
+                        // worker's fresh search only has its own ~50 ms, not pre + 50 ms)
+                        let start = spec.s.node_count();
+                        let target = p.total.min((start + p.fg).max(floor));
+                        // opening empty board: the worker deliberately spends no search slices
+                        if !v.me.board.rows.iter().all(|r| *r == 0) {
+                            v3core::ccsearch::step_to_nodes(&mut spec.s, target, &mut spec.fails);
+                        }
+                        searched = spec.s.node_count();
+                        let m = self.choose_with_ofc_now(v, None, Some(spec));
+                        // the worker's post_timed_decision: drop the consumed pre-searches, then
+                        // capture the next Stack recipe (a no-op outside Stack mode)
+                        if let Some(mv) = &m {
+                            self.clear_bg();
+                            self.capture_stack_seed(v, mv);
+                        }
+                        m
+                    }
+                    // not a speculatable Normal decision: the worker's blocking `analyze` path
+                    None => self.choose_impl(v, None, None),
+                },
+                Mode::Stack => match self.stack_step_begin(v, true) {
+                    Some(mut spec) => {
+                        hit = self.info.lock().unwrap().bg_hit_last;
+                        let floor = PACE_STACK_MIN_NODES.min(p.total);
+                        let start = spec.s.node_count();
+                        let target = p.total.min((start + p.fg).max(floor));
+                        v3core::ccsearch::step_to_nodes(&mut spec.s, target, &mut spec.fails);
+                        searched = spec.s.node_count();
+                        let m = self.stack_step_finish(v, spec, false);
+                        if let Some(mv) = &m {
+                            self.clear_bg();
+                            self.capture_stack_seed(v, mv);
+                        }
+                        m
+                    }
+                    // early Stack exit (broken stack, V3_SABORT, piece cap): blocking `analyze`
+                    None => self.choose_impl(v, None, None),
+                },
+                // REN executor / after-REN: the worker stays blocking here
+                Mode::Ren | Mode::Done => self.choose_impl(v, None, None),
+            };
+            // --- thinking ahead during the piece animation: `bg` nodes of the next position ---
+            self.pace_background(p);
+            if v3core::cfg::var("V3_PACEDBG").is_ok() {
+                eprintln!("PACED n{} mode0 {:?} -> {:?} pre {} hit {} searched {}", self.n, mode0, self.mode, pre, hit, searched);
+            }
+            // --- per-mode diagnostics (V3_PACE only; zero on the bit-identical path) ---
+            if matches!(mode0, Mode::Normal | Mode::Stack) {
+                let sn1 = self.info.lock().unwrap().stack_nodes;
+                let eff = if sn1 != sn0 { sn1 as usize }
+                    else if mode0 == Mode::Normal && matches!(self.mode, Mode::Stack | Mode::Ren) {
+                        // the predictor triggered a stack start inside the Normal decision: the
+                        // capped `stack.choose_capped` search chose the move (no stepped count)
+                        TIMED_STACK_NODES.min(self.stack.nodes).min(p.total)
+                    } else if searched > 0 { searched }
+                    else { self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()).map_or(0, |cc| cc.keep_node_count()) };
+                let mut i = self.info.lock().unwrap();
+                let k = mode0 as usize;
+                i.pace[k][0] += 1;
+                i.pace[k][1] += hit as u64;
+                i.pace[k][2] += pre as u64;
+                i.pace[k][3] += eff as u64;
+                if hit {
+                    i.pace[k][4] += pre as u64;
+                    i.pace[k][5] += eff as u64;
+                }
+            } else {
+                self.info.lock().unwrap().pace[mode0 as usize][0] += 1;
+            }
+            m
+        }
+
+        /// True when the board changed under the pre-search since the last decision: the simulator's
+        /// garbage rise, which drops the pre-search (`v3_bg_clear`, a *soft* reset keeping the bot's
+        /// mode/counters). The background tree's root is the post-move position, so any other board
+        /// means the pre-search is stale.
+        fn pace_garbage_rose(&self, v: &View) -> bool {
+            if let Some(s) = self.bg_next.as_ref() { return s.root().board != v.me.board; }
+            if let Some(bg) = self.bg_stack.as_ref() { return bg.s.root().board != v.me.board; }
+            false
+        }
+
+        /// Feed the newly revealed piece into the pre-search, exactly the worker's `addNextPiece`:
+        /// the real root queue must be a one-piece extension of the background tree's root queue
+        /// (no append when it is not, e.g. a rejected hold-swap history or a tree that already
+        /// carries the deterministic-bag piece).
+        fn pace_reveal(&mut self, v: &View) -> bool {
+            let real = v3core::ccsearch::root_from_view(v);
+            let q = match self.bg_next.as_ref().map(|s| &s.root().queue).or_else(|| self.bg_stack.as_ref().map(|b| &b.s.root().queue)) {
+                Some(q) => q.clone(),
+                None => return false,
+            };
+            if real.queue.len() != q.len() + 1 || real.queue[..q.len()] != q[..] { return false; }
+            self.bg_add_next_piece(real.queue[q.len()])
+        }
+
+        /// The worker's `startBackground`: keep expanding the next position's tree (`bg_next` or the
+        /// captured `bg_stack` seed) for `bg` nodes, never past the node budget. Runs only in
+        /// Normal/Done/Stack mode; a zero budget means "no thinking ahead".
+        fn pace_background(&mut self, p: Pace) {
+            if p.bg == 0 { return; }
+            if !matches!(self.mode, Mode::Normal | Mode::Done | Mode::Stack) { return; }
+            // the worker's first slice builds the lazy tree (rerooted Normal tree or Stack seed)
+            self.bg_think_step(0, p.total);
+            let mut added = 0usize;
+            while added < p.bg {
+                let cur = self.bg_node_count();
+                if cur == 0 || cur >= p.total { break; }
+                let target = p.total.min(cur + (p.bg - added));
+                let n = self.bg_think_step(PACE_BG_STEP, target);
+                if n == 0 { break; }
+                added += n as usize;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Thinking ahead (timed + background path only)
+        // ------------------------------------------------------------------
+
+        /// Clear every background pre-search (None on the untimed path).
+        pub fn clear_bg(&mut self) {
+            self.bg_next = None;
+            self.bg_stack = None;
+            self.last_stack_seed_plan = None;
+        }
+
+        /// Capture the next-turn recipe after a timed Stack decision. Called from the timed path
+        /// only; builds no search (that happens lazily in [`Switch::bg_think_step`]).
+        pub fn capture_stack_seed(&mut self, v: &View, m: &Move) {
+            if self.mode != Mode::Stack || !v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1") {
+                if v3core::cfg::var("V3_BGDBG").is_ok() { eprintln!("BGCAP n{} mode {:?} plan off", self.n, self.mode); }
+                return;
+            }
+            if v.me.pending != 0 {
+                if v3core::cfg::var("V3_BGDBG").is_ok() { eprintln!("BGCAP n{} pending {}", self.n, v.me.pending); }
+                return;
+            }
+            let well = self.stack.w.st_well as i32;
+            let last_w = self.stack.w.clone();
+            let last_plan = match self.stack.plan.clone() { Some(p) => p, None => return };
+            let mut post = v3core::ccsearch::root_from_view(v);
+            let (lines, _, _, _) = v3core::ccsearch::advance(&mut post, m);
+            // a clearing Stack move changes the board by whole rows (and gmask): skip those (rare)
+            if lines != 0 || post.queue.is_empty() || post.queue.len() >= 31 {
+                if v3core::cfg::var("V3_BGDBG").is_ok() { eprintln!("BGCAP n{} lines {} q {}", self.n, lines, post.queue.len()); }
+                return;
+            }
+            let g0 = v3core::features::well_floor(&post.board, well);
+            let h0 = v3core::features::side_holes_from(&post.board, well, g0);
+            let hc = v3core::features::garbage_hole(&post.board, v.me.gmask, well).map_or(-1, |x| x as i8);
+            let mut bg_w = last_w;
+            bg_w.st_g0 = g0; bg_w.st_h0 = h0; bg_w.st_hc = hc;
+            // the plan clock advances one slot per lock: shift the schedule by one
+            let mut plan = last_plan;
+            plan.ev = plan.ev.iter().filter_map(|&(ply, l)| if ply > 1 { Some((ply - 1, l)) } else { None }).collect();
+            // deterministic bag: the only remaining piece is the real next piece
+            if post.bag.count_ones() == 1 && post.queue.len() + 1 < 32 {
+                let only_p = v3core::piece::ALL_PIECES[post.bag.trailing_zeros() as usize];
+                post.queue.push(only_p);
+                let full = if post.bag == 0 { 127u8 } else { post.bag };
+                post.bag = full & !(1 << only_p as u8);
+            }
+            let seed = self.stack.seed.wrapping_add(1);
+            self.last_stack_seed_plan = Some(BgStackSeed { root: post, w: bg_w, plan, well, seed });
+        }
+
+        /// Background thinking between moves (Cold Clear's thinking ahead).
+        ///
+        /// Normal/Done: pre-reroot the retained tree of the last decision onto `child(move)` once
+        /// (before the next piece is known) and keep expanding it toward the node budget.
+        /// Stack: lazily build the search from the captured next-turn recipe and expand it.
+        /// Returns the nodes added during this call (0 = nothing to do / budget reached).
+        pub fn bg_think_step(&mut self, max_steps: u32, max_nodes: usize) -> u32 {
+            match self.mode {
+                Mode::Normal | Mode::Done => {
+                    if self.bg_next.is_none() {
+                        let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) else { return 0; };
+                        let Some(b) = cc.keep.as_ref() else { return 0; };
+                        let (tree, mv) = &**b;
+                        self.bg_next = tree.reroot_to_child_cloned(mv);
+                        if self.bg_next.is_none() { return 0; }
+                    }
+                    match self.bg_next.as_mut() {
+                        Some(s) => v3core::ccsearch::step_search(s, max_steps, max_nodes),
+                        None => 0,
+                    }
+                }
+                Mode::Stack => {
+                    if self.bg_stack.is_none() {
+                        let Some(seed) = self.last_stack_seed_plan.take() else { return 0; };
+                        let mut s = CcSearch::new_with_cap(seed.root, seed.w.clone(), seed.seed, max_nodes.min(1 << 17));
+                        s.plan = Some(seed.plan.clone());
+                        self.bg_stack = Some(BgStack { s, w: seed.w, plan: seed.plan, well: seed.well });
+                    }
+                    match self.bg_stack.as_mut() {
+                        Some(bg) => v3core::ccsearch::step_search(&mut bg.s, max_steps, max_nodes),
+                        None => 0,
+                    }
+                }
+                Mode::Ren => 0,
+            }
+        }
+
+        /// Node count of the tree the background loop is deepening (0 = nothing pre-searched).
+        pub fn bg_node_count(&mut self) -> usize {
+            match self.mode {
+                Mode::Normal | Mode::Done => match self.bg_next.as_ref() {
+                    Some(s) => s.node_count(),
+                    None => self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()).map_or(0, |cc| cc.keep_node_count()),
+                },
+                Mode::Stack => self.bg_stack.as_ref().map_or(0, |bg| bg.s.node_count()),
+                Mode::Ren => 0,
+            }
+        }
+
+        /// Feed the `addNextPiece` reveal into the active background tree (specializes it on the
+        /// real next position immediately). Returns true on success; a no-op false on the untimed path.
+        pub fn bg_add_next_piece(&mut self, piece: v3core::piece::Piece) -> bool {
+            if let Some(s) = self.bg_next.as_mut() { return s.specialize_append_piece(piece); }
+            if let Some(bg) = self.bg_stack.as_mut() { return bg.s.specialize_append_piece(piece); }
+            false
+        }
+
+        /// Prepare a stepped Stack decision (V3_PLAN stacking): the garbage plan, the root shape
+        /// terms and the search object are built here; `stack_spec_step` then expands the search
+        /// in slices and [`Switch::stack_step_finish`] commits it.
+        ///
+        /// Non-mutating on purpose: nothing the game can observe changes until the finish, so a
+        /// cancel is a no-op. Returns None when this is not a plain V3_PLAN stacking decision (mode
+        /// is not Stack, V3_PLAN is off, or one of the Stack branch's early exits triggers: a broken
+        /// stack via `V3_DEADMAX`, a `V3_SABORT` abort, or the stacked-pieces cap). The caller then
+        /// runs `choose`, which handles those paths exactly as before.
+        pub fn stack_step_begin(&mut self, v: &View, use_bg: bool) -> Option<StackSpec> {
+            if self.mode != Mode::Stack { return None; }
+            if !v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1") { return None; }
+            let me = v.me;
+            let well = self.stack.w.st_well as i32;
+            let p = plan_floor(&me.board, 4, Some(well));
+            if let Some(dk) = v3core::cfg::var("V3_DEADMAX").ok().and_then(|x| x.parse::<i32>().ok()) {
+                let dead = me.board.height_max() as i32 - p.ftop;
+                if dead > dk { return None; }
+            }
+            if let Some(ab) = v3core::cfg::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
+                if self.sp >= 2 && self.sp % 2 == 0 {
+                    let k: f32 = v3core::cfg::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
+                    let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
+                    let ko = ((k - self.sp as f32).max(4.0) * avg(me) / avg(v.opp).max(1.0)).round().clamp(4.0, 40.0) as usize;
+                    let smp: usize = v3core::cfg::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+                    let threat = opp_forecast(v, ko, smp, v.now as u64 ^ 0xab07) + (me.total_incoming() + me.pending) as f32;
+                    if threat > ab { return None; }
+                }
+            }
+            if self.sp >= self.max_pieces { return None; }
+            // the search exactly as `CcStyleBot::choose` would run it in plan mode
+            let plan = build_plan(v, well);
+            let mut w = self.stack.w.clone();
+            let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
+            w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
+            let next_seed = self.stack.seed.wrapping_add(1);
+            let g0 = v3core::features::well_floor(&me.board, well);
+            let h0 = v3core::features::side_holes_from(&me.board, well, g0);
+            let hc = v3core::features::garbage_hole(&me.board, me.gmask, well).map_or(-1, |x| x as i8);
+            // the root shape terms are written before the search by `choose_impl`; the search must
+            // score with them, so the (uncommitted) local weights carry them too
+            w.st_h0 = h0; w.st_hc = hc; w.st_g0 = g0;
+            // ---- background pre-search: specialize it on the real position (or fall back) ----
+            if use_bg {
+                if let Some(bg) = self.bg_stack.take() {
+                    self.last_stack_seed_plan = None;
+                    let shape_ok = bg.well == well && bg.w.st_h0 == w.st_h0 && bg.w.st_hc == w.st_hc && bg.w.st_g0 == w.st_g0;
+                    let plan_ok = plan_compatible(&bg.plan, &plan);
+                    if shape_ok && plan_ok && self.stack.mlp.is_none() {
+                        // specialize with the plan the tree was scored with, then adopt the fresh
+                        // (compatible) plan for the top-up / diagnostics
+                        let bg_plan = bg.plan.clone();
+                        let mut s = bg.s;
+                        if s.specialize_new_piece(v3core::ccsearch::root_from_view(v), w.clone(), Some(bg_plan)) && s.node_count() > 1 {
+                            s.plan = Some(plan.clone());
+                            self.info.lock().unwrap().bg_hit_last = true;
+                            if v3core::cfg::var("V3_BGDBG").is_ok() { eprintln!("BGSTACK n{} HIT {} nodes", self.n, s.node_count()); }
+                            return Some(StackSpec { s, fails: 0, target_nodes: self.stack.nodes, next_seed, p, g0, h0, hc, plan });
+                        }
+                        if v3core::cfg::var("V3_BGDBG").is_ok() { eprintln!("BGSTACK n{} specialization failed", self.n); }
+                    } else if v3core::cfg::var("V3_BGDBG").is_ok() {
+                        eprintln!("BGSTACK n{} miss shape={shape_ok} plan={plan_ok} well {} vs {} g0 {} vs {} h0 {} vs {} hc {} vs {} opp {:.2} vs {:.2}\n  bg ev {:?} slots {} vs new ev {:?} slots {}",
+                            self.n, bg.well, well, bg.w.st_g0, w.st_g0, bg.w.st_h0, w.st_h0, bg.w.st_hc, w.st_hc,
+                            bg.w.opp_danger, w.opp_danger, bg.plan.ev, bg.plan.clear_slots, plan.ev, plan.clear_slots);
+                    }
+                } else if v3core::cfg::var("V3_BGDBG").is_ok() {
+                    eprintln!("BGSTACK n{} no seed", self.n);
+                }
+            } else {
+                self.bg_stack = None;
+                self.last_stack_seed_plan = None;
+            }
+            self.info.lock().unwrap().bg_hit_last = false;
+            let mut s = CcSearch::new_with_cap(v3core::ccsearch::root_from_view(v), w, next_seed, self.stack.nodes.min(1 << 17));
+            s.plan = Some(plan.clone());
+            if let Some(m) = &self.stack.mlp {
+                let opp = v3core::features::side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                s.nn = Some(v3core::ccsearch::NnCtx { mlp: m.clone(), scale: self.stack.nn_scale, opp, root_pending: me.pending });
+            }
+            Some(StackSpec { s, fails: 0, target_nodes: self.stack.nodes, next_seed, p, g0, h0, hc, plan })
+        }
+
+        /// Commit a stepped Stack decision: finish the search (`finish_to_target` = the exact
+        /// `stack.choose` node budget, used by the bit-identity test; false = stop at the nodes
+        /// already searched, the timed path), compute the plan-mode move exactly like
+        /// `CcStyleBot::finish_search`, then run the exact tail of the Stack branch of
+        /// `choose_impl_mode`: abort model, plan fire -> REN, `V3_STRICT` stop, REN/normal hand-off.
+        pub fn stack_step_finish(&mut self, v: &View, spec: StackSpec, finish_to_target: bool) -> Option<Move> {
+            let m = self.stack_step_finish_inner(v, spec, finish_to_target);
+            self.record_mode();
+            m
+        }
+
+        fn stack_step_finish_inner(&mut self, v: &View, mut spec: StackSpec, finish_to_target: bool) -> Option<Move> {
+            let me = v.me;
+            if finish_to_target {
+                let target = spec.target_nodes;
+                while spec.s.node_count() < target && spec.fails < 200 {
+                    if spec.s.think_once() { spec.fails = 0 } else { spec.fails += 1; }
+                }
+            } else if spec.s.node_count() <= 1 {
+                spec.s.think_once();
+            }
+            self.info.lock().unwrap().stack_nodes = spec.s.node_count() as u32;
+            // the state `CcStyleBot::choose` writes before its search: root shape terms, plan, seed
+            let changed = spec.h0 != self.stack.w.st_h0 || spec.hc != self.stack.w.st_hc || spec.g0 != self.stack.w.st_g0;
+            if changed { self.stack.keep = None; }
+            self.stack.w.st_h0 = spec.h0; self.stack.w.st_hc = spec.hc; self.stack.w.st_g0 = spec.g0;
+            self.stack.seed = spec.next_seed;
+            self.stack.plan = Some(spec.plan);
+            // the plan-mode half of `CcStyleBot::finish_search`
+            self.stack.fire_now = false;
+            let cands = spec.s.candidates();
+            let rf = spec.s.root_fire();
+            if self.stack.plan.as_ref().map_or(false, |p| p.fire) {
+                self.stack.fire_now = cands.is_empty() || (rf > v3core::ccsearch::NO_FIRE && rf >= cands[0].1);
+                self.stack.pdiag = (cands.len() as u32, rf, cands.first().map_or(v3core::ccsearch::NO_FIRE, |c| c.1));
+            }
+            // a plan-mode search is never retained (the garbage schedule changes every move)
+            self.stack.keep = None;
+            let m = cands.first().map(|c| c.0);
+            self.n += 1;
+            // ---- exact copy of the post-`stack.choose` tail of `choose_impl_mode` ----
+            {
+                let mut i = self.info.lock().unwrap();
+                i.stack_pieces += 1; self.sp += 1;
+            }
+            // (the abort features read `self.stack.pdiag` / `plan` / `fire_now`, all set above)
+            {
+                let d = self.n - 1;
+                let af = self.abort_feats(v, &spec.p);
+                let model_abort = abort_model().map_or(false, |am| {
+                    let thr: f32 = v3core::cfg::var("V3_ABORT_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                    am.predict(&af) >= thr
+                });
+                let forced = self.abort_at.contains(&d);
+                self.info.lock().unwrap().sdec.push((d, v.now, af));
+                if forced || model_abort {
+                    let mut i = self.info.lock().unwrap();
+                    i.stack_pieces -= 1; self.sp -= 1; i.aborts += 1;
+                    drop(i);
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} fuel {} -> normal", self.n, spec.p.hf); }
+                    self.mode = Mode::Normal; self.last_end = self.n.max(1);
+                    let mut none: Option<NormalSpec> = None;
+                    return self.normal_move(v, &mut none, false);
+                }
+            }
+            if self.stack.fire_now {
+                let mut i = self.info.lock().unwrap();
+                i.stack_pieces -= 1; self.sp -= 1; // this piece starts the REN instead
+                i.fuel_reached = spec.p.hf; self.fuel0 = spec.p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 13;
+                drop(i);
+                self.mode = Mode::Ren;
+                if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("PLAN FIRE n{} fuel {} pending {} incoming {}\n{:?}", self.n, spec.p.hf, me.pending, me.total_incoming(), me.board); }
+            }
+            // V3_STRICT=1: no hollow-free move that keeps the garbage-hole column lowest -> do not stack on:
+            // start the REN if one can start, else back to normal play
+            if v3core::cfg::var("V3_STRICT").map_or(false, |x| x == "1") {
+                if let Some(mv) = &m {
+                    let mut st = me.clone();
+                    v3core::game::apply_move(&mut st, mv, v.now);
+                    let wl = self.stack.w.st_well as i32;
+                    if self.stack.strict_fail {
+                        let can = ren_exec_best(v, wl).map_or(false, |b| b.0 >= 1.0);
+                        if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STRICT STOP n{} fuel {} -> {} hollow {}->{} excess {}->{} cur {:?} hold {:?} q {:?} hole {:?}
+{:?}", self.n, spec.p.hf, if can { "ren" } else { "normal" },
+                            v3core::features::hollows(&me.board), v3core::features::hollows(&st.board), v3core::features::hole_col_excess(&me.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)), v3core::features::hole_col_excess(&st.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)),
+                            me.current, me.hold, &me.queue, v3core::features::garbage_hole(&me.board, me.gmask, wl), me.board); }
+                        if can {
+                            let mut i = self.info.lock().unwrap();
+                            i.fuel_reached = spec.p.hf; self.fuel0 = spec.p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 12;
+                            drop(i);
+                            self.mode = Mode::Ren;
+                        } else {
+                            self.mode = Mode::Normal; self.last_end = self.n.max(1);
+                            let mut none: Option<NormalSpec> = None;
+                            return self.normal_move(v, &mut none, false);
+                        }
+                    }
+                }
+            }
+            if self.mode == Mode::Ren {
+                let mut none: Option<NormalSpec> = None;
+                return self.ren_move(v, &mut none);
+            }
+            m
+        }
+
+        /// Prepare the Normal search for a *timed* decision, consuming the background pre-search
+        /// (`bg_next`) when it specializes cleanly on this position. Returns None when this is not
+        /// a speculatable Normal decision (the caller then uses `analyze`).
+        pub fn spec_normal_begin_timed(&mut self, v: &View) -> Option<NormalSpec> {
+            if !self.can_speculate_normal(v) {
+                if v3core::cfg::var("V3_BGDBG").is_ok() { eprintln!("BGNORMAL n{} not speculatable (mode {:?})", self.n, self.mode); }
+                return None;
+            }
+            let bg = self.bg_next.take();
+            self.bg_stack = None;
+            self.last_stack_seed_plan = None;
+            let cc = self.normal.as_any_mut()?.downcast_mut::<CcStyleBot>()?;
+            let (spec, hit) = cc.spec_begin_with_bg(v, bg);
+            self.info.lock().unwrap().bg_hit_last = hit;
+            if v3core::cfg::var("V3_BGDBG").is_ok() {
+                eprintln!("BGNORMAL n{} hit {} nodes {}", self.n, hit, spec.s.node_count());
+            }
+            Some(spec)
         }
 
         /// Publish the current mode for `v3_mode` (the same bookkeeping `Bot::choose` does).
@@ -588,16 +1163,21 @@ pub mod switch {
         pub fn choose_inner(&mut self, v: &View) -> Option<Move> { self.choose_impl(v, None, None) }
 
         /// Run `self.normal.choose` (or the speculative equivalent, which is bit-identical).
-        fn normal_move(&mut self, v: &View, spec: &mut Option<NormalSpec>) -> Option<Move> {
+        /// `timed` selects `spec_finish_now` (stop at the nodes searched) over `spec_finish`.
+        fn normal_move(&mut self, v: &View, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
             if let Some(sp) = spec.take() {
                 if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
-                    return cc.spec_finish(v, sp);
+                    return if timed { cc.spec_finish_now(v, sp) } else { cc.spec_finish(v, sp) };
                 }
             }
             self.normal.choose(v)
         }
 
-        fn choose_impl(&mut self, v: &View, precomputed_ofc: Option<f32>, mut spec: Option<NormalSpec>) -> Option<Move> {
+        fn choose_impl(&mut self, v: &View, precomputed_ofc: Option<f32>, spec: Option<NormalSpec>) -> Option<Move> {
+            self.choose_impl_mode(v, precomputed_ofc, spec, false)
+        }
+
+        fn choose_impl_mode(&mut self, v: &View, precomputed_ofc: Option<f32>, mut spec: Option<NormalSpec>, timed: bool) -> Option<Move> {
             let me = v.me;
             // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision
             let skip_g: Option<u32> = v3core::cfg::var("V3_ATSKIP").ok().and_then(|x| x.parse().ok());
@@ -763,7 +1343,7 @@ pub mod switch {
                     if dead > dk {
                         if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK BROKEN n{} sp {} fuel {} dead {} -> normal", self.n, self.sp, p.hf, dead); }
                         self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                        return self.normal_move(v, &mut spec);
+                        return self.normal_move(v, &mut spec, timed);
                     }
                 }
                 if let Some(ab) = v3core::cfg::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
@@ -778,7 +1358,7 @@ pub mod switch {
                             if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} sp {} fuel {} threat {:.1} -> {}", self.n, self.sp, p.hf, threat, if p.hf >= fmin { "ren" } else { "normal" }); }
                             if p.hf >= fmin { abort_ren = true; } else {
                                 self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                                return self.normal_move(v, &mut spec);
+                                return self.normal_move(v, &mut spec, timed);
                             }
                         }
                     }
@@ -854,7 +1434,13 @@ pub mod switch {
                     if h0 != self.stack.w.st_h0 || hc != self.stack.w.st_hc || g0 != self.stack.w.st_g0 { self.stack.keep = None; }
                     self.stack.w.st_h0 = h0; self.stack.w.st_hc = hc; self.stack.w.st_g0 = g0;
                     self.stack.plan = if plan_on { Some(build_plan(v, self.stack.w.st_well as i32)) } else { None };
-                    let m = self.stack.choose(v);
+                    // The trigger decision enters Stack mode here, so the worker cannot step this
+                    // search; the timed path caps it (the plan path is stepped from the next
+                    // decision on, `stack_step_begin`). 30k is the budget the stacker was tuned at.
+                    let m = if timed { self.stack.choose_capped(v, TIMED_STACK_NODES) } else { self.stack.choose(v) };
+                    // V3_PACE diagnostics: this search cannot be stepped, so its node count is the
+                    // budget it was capped at (the timed path only; zero effect on the untimed path)
+                    if timed { self.info.lock().unwrap().stack_nodes = self.stack.nodes.min(TIMED_STACK_NODES) as u32; }
                     if plan_on {
                         // abort features for this decision (the stacker's own diagnostics included), then the abort itself
                         let d = self.n - 1;
@@ -871,7 +1457,7 @@ pub mod switch {
                             drop(i);
                             if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} fuel {} -> normal", self.n, p.hf); }
                             self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                            return self.normal_move(v, &mut spec);
+                            return self.normal_move(v, &mut spec, timed);
                         }
                     }
                     if plan_on && self.stack.fire_now {
@@ -903,7 +1489,7 @@ pub mod switch {
                                     self.mode = Mode::Ren;
                                 } else {
                                     self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                                    return self.normal_move(v, &mut spec);
+                                    return self.normal_move(v, &mut spec, timed);
                                 }
                             }
                         }
@@ -915,6 +1501,17 @@ pub mod switch {
                 }
             }
             if self.mode == Mode::Ren {
+                return self.ren_move(v, &mut spec);
+            }
+            self.normal_move(v, &mut spec, timed)
+        }
+
+        /// The `Mode::Ren` branch of [`Switch::choose_impl_mode`], extracted so the stepped Stack
+        /// finish (`stack_step_finish`, which can start a REN by firing the plan) runs the exact
+        /// same executor / RETRIG bookkeeping. Always returns.
+        fn ren_move(&mut self, v: &View, spec: &mut Option<NormalSpec>) -> Option<Move> {
+            let me = v.me;
+            {
                 if me.ren > self.rmax { self.rmax = me.ren; }
                 // REN executor: runs while the REN continues; gives up if it has not started within 6 pieces
                 if me.ren >= 0 { self.ren_started = true; }
@@ -946,16 +1543,16 @@ pub mod switch {
                         let rend: Option<f32> = v3core::cfg::var("V3_REND").ok().and_then(|x| x.parse().ok());
                         match ren_exec_best(v, self.stack.w.st_well as i32) {
                             Some((val, m)) => {
-                                if let (Some(th), true) = (rend, me.ren >= 0) { if val - 1.0 < th { return self.normal_move(v, &mut spec); } }
+                                if let (Some(th), true) = (rend, me.ren >= 0) { if val - 1.0 < th { return self.normal_move(v, spec, false); } }
                                 return Some(m);
                             }
-                            None => if rend.is_some() && me.ren >= 0 { return self.normal_move(v, &mut spec); }
+                            None => if rend.is_some() && me.ren >= 0 { return self.normal_move(v, spec, false); }
                         }
                     }
                     return self.renner.choose(v);
                 }
             }
-            self.normal_move(v, &mut spec)
+            self.normal_move(v, spec, false)
         }
     }
 
@@ -983,7 +1580,8 @@ pub mod switch {
         let rn = renner(&base);
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
-                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone() }, info)
+                  mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

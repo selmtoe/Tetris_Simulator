@@ -124,7 +124,7 @@ type KeyMap = FastKeyMap;
 /// (exact pending/incoming + forecast opponent attack), and the "fire here" stop value.
 /// `ev`: (ply, lines), ply = number of our locks after which it rises (1 = right after the next lock); a clearing
 /// lock counts 1 + clear_slots (the 750 ms clear delay). Garbage rises as solid rows (hole column unknown).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StackPlan {
     pub ev: Vec<(u8, u8)>, pub clear_slots: u8,
     pub well: i32,
@@ -880,6 +880,11 @@ impl CcSearch {
 
     pub fn node_count(&self) -> usize { self.nodes.len() }
 
+    /// The search root: the position the tree is rooted at (board, queue, hold, bag, incoming).
+    /// The deterministic pace emulation (`bench::switch`, `V3_PACE`) reads it to detect a garbage
+    /// rise and to derive the piece `addNextPiece` revealed.
+    pub fn root(&self) -> &SB { &self.root }
+
     /// Keep the tree for the next decision: the move `mv` was played from the root and `new_root` is the real
     /// position now (one more piece revealed at the end of the queue). Keeps the subtree under that move;
     /// chance nodes whose piece is now known become plain nodes for it; values, keys and parent links are
@@ -914,6 +919,10 @@ impl CcSearch {
     }
 
     /// The rebuilt pieces of a rerooted tree (see [`CcSearch::rebuild_subtree`]).
+    ///
+    /// Works for both Normal (`self.plan.is_none()`) and Stack (`self.plan.is_some()`) trees:
+    /// `advance_p` with `plan: None` is exactly `advance_s`, and a Normal node always has
+    /// `fire == NO_FIRE`, so the Normal path is bit-identical to the old rebuild.
     fn rebuild_subtree(&self, child: u32, new_root: &SB) -> Rebuilt {
         let need_spec = |s: &S| s.qlen == 0 || (s.hold.is_none() && s.qlen < 2);
         let n_old = self.nodes.len();
@@ -940,7 +949,7 @@ impl CcSearch {
                         let start = pool.len() as u32;
                         let mut len = 0u16;
                         for e in &self.edge_pool[r.start as usize..r.start as usize + r.len as usize] {
-                            let mut c = s; advance_s(&mut c, &e.mv);
+                            let mut c = s; advance_p(&mut c, &e.mv, self.plan.as_ref());
                             pool.push(Edge { child: visit(e.child, c, &mut order, &mut states), ..*e });
                             len += 1;
                         }
@@ -954,7 +963,7 @@ impl CcSearch {
                             let estart = pool.len() as u32;
                             let mut elen = 0u16;
                             for e in &self.edge_pool[r.start as usize..r.start as usize + r.len as usize] {
-                                let mut c = c0; advance_s(&mut c, &e.mv);
+                                let mut c = c0; advance_p(&mut c, &e.mv, self.plan.as_ref());
                                 pool.push(Edge { child: visit(e.child, c, &mut order, &mut states), ..*e });
                                 elen += 1;
                             }
@@ -972,7 +981,7 @@ impl CcSearch {
                             let estart = pool.len() as u32;
                             let mut elen = 0u16;
                             for e in &self.edge_pool[r.start as usize..r.start as usize + r.len as usize] {
-                                let mut c = s; advance_s(&mut c, &e.mv);
+                                let mut c = s; advance_p(&mut c, &e.mv, self.plan.as_ref());
                                 pool.push(Edge { child: visit(e.child, c, &mut order, &mut states), ..*e });
                                 elen += 1;
                             }
@@ -993,7 +1002,7 @@ impl CcSearch {
         for (j, &old) in order.iter().enumerate() {
             let o = &self.nodes[old as usize];
             let mut n = Node::new(o.val, o.depth - cd);
-            n.spike = o.spike; n.death = o.death;
+            n.spike = o.spike; n.death = o.death; n.fire = o.fire;
             if let Some(k) = new_kids[j].take() { n.kids = kids.len() as u32; kids.push(k); }
             let d = n.depth as usize;
             if depth_counts.len() <= d { depth_counts.resize(d + 1, 0); }
@@ -1072,6 +1081,145 @@ impl CcSearch {
         Some(built)
     }
 
+    /// Assemble a `CcSearch` from a [`Rebuilt`] tree (root node 0 == `root`).
+    fn assemble(r: Rebuilt, root: SB, w: StdW, rng: Rng, nn: Option<NnCtx>, plan: Option<StackPlan>) -> CcSearch {
+        let root_s = S::from_sb(&root);
+        CcSearch {
+            nodes: r.nodes,
+            kids: r.kids,
+            xparents: r.xparents,
+            maps: r.maps,
+            root,
+            root_s,
+            w,
+            rng,
+            nn,
+            edge_pool: r.edge_pool,
+            spec_pool: r.spec_pool,
+            moves: Vec::with_capacity(160),
+            gcache: GenCache::new(),
+            kids_buf: Vec::with_capacity(160),
+            order: Vec::with_capacity(160),
+            sort_buf: Vec::new(),
+            cur_buf: Vec::new(),
+            next_buf: Vec::new(),
+            ws_buf: Vec::new(),
+            plan,
+        }
+    }
+
+    /// Pre-reroot a Normal search onto `child(mv)` right after the move was decided, **before** the
+    /// next piece is known (Cold-Clear-style thinking ahead: the background worker deepens the tree
+    /// of the position the game is about to hand us). The new root is the post-move position with
+    /// the same queue (one piece shorter than the old root), so no key changes shape.
+    ///
+    /// Bonus deterministic-7-bag step: when exactly one piece is left in the bag the next draw is
+    /// known, so it is appended immediately and `specialize_new_piece` collapses the chance nodes
+    /// right away (the resulting tree is already specialized for the real next position).
+    pub fn reroot_to_child_cloned(&self, mv: &Move) -> Option<CcSearch> {
+        if self.plan.is_some() { return None; }
+        let k0 = self.nodes[0].kids;
+        if k0 == NONE { return None; }
+        let child = match self.kids[k0 as usize] {
+            Kids::Known(r) => match self.edge_pool[r.start as usize..r.start as usize + r.len as usize].iter().find(|e| e.mv == *mv) { Some(e) => e.child, None => return None },
+            Kids::Spec { .. } => return None,
+        };
+        if self.nodes[child as usize].death { return None; }
+        let mut pred = self.root.clone();
+        advance(&mut pred, mv);
+        if pred.queue.is_empty() || pred.queue.len() >= QN { return None; }
+        // deterministic bag: exactly one piece left, so the real next piece is already known
+        let det_root = if pred.bag.count_ones() == 1 && pred.queue.len() + 1 < QN {
+            let only_p = ALL_PIECES[pred.bag.trailing_zeros() as usize];
+            let mut d = pred.clone();
+            d.queue.push(only_p);
+            d.bag = bag_after_push(pred.bag, only_p);
+            Some(d)
+        } else {
+            None
+        };
+        let new_root = det_root.unwrap_or(pred);
+        let r = self.rebuild_subtree(child, &new_root);
+        let mut built = Self::assemble(r, new_root, self.w.clone(), self.rng.clone(), self.nn.clone(), None);
+        for j in (0..built.nodes.len()).rev() {
+            if built.nodes[j].kids != NONE { built.recompute(j as u32); }
+        }
+        Some(built)
+    }
+
+    /// Specialize a background tree (rooted at `self.root`, Normal or Stack) onto the real
+    /// `new_root` once the newly revealed piece is known (via `addNextPiece` or `analyze(t+1)`).
+    ///
+    /// Case A: the queue and bag are already identical (the piece was appended by a previous
+    /// `addNextPiece` or by the deterministic-1-bag step) -> only the incoming count and the
+    /// weights are refreshed, zero rebuild cost.
+    /// Case B: exactly one piece was appended -> the whole DAG is rebuilt from node 0, so every
+    /// `Kids::Spec` chance node at the frontier collapses to `Known` for that piece.
+    /// Returns false (caller searches fresh) when the real position is not the predicted one.
+    pub fn specialize_new_piece(&mut self, new_root: SB, w: StdW, plan: Option<StackPlan>) -> bool {
+        let dbg = crate::cfg::var("V3_BGDBG").is_ok();
+        if self.nodes[0].death {
+            if dbg { eprintln!("SPECFAIL root dead"); }
+            return false;
+        }
+        if new_root.board != self.root.board || new_root.hold != self.root.hold || new_root.b2b != self.root.b2b
+            || new_root.ren != self.root.ren || new_root.queue.len() >= QN {
+            if dbg {
+                eprintln!("SPECFAIL state board {} hold {} b2b {} ren {} qlen {} (own board {} hold {} b2b {} ren {})",
+                    new_root.board != self.root.board, new_root.hold != self.root.hold, new_root.b2b != self.root.b2b,
+                    new_root.ren != self.root.ren, new_root.queue.len(), self.root.ren, new_root.ren, self.root.b2b, new_root.b2b);
+            }
+            return false;
+        }
+        if self.plan != plan {
+            if dbg { eprintln!("SPECFAIL plan differs: own ev {:?} vs new ev {:?}", self.plan.as_ref().map(|p| p.ev.clone()), plan.as_ref().map(|p| p.ev.clone())); }
+            return false;
+        }
+        // Case A: exact same queue & bag (already specialized)
+        if new_root.queue == self.root.queue && new_root.bag == self.root.bag {
+            self.root.inc = new_root.inc;
+            self.root_s.inc = new_root.inc;
+            self.w = w;
+            return true;
+        }
+        // Case B: exactly one new piece appended
+        let nq = self.root.queue.len();
+        if new_root.queue.len() == nq + 1 && new_root.queue[..nq] == self.root.queue[..]
+            && new_root.bag == bag_after_push(self.root.bag, new_root.queue[nq]) {
+            let r = self.rebuild_subtree(0, &new_root);
+            self.nodes = r.nodes; self.kids = r.kids; self.maps = r.maps; self.xparents = r.xparents;
+            self.edge_pool = r.edge_pool; self.spec_pool = r.spec_pool;
+            self.root_s = S::from_sb(&new_root);
+            self.root = new_root;
+            self.w = w;
+            self.plan = plan;
+            for j in (0..self.nodes.len()).rev() {
+                if self.nodes[j].kids != NONE { self.recompute(j as u32); }
+            }
+            return !self.nodes[0].death;
+        }
+        if dbg {
+            eprintln!("SPECFAIL queue/bag: own q {:?} bag {:08b} vs new q {:?} bag {:08b}",
+                self.root.queue, self.root.bag, new_root.queue, new_root.bag);
+        }
+        false
+    }
+
+    /// [`CcSearch::specialize_new_piece`] for the piece revealed by `addNextPiece`: append `piece`
+    /// to the root queue (and consume it from the bag) and rebuild. False when it cannot be the
+    /// next piece / the queue is full.
+    pub fn specialize_append_piece(&mut self, piece: Piece) -> bool {
+        if self.root.queue.len() + 1 >= QN { return false; }
+        let bag = if self.root.bag == 0 { 127u8 } else { self.root.bag };
+        if bag >> (piece as u8) & 1 == 0 { return false; }
+        let mut new_root = self.root.clone();
+        new_root.queue.push(piece);
+        new_root.bag = bag_after_push(self.root.bag, piece);
+        let w = self.w.clone();
+        let plan = self.plan.clone();
+        self.specialize_new_piece(new_root, w, plan)
+    }
+
     /// Candidates best-first: (move, value, spike, attack, board after).
     pub fn candidates(&self) -> Vec<(Move, i32, i32, i32, Board)> {
         let mut out = Vec::new();
@@ -1146,6 +1294,31 @@ pub fn rerank_ren(cands: &mut Vec<(Move, i32, i32, i32, Board)>, root: &SB, wr: 
     for (i, c) in top.into_iter().enumerate() { cands[i] = c; }
 }
 
+/// Advance any search (Normal or Stack) by at most `max_steps` expansions while it holds fewer
+/// than `max_nodes` nodes, stopping after 200 consecutive failed descents. Returns the nodes added.
+pub fn step_search(s: &mut CcSearch, max_steps: u32, max_nodes: usize) -> u32 {
+    let start = s.node_count();
+    let mut fails = 0u32;
+    let mut steps = 0u32;
+    while steps < max_steps && s.node_count() < max_nodes && fails < 200 {
+        if s.think_once() { fails = 0 } else { fails += 1; }
+        steps += 1;
+    }
+    (s.node_count() - start) as u32
+}
+
+/// Expand a search until it holds `target` nodes (or 200 consecutive failed descents), keeping the
+/// caller's failure counter. The node-budget counterpart of [`step_search`]'s time-sliced loop: the
+/// deterministic pace emulation (`bench::switch`, `V3_PACE`) uses it to spend an exact node budget
+/// on a prepared `NormalSpec` / `StackSpec` search. Returns the nodes added.
+pub fn step_to_nodes(s: &mut CcSearch, target: usize, fails: &mut u32) -> u32 {
+    let start = s.node_count();
+    while s.node_count() < target && *fails < 200 {
+        if s.think_once() { *fails = 0 } else { *fails += 1; }
+    }
+    (s.node_count() - start) as u32
+}
+
 #[derive(Clone)]
 pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label: String, pub mlp: Option<std::sync::Arc<crate::nn::Mlp>>, pub nn_scale: f32,
     /// V3_REUSE=1: the tree of the last decision and the move played (kept for the next decision)
@@ -1206,6 +1379,40 @@ pub struct NormalSpec {
     pub plan: Option<StackPlan>,
 }
 
+/// A Stack-mode (V3_PLAN) search prepared in slices. The garbage plan and the root shape terms are
+/// built once by `Switch::stack_step_begin`; [`stack_spec_step`] then runs a few hundred expansions
+/// at a time so the caller can stop at a time budget, and `Switch::stack_step_finish` commits the
+/// same state a plain `stack.choose` would.
+pub struct StackSpec {
+    pub s: CcSearch,
+    pub fails: u32,
+    pub target_nodes: usize,
+    pub next_seed: u64,
+    /// root `plan_floor` of the well (the Stack branch's `p`)
+    pub p: crate::features::Plan,
+    /// root shape terms `CcStyleBot::choose` writes into the stacker's weights before searching
+    pub g0: i32,
+    pub h0: i32,
+    pub hc: i8,
+    /// the garbage schedule the search scores with (also kept for the abort features)
+    pub plan: StackPlan,
+}
+
+/// Advance a stepped Stack search by at most `max_steps` expansions. Returns true while work
+/// remains (node budget not reached and fewer than 200 consecutive failed descents).
+pub fn stack_spec_step(spec: &mut StackSpec, max_steps: u32) -> bool {
+    let mut steps = 0u32;
+    while spec.s.node_count() < spec.target_nodes && spec.fails < 200 {
+        if steps >= max_steps { return true; }
+        if spec.s.think_once() { spec.fails = 0 } else { spec.fails += 1; }
+        steps += 1;
+    }
+    false
+}
+
+/// Current node count of a stepped Stack search.
+pub fn stack_spec_nodes(spec: &StackSpec) -> usize { spec.s.node_count() }
+
 impl CcStyleBot {
     /// Setup half of `choose_inner`, without mutating `self` (uses zero-clone `reroot_cloned`).
     fn prepare_search_nonmut(&self, v: &View) -> CcSearch {
@@ -1234,6 +1441,27 @@ impl CcStyleBot {
         NormalSpec { target_nodes: self.nodes, next_seed: self.seed.wrapping_add(1), w: s.w.clone(), plan: self.plan.clone(), s, fails: 0 }
     }
 
+    /// [`CcStyleBot::spec_begin`] but reusing a background pre-search (`bg`) of this turn's
+    /// position: the tree is specialized on the real queue (the newly revealed piece) and, when
+    /// that succeeds, keeps every node already searched in the animation window.
+    /// Returns `(spec, hit)`; `hit == false` means a fresh search was prepared.
+    pub fn spec_begin_with_bg(&self, v: &View, bg: Option<CcSearch>) -> (NormalSpec, bool) {
+        if let Some(mut s) = bg {
+            let mut w = self.w.clone();
+            let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
+            w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
+            let root = root_from_view(v);
+            if s.specialize_new_piece(root, w.clone(), None) && s.node_count() > 1 {
+                if let Some(m) = &self.mlp {
+                    let opp = crate::features::side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                    s.nn = Some(NnCtx { mlp: m.clone(), scale: self.nn_scale, opp, root_pending: v.me.pending });
+                }
+                return (NormalSpec { target_nodes: self.nodes, next_seed: self.seed.wrapping_add(1), w, plan: None, s, fails: 0 }, true);
+            }
+        }
+        (self.spec_begin(v), false)
+    }
+
     /// Advance a speculative search by at most `max_steps` expansions. Returns true while work remains.
     pub fn spec_step(spec: &mut NormalSpec, max_steps: u32) -> bool {
         let mut steps = 0u32;
@@ -1254,6 +1482,33 @@ impl CcStyleBot {
         match (m, self.keep.as_mut()) { (Some(mv), Some(k)) => k.1 = mv, _ => self.keep = None }
         m
     }
+
+    /// [`CcStyleBot::spec_finish`] without the top-up to `target_nodes`: the search stops at the
+    /// nodes already expanded (Cold-Clear-style `thinkTimeMs`). At least one root expansion is
+    /// guaranteed so `finish_search` always has candidates. The retained tree is saved exactly as
+    /// `spec_finish` does, so background thinking can keep deepening it.
+    pub fn spec_finish_now(&mut self, v: &View, mut spec: NormalSpec) -> Option<Move> {
+        self.seed = spec.next_seed;
+        if spec.s.node_count() <= 1 { spec.s.think_once(); }
+        let m = self.finish_search(v, spec.s);
+        match (m, self.keep.as_mut()) { (Some(mv), Some(k)) => k.1 = mv, _ => self.keep = None }
+        m
+    }
+
+    /// [`Bot::choose`] with a temporary node cap: the search stops at `min(self.nodes, cap)` nodes.
+    /// Used by the timed path for a stack search that cannot be stepped (the trigger decision
+    /// enters Stack mode inside the Normal decision). Identical to `choose` when `cap >= self.nodes`.
+    pub fn choose_capped(&mut self, v: &View, cap: usize) -> Option<Move> {
+        let saved = self.nodes;
+        self.nodes = saved.min(cap.max(1));
+        let m = self.choose_inner(v);
+        self.nodes = saved;
+        match (m, self.keep.as_mut()) { (Some(mv), Some(k)) => k.1 = mv, _ => self.keep = None }
+        m
+    }
+
+    /// Node count of the retained tree (0 when there is none).
+    pub fn keep_node_count(&self) -> usize { self.keep.as_ref().map_or(0, |b| b.0.node_count()) }
 
     fn choose_inner(&mut self, v: &View) -> Option<Move> {
         self.seed = self.seed.wrapping_add(1);
@@ -1572,5 +1827,199 @@ mod key_tests {
             assert_ne!(key_s(&base), key_s(&m));
         }
         let _ = key_s_ref(&base);
+    }
+}
+
+/// Think-ahead invariants: re-rooting onto `child(mv)` and re-specializing on the newly revealed
+/// piece must leave a valid DAG (every node reachable, depth-consistent, and present in `maps[d]`
+/// under exactly the state key `advance_p` produces).
+#[cfg(test)]
+mod think_ahead_tests {
+    use super::*;
+    use crate::board::FULL;
+
+    /// A board with a 4-wide open well in columns 3..=6 and `hl` rows of solid sides.
+    fn well_board(hl: usize) -> Board {
+        let mut b = Board::default();
+        let side = FULL & !(0b1111u16 << 3);
+        for y in 0..hl { b.rows[y] = side; }
+        // a little unevenness on the sides so placements differ
+        for y in hl..hl + 2 { b.rows[y] = 0b0000_0011; }
+        b
+    }
+
+    fn root(board: Board) -> SB {
+        SB {
+            board,
+            queue: vec![Piece::T, Piece::I, Piece::L, Piece::J, Piece::S, Piece::Z, Piece::O, Piece::T],
+            hold: Some(Piece::O),
+            b2b: false,
+            ren: -1,
+            bag: 0,
+            inc: 0,
+        }
+    }
+
+    fn expand_to(s: &mut CcSearch, target: usize) {
+        let mut fails = 0;
+        while s.node_count() < target && fails < 200 {
+            if s.think_once() { fails = 0 } else { fails += 1; }
+        }
+        assert!(s.node_count() >= target / 2, "search stalled at {} nodes", s.node_count());
+    }
+
+    type StateOf = std::collections::HashMap<u32, S>;
+
+    /// Reconstruct the state of every node from the root and check the DAG invariants.
+    fn check_dag(s: &CcSearch) {
+        let mut states: StateOf = std::collections::HashMap::with_capacity(s.nodes.len());
+        states.insert(0, s.root_s);
+        let mut queue = vec![0u32];
+        let mut head = 0;
+        while head < queue.len() {
+            let id = queue[head];
+            head += 1;
+            let st = *states.get(&id).unwrap();
+            let ki = s.nodes[id as usize].kids;
+            if ki == NONE { continue; }
+            let visit = |child: u32, c: S, states: &mut StateOf, queue: &mut Vec<u32>| {
+                if let Some(prev) = states.get(&child) {
+                    assert_eq!(key_s(prev), key_s(&c), "node {child} reached with two different states");
+                } else {
+                    states.insert(child, c);
+                    queue.push(child);
+                }
+            };
+            match s.kids[ki as usize] {
+                Kids::Known(r) => {
+                    let edges: Vec<Edge> = s.edge_pool[r.start as usize..r.start as usize + r.len as usize].to_vec();
+                    for e in edges.iter() {
+                        let mut c = st;
+                        advance_p(&mut c, &e.mv, s.plan.as_ref());
+                        visit(e.child, c, &mut states, &mut queue);
+                    }
+                }
+                Kids::Spec { start, len } => {
+                    for gi in 0..len as usize {
+                        let (p, r) = s.spec_pool[start as usize + gi];
+                        let mut c0 = st;
+                        c0.push(p);
+                        c0.bag = bag_after_push(st.bag, p);
+                        let edges: Vec<Edge> = s.edge_pool[r.start as usize..r.start as usize + r.len as usize].to_vec();
+                        for e in edges.iter() {
+                            let mut c = c0;
+                            advance_p(&mut c, &e.mv, s.plan.as_ref());
+                            visit(e.child, c, &mut states, &mut queue);
+                        }
+                    }
+                }
+            }
+        }
+        // (a search never deletes nodes: children whose edge died stay allocated but unreachable)
+        assert!(states.len() * 10 >= s.nodes.len() * 9, "only {} of {} nodes reachable", states.len(), s.nodes.len());
+        let mut seen_keys: std::collections::HashMap<(usize, u64), u32> = std::collections::HashMap::new();
+        for (id, st) in states.iter() {
+            if *id == 0 { continue; } // the root has no key-map entry (rebuild_subtree leaves maps[0] empty)
+            let d = s.nodes[*id as usize].depth as usize;
+            assert!(d < s.maps.len(), "node {id} depth {d} has no key map");
+            assert_eq!(s.maps[d].get(&key_s(st)), Some(*id), "node {id} depth {d} is not in maps[{d}] under its state key");
+            assert_eq!(seen_keys.insert((d, key_s(st)), *id), None, "two reachable nodes share the depth-{d} key");
+        }
+    }
+
+    #[test]
+    fn reroot_to_child_and_specialize_normal_keeps_dag_valid() {
+        let r = root(well_board(7));
+        let mut s = CcSearch::new_with_cap(r.clone(), StdW::default(), 0x5eed, 1 << 16);
+        expand_to(&mut s, 20_000);
+        let cands = s.candidates();
+        assert!(!cands.is_empty());
+        let mv = cands[0].0;
+        let mut bg = s.reroot_to_child_cloned(&mv).expect("reroot onto the decided child");
+        assert!(bg.plan.is_none());
+        // the new root is exactly the position after `mv` (no new piece yet)
+        let mut pred = r.clone();
+        advance(&mut pred, &mv);
+        assert_eq!(bg.root.queue, pred.queue);
+        expand_to(&mut bg, 30_000);
+        // reveal the next piece through the real 7-bag
+        let piece = Piece::I;
+        let mut new_root = pred;
+        new_root.queue.push(piece);
+        new_root.bag = bag_after_push(new_root.bag, piece);
+        assert!(bg.specialize_new_piece(new_root, StdW::default(), None), "specialization must succeed");
+        assert!(bg.node_count() > 10_000, "kept {} nodes", bg.node_count());
+        check_dag(&bg);
+        expand_to(&mut bg, 40_000);
+        check_dag(&bg);
+    }
+
+    fn stack_plan(ev: Vec<(u8, u8)>) -> StackPlan {
+        StackPlan {
+            ev,
+            clear_slots: 3,
+            well: 3,
+            knee: 12,
+            cap: 20,
+            w_overcap: -76,
+            hcx_unk: -2,
+            step_risk: -1,
+            fire: true,
+            fire_hcx: -1599,
+            fire_unk: -92,
+            fire_hollow: -1014,
+            fire_danger: -25,
+            vuln_slots: 3,
+            min_hf: 4,
+        }
+    }
+
+    fn stack_tree(plan: StackPlan) -> CcSearch {
+        let r = root(well_board(9));
+        let mut s = CcSearch::new_with_cap(r, StdW::default(), 0x5757, 1 << 16);
+        s.plan = Some(plan);
+        expand_to(&mut s, 20_000);
+        s
+    }
+
+    #[test]
+    fn specialize_stack_plan_preserves_fire_and_dag_valid() {
+        for ev in [Vec::new(), vec![(2u8, 4u8), (5, 6), (9, 3)]] {
+            let plan = stack_plan(ev);
+            let mut s = stack_tree(plan.clone());
+            assert!(!s.candidates().is_empty());
+            let before = s.node_count();
+            assert!(before >= 10_000);
+            // the newly revealed piece appends to the root queue: same board, one more piece
+            let piece = Piece::L;
+            let mut new_root = s.root.clone();
+            new_root.queue.push(piece);
+            new_root.bag = bag_after_push(new_root.bag, piece);
+            assert!(s.specialize_new_piece(new_root, StdW::default(), Some(plan.clone())), "stack specialization must succeed (ev len {})", plan.ev.len());
+            assert!(s.node_count() > 10_000, "kept {} nodes", s.node_count());
+            check_dag(&s);
+            // plan values: a fired node's continuation value is at least its stop value
+            let mut fired = 0;
+            for n in s.nodes.iter() {
+                if n.fire > NO_FIRE { fired += 1; assert!(n.val >= n.fire, "val {} < fire {}", n.val, n.fire); }
+                // `closed` means nothing left to expand: every live child must be closed
+                if n.closed && n.kids != NONE {
+                    let k = n.kids as usize;
+                    let closed = match s.kids[k] {
+                        Kids::Known(r) => s.edge_pool[r.start as usize..r.start as usize + r.len as usize].iter().all(|e| s.nodes[e.child as usize].closed),
+                        Kids::Spec { start, len } => (0..len as usize).all(|gi| {
+                            let r = s.spec_pool[start as usize + gi].1;
+                            s.edge_pool[r.start as usize..r.start as usize + r.len as usize].iter().all(|e| s.nodes[e.child as usize].closed)
+                        }),
+                    };
+                    assert!(closed, "a closed node has an open child");
+                }
+            }
+            assert!(fired > 0, "a firing stack plan must produce stop values");
+            assert!(s.root_fire() > NO_FIRE, "root_fire must be a real stop value");
+            let n = s.node_count();
+            expand_to(&mut s, n + 10_000);
+            check_dag(&s);
+        }
     }
 }
