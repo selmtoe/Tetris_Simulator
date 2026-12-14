@@ -194,6 +194,12 @@ since the round's first piece (the REN-start predictor uses `now / 1000` as a fe
 gave it out-of-range input), the opponent's piece count `p=` and average piece time `a=` (spawn → lock
 EWMA 0.75/0.25 from 350 ms, as `player-engine.js` `averagePieceMs`), garbage rows `g=` (cell id > 6).
 
+**New game = new bot.** The simulator gives every game a brand-new Worker (fresh bot, seed 0x5eed1234).
+`reset` used to call `Switch::reset`, which keeps `info.starts`, so from the second round on the opening
+was judged as a re-stack (`V3_PRED_THR_RE` = 6 instead of `V3_PRED_THR` = 2) and the opening REN
+rarely started (runs B/C: 17 of 19 later rounds opened in normal mode). `reset` now builds a new bot;
+on 5 empty-board openings the old exe went stack → normal after a reset, the new one stack → stack.
+
 **Search time** (native, quiet CPU, same corpus; avg / p90 / max ms for Normal and Stack decisions):
 
 | nodes | Normal | Stack | all |

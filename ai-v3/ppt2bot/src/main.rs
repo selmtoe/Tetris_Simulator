@@ -273,9 +273,14 @@ fn main() {
         let reply = match t[0] {
             "quit" => break,
             "reset" => {
-                let seed: u64 = t.get(1).and_then(|s| s.parse().ok()).unwrap_or(0x5EED_1234);
-                bot.reset();
-                bot.seed_game(seed);
+                // a brand-new bot, like the simulator (every game gets a new Worker, seed 0x5eed1234):
+                // `Switch::reset` keeps `info.starts`, so the next game's opening stack would be judged as a
+                // re-stack (V3_PRED_THR_RE = 6 instead of V3_PRED_THR = 2) and the opening REN rarely starts
+                let _ = t.get(1);
+                bot = match V3Bot::new(nodes, 0x5EED_1234, &spec) {
+                    Ok(b) => b,
+                    Err(e) => { let _ = writeln!(out, "error {e}"); break; }
+                };
                 if let Some(f) = dump.as_mut() {
                     let _ = writeln!(f, "reset");
                 }
