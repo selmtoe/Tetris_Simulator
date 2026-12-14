@@ -1,0 +1,17 @@
+[package]
+name = "ppt2bot"
+version = "0.1.0"
+edition = "2021"
+description = "ai-v3 (production Switch bot, simulator settings) as a stdin/stdout server for the Puyo Puyo Tetris 2 driver"
+
+[dependencies]
+v3core = { path = "../core" }
+bench = { path = "../bench", default-features = false }
+
+# own workspace: not a member of ../Cargo.toml
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
