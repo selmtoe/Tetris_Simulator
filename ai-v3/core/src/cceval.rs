@@ -58,6 +58,10 @@ pub struct StdW {
     /// provided the centre columns stay at most dodge_h with all waiting garbage risen and its value is within
     /// dodge_gap of the best move
     pub dodge_h: i32, pub dodge_gap: i32,
+    /// rule-based opponent-side dodge (od_ren 0 = off): while the opponent's combo counter is at least od_ren-1
+    /// (ren >= od_ren-1, ren 0 = one clear), our attack would be cancelled by its next clears, so play the best
+    /// non-attacking root move within od_gap of the best, keeping centre columns (incl. waiting garbage) <= od_h
+    pub od_ren: i32, pub od_gap: i32, pub od_h: i32,
 }
 
 impl StdW {
@@ -144,7 +148,7 @@ impl Default for StdW {
                well_column: [20, 23, 20, 50, 59, 21, 59, 10, -10, 24], b2b_clear: 104,
                clear: [0, -143, -100, -58, 390], tspin: [0, 121, 410, 602], mini: [0, -158, -93],
                perfect_clear: 999, combo_garbage: 150, move_time: -3, wasted_t: -152,
-               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false, st_balance: 0, st_hollow: 0, st_step: 0, st_hcx: 0, st_h0: 0, st_hc: -1, st_g0: 0, valley: 0, valley_cap: 8, wcol: 0, wcol_w: 3, wcol_cap: 8, cx_own: 0, cx_reach: 0, cx_wait: 0, cx_ocan: 0, cx_rise: false, dodge_h: 0, dodge_gap: 0 }
+               st_hf: 0, st_intrude: 0, st_seed3: 0, kill: 0, opp_danger: 0.0, ren_root: 0, ren_k: 5, st_floor: false, st_well: -1, tall_ok: false, st_holecol: 0, st_ren: 0, st_ren_k: 6, no_pc: false, st_deficit: 0, st_holefloor: false, st_balance: 0, st_hollow: 0, st_step: 0, st_hcx: 0, st_h0: 0, st_hc: -1, st_g0: 0, valley: 0, valley_cap: 8, wcol: 0, wcol_w: 3, wcol_cap: 8, cx_own: 0, cx_reach: 0, cx_wait: 0, cx_ocan: 0, cx_rise: false, dodge_h: 0, dodge_gap: 0, od_ren: 0, od_gap: 0, od_h: 14 }
     }
 }
 

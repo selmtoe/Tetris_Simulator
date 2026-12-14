@@ -1694,6 +1694,14 @@ impl CcStyleBot {
                 return Some(c.0);
             }
         }
+        if self.w.od_ren > 0 && v.opp.ren >= self.w.od_ren - 1 && cands[0].3 > 0 {
+            // rule-based opponent-side dodge: the opponent is mid-combo, so its next clears would cancel our attack
+            let best = cands[0].1;
+            if let Some(c) = cands.iter().find(|c| c.3 <= 0 && c.1 >= best.saturating_sub(self.w.od_gap)
+                && { let h = c.4.heights(); (3..=6).all(|x| incoming + h[x] <= self.w.od_h) }) {
+                return Some(c.0);
+            }
+        }
         let mut backup: Option<&(Move, i32, i32, i32, Board)> = None;
         for c in &cands {
             if incoming == 0 { return Some(c.0); }
