@@ -21,7 +21,7 @@ PPT2 memory ──ppt2.py──► ppt2_bot.py ──stdin/stdout──► ppt2b
 1. Build the server (its own target dir, so `ai-v3/target` is never touched):
 
    ```powershell
-   cd "C:\Users\hirom\Documents\tetris ai\ai-v3\ppt2bot"; $env:CARGO_TARGET_DIR="$PWD\target"; cargo build --release
+   cd "C:\Users\hirom\Documents\tetris ai\ai-v3\ppt2bot"; $env:CARGO_TARGET_DIR="$PWD\target"; cargo build --release --features cc
    ```
 
 2. Start PPT2 and enter an **offline** mode (Marathon, or vs CPU with player 1 as Tetris).
@@ -44,6 +44,28 @@ PPT2 memory ──ppt2.py──► ppt2_bot.py ──stdin/stdout──► ppt2b
    ゲームスタート and `--auto-continue`; it starts and continues matches by itself.
    When the driver exits it unplugs the virtual pad; the game then shows
    "デバイスとの接続が切断されました" and pauses. That is expected.
+
+## GUI (recommended)
+
+`C:\Users\hirom\Documents\AI-Agent-Workspace\ppt-re\ppt2_gui.pyw` (double-click) or
+`python ppt2_gui.py` in that folder. A small always-on-top control panel:
+
+* **仮想コントローラー**: connect / disconnect the virtual pads (1P = SCP slot 4, 2P = slot 3; measured
+  in みんなで → VS) and drive menus with ← ↑ ↓ → A B START LB on the chosen pad.
+* **AI**: per player `ai-v3` / `Cold Clear` / `なし`, node budget, and **操作速度 %** (slider, live).
+  100 % = one input every 2 frames (the game's limit); lower values only lengthen the gap between
+  inputs (no extra wait after the spawn).
+* **▶ 開始 / ■ 停止 (F9)**, **一時停止 / 再開 (F10)**: global hotkeys, usable while the game has the
+  focus. While paused the AI releases the pad, so a person can take over.
+* 自動で続行 (A on result screens, only within 60 s after the AI's last piece and never before the
+  first one, so it cannot walk through the main menu), 先読み, ゲームを前面に保つ.
+* Table per player: pieces, PPS, mode, REN, wins–losses, pre-think hit rate; log (also written to
+  `ppt2_gui_1p.log` / `ppt2_gui_2p.log`).
+
+**ai-v3 vs Cold Clear**: みんなで → VS → ワンプレイ, にんずう 1P = pad, 2P = pad, 3P/4P OFF, both Tetris
+(ノーマルA). In the GUI set 2P to `Cold Clear`, connect 1P and 2P, press A on ゲームスタート, ▶ 開始.
+Needs the exe built with `--features cc` (the GUI's "AI をビルド" does that). Cold Clear comes from
+`ccbridge` (benchmark-only bridge, not distributed).
 
 ## Server protocol (`ppt2bot.exe`, one line per command)
 
@@ -69,6 +91,8 @@ plus the simulator's `SETTINGS` (copied in `src/bot.rs`; the REN-start predictor
 `models/oracle_pred_r1.txt`, the abort model `models/abort_a1.txt` and the theta are embedded with
 `include_str!`). An environment variable of the same name overrides a setting.
 `PPT2BOT_NODES` sets the node budget (default 30000, ~30–250 ms per move).
+`PPT2BOT_BOT` picks the brain: `v3` (default) or `ccN` (Cold Clear with N thousand nodes, e.g.
+`cc30` ≈ 150 ms per move; needs `--features cc`). The driver's `--bot` sets it.
 
 It does not depend on `ds-v3wasm` on purpose: that crate builds `Switch` with a struct literal and
 breaks whenever bench adds a field; `make_switch` follows bench.
@@ -159,6 +183,16 @@ on ゲームをつづける.)
 Garbage: incoming meter values were seen in vs CPU (e.g. `inc=2`) and garbage rows (cell id 9) were
 handled as normal stack; the meter is non-zero only between the attack's arrival and our next lock.
 
+**ai-v3 (1P) vs Cold Clear 30k (2P)**, both at 100 % speed, みんなで VS, 5.5 min: 7 rounds,
+ai-v3 1 – 6 Cold Clear, ~1.6 PPS each (game-limited). Not analysed yet; one candidate is that the
+incoming-garbage meter is visible only briefly (see above), so ai-v3's garbage-aware REN timing
+sees less than in the simulator.
+
+**Idle time after a lock** (`--timing`, 270 pieces vs CPU): lock → next piece controllable is the
+game's own delay, median 116 ms without a line clear and 732 ms after a clear (line-clear animation;
+in REN every piece clears). The driver's spawn → first input is 3 ms median (p90 9 ms), and the
+pre-think hit rate was 268/268, so nothing on our side waits.
+
 ## Known limits
 
 * Think time is ~30–250 ms per piece (30k nodes). The game does not wait for the bot (no
@@ -168,5 +202,7 @@ handled as normal stack; the meter is non-zero only between the attack's arrival
   tucks are impossible; the driver then re-plans/drops where it can.
 * The opponent model only sees the opponent's board/queue/hold; it is not told the opponent's
   pending garbage meter in swap mode.
+* A virtual pad slot left plugged by a killed process made `padctl` fail ("plug failed");
+  `padctl.cs` now unplugs and retries (up to 3×, 0.7 s apart).
 * Garbage hole positions and the incoming queue's timing (confirm delay) are not read; incoming
   is treated as confirmed (`pending`), like the simulator.

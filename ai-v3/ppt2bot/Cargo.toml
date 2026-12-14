@@ -8,6 +8,10 @@ description = "ai-v3 (production Switch bot, simulator settings) as a stdin/stdo
 v3core = { path = "../core" }
 bench = { path = "../bench", default-features = false }
 
+[features]
+# Cold Clear as an alternative brain (PPT2BOT_BOT=ccN), via bench's benchmark-only ccbridge
+cc = ["bench/cc"]
+
 # own workspace: not a member of ../Cargo.toml
 [workspace]
 

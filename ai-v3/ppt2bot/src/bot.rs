@@ -131,41 +131,66 @@ fn advance_history(seen: &mut Vec<Piece>, window: &mut Vec<Piece>, me: &SnapPlay
     *window = expected;
 }
 
+enum Brain {
+    /// production ai-v3 Switch bot
+    V3(bench::switch::Switch),
+    /// any other bench bot (Cold Clear: PPT2BOT_BOT=ccN)
+    Other(Box<dyn Bot>),
+}
+
 pub struct V3Bot {
-    bot: bench::switch::Switch,
+    bot: Brain,
     seen: Vec<Piece>,
     window: Vec<Piece>,
     decisions: u32,
 }
 
 impl V3Bot {
-    pub fn new(nodes: u32, seed: u32) -> V3Bot {
-        install_settings();
-        let theta = format!("{DIR}/../runs/tune5/theta_snap_0850.json");
-        let k = (nodes / 1000).max(1);
-        let me = format!("own{k}#theta={theta};ren=20");
-        let (mut bot, _info) = bench::switch::make_switch(&me, SWITCH.0, SWITCH.1, None, SWITCH.2);
-        bot.seed_game(seed as u64);
-        V3Bot { bot, seen: Vec::new(), window: Vec::new(), decisions: 0 }
+    /// spec: "v3" (default) or a bench bot spec such as "cc30" (Cold Clear, 30k nodes; needs --features cc).
+    pub fn new(nodes: u32, seed: u32, spec: &str) -> Result<V3Bot, String> {
+        let bot = if spec.is_empty() || spec == "v3" {
+            install_settings();
+            let theta = format!("{DIR}/../runs/tune5/theta_snap_0850.json");
+            let k = (nodes / 1000).max(1);
+            let me = format!("own{k}#theta={theta};ren=20");
+            let (bot, _info) = bench::switch::make_switch(&me, SWITCH.0, SWITCH.1, None, SWITCH.2);
+            Brain::V3(bot)
+        } else {
+            #[cfg(not(feature = "cc"))]
+            if spec.starts_with("cc") {
+                return Err("this ppt2bot.exe was built without Cold Clear (cargo build --release --features cc)".into());
+            }
+            Brain::Other(bench::make_bot(spec))
+        };
+        let mut b = V3Bot { bot, seen: Vec::new(), window: Vec::new(), decisions: 0 };
+        b.seed_game(seed as u64);
+        Ok(b)
+    }
+
+    pub fn name(&self) -> String {
+        match &self.bot { Brain::V3(_) => "ai-v3".into(), Brain::Other(b) => b.name() }
     }
 
     pub fn reset(&mut self) {
-        self.bot.reset();
+        match &mut self.bot { Brain::V3(b) => b.reset(), Brain::Other(b) => b.reset() }
         self.seen.clear();
         self.window.clear();
         self.decisions = 0;
     }
 
     pub fn seed_game(&mut self, seed: u64) {
-        self.bot.seed_game(seed);
+        match &mut self.bot { Brain::V3(b) => b.seed_game(seed), Brain::Other(b) => b.seed_game(seed) }
     }
 
     pub fn mode(&self) -> &'static str {
-        match self.bot.mode {
-            bench::switch::Mode::Normal => "normal",
-            bench::switch::Mode::Stack => "stack",
-            bench::switch::Mode::Ren => "ren",
-            _ => "other",
+        match &self.bot {
+            Brain::V3(b) => match b.mode {
+                bench::switch::Mode::Normal => "normal",
+                bench::switch::Mode::Stack => "stack",
+                bench::switch::Mode::Ren => "ren",
+                _ => "other",
+            },
+            Brain::Other(_) => "cc",
         }
     }
 
@@ -179,6 +204,7 @@ impl V3Bot {
             Some(o) => player_state(o, &initial_seen(o)),
             None => empty_player(),
         };
-        self.bot.choose(&View { me: &me, opp: &opp, now })
+        let v = View { me: &me, opp: &opp, now };
+        match &mut self.bot { Brain::V3(b) => b.choose(&v), Brain::Other(b) => b.choose(&v) }
     }
 }

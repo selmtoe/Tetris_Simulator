@@ -201,8 +201,16 @@ fn main() {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     let nodes: u32 = std::env::var("PPT2BOT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000);
-    let mut bot = V3Bot::new(nodes, 0x5EED_1234);
-    let _ = writeln!(out, "ready nodes={nodes}");
+    // PPT2BOT_BOT: "v3" (default, production ai-v3) or e.g. "cc30" (Cold Clear, --features cc)
+    let spec = std::env::var("PPT2BOT_BOT").unwrap_or_default();
+    let mut bot = match V3Bot::new(nodes, 0x5EED_1234, &spec) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = writeln!(out, "error {e}");
+            return;
+        }
+    };
+    let _ = writeln!(out, "ready nodes={nodes} bot={}", bot.name());
     let _ = out.flush();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
