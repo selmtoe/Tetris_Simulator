@@ -1686,6 +1686,14 @@ impl CcStyleBot {
             }
         }
         let incoming = v.me.total_incoming() as i32;
+        if self.w.dodge_h > 0 && incoming > 0 && cands[0].3 > 0 {
+            // rule-based cancel dodge: take the garbage first, attack after it has risen
+            let best = cands[0].1;
+            if let Some(c) = cands.iter().find(|c| c.3 <= 0 && c.1 >= best.saturating_sub(self.w.dodge_gap)
+                && { let h = c.4.heights(); (3..=6).all(|x| incoming + h[x] <= self.w.dodge_h) }) {
+                return Some(c.0);
+            }
+        }
         let mut backup: Option<&(Move, i32, i32, i32, Board)> = None;
         for c in &cands {
             if incoming == 0 { return Some(c.0); }
