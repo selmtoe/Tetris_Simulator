@@ -1,0 +1,38 @@
+;
+let D=ALL[0];
+const COL={I:'#3cc',O:'#dd3',T:'#a4d',L:'#e83',J:'#36e',S:'#4c4',Z:'#d34',G:'#777',X:'#ccc'};
+let N=D.frames.length; const pos=document.getElementById('pos'); pos.max=N-1;
+function setTitle(){document.getElementById('title').textContent=`seed ${D.seed}・${(D.time/1000).toFixed(0)} 秒・${D.winner===null?'時間切れ（引き分け）':(D.winner===0?'自前の勝ち':'相手の勝ち')}・送った火力 ${D.sent[0]} 対 ${D.sent[1]}`;}setTitle();
+document.getElementById('na').textContent=D.a.startsWith('switch:')?'自前（開幕から 4-wide を強制）':D.a.replace(/#theta=.*$/,' (学習した重み)');
+document.getElementById('nb').textContent=D.b.startsWith('cc')?'相手: '+D.b.replace('cc','Cold Clear ')+'k':'相手: 自前（普通の打ち方）';
+function draw(cv,rows,cells,piece,inc){
+ const g=cv.getContext('2d'),s=10,H=30;g.fillStyle='#000';g.fillRect(0,0,100,H*s);
+ g.fillStyle='#211';g.fillRect(3*s,(H-22)*s,4*s,3*s);
+ for(let y=0;y<H;y++)for(let x=0;x<10;x++){ if(rows[y]>>x&1){g.fillStyle=COL.G;g.fillRect(x*s,(H-1-y)*s,s-1,s-1);} }
+ if(cells)for(const [x,y] of cells){ if(y<H){g.fillStyle=COL[piece]||COL.X;g.fillRect(x*s,(H-1-y)*s,s-1,s-1);} }
+ g.strokeStyle='#a33';g.beginPath();g.moveTo(0,(H-20)*s+.5);g.lineTo(100,(H-20)*s+.5);g.stroke();
+ if(inc>0){g.fillStyle='#d33';g.fillRect(96,H*s-Math.min(inc,H)*s,4,Math.min(inc,H)*s);}
+}
+function show(i){
+ const f=D.frames[i]; pos.value=i;
+ draw(document.getElementById('ca'),f.me,f.cells,f.piece,f.inc);
+ draw(document.getElementById('cb'),f.opp,null,null,f.oinc);
+ const sp=['','ミニ ','T スピン '][f.spin]||'';
+ const MODE=['普通','<span class=tag style="background:#357">積み込み中</span>','<span class=tag style="background:#753">REN 中</span>','普通（REN 後）'];
+ document.getElementById('ia').innerHTML=`${(f.t/1000).toFixed(1)} 秒・${i+1}/${N} 手目・${MODE[f.mode||0]}<br>置く: <b>${f.piece}</b> ${sp}${f.usehold?'<span class=tag>ホールド</span>':''}<br>ホールド ${f.hold||'-'}・ネクスト ${f.q.join(' ')}<br>REN ${f.ren<0?0:f.ren}${f.b2b?' <span class=tag>B2B</span>':''}・受け待ち ${f.inc}・送った ${f.sent}`;
+ document.getElementById('ib').innerHTML=`<br><br><br>REN ${f.oren<0?0:f.oren}・受け待ち ${f.oinc}・送った ${f.osent}`;
+}
+let timer=null,i=0;
+function step(d){i=Math.max(0,Math.min(N-1,i+d));show(i);}
+document.getElementById('prev').onclick=()=>step(-1);
+document.getElementById('next').onclick=()=>step(1);
+pos.oninput=()=>{i=+pos.value;show(i);};
+document.getElementById('play').onclick=function(){
+ if(timer){clearInterval(timer);timer=null;this.textContent='▶ 再生';return;}
+ this.textContent='■ 止める';
+ timer=setInterval(()=>{if(i>=N-1){clearInterval(timer);timer=null;document.getElementById('play').textContent='▶ 再生';return;}step(1);},+document.getElementById('speed').value);
+};
+document.getElementById('foot').textContent='左の盤面の色つきのピースが、その手で置く場所。赤い棒は受け待ちのおじゃま。赤い横線が 20 段目、暗い赤の四角がピースの出現位置（ここがふさがると負け）。相手の盤面は自前が考えた瞬間のもの。';
+show(0);
+document.getElementById('game').onchange=function(){if(timer){clearInterval(timer);timer=null;document.getElementById('play').textContent='▶ 再生';}D=ALL[+this.value];N=D.frames.length;pos.max=N-1;i=0;setTitle();show(0);};
+</script></body></html>

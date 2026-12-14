@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI 対戦リプレイ（REN）</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#111;color:#eee}
+.wrap{max-width:640px;margin:0 auto;padding:10px}
+h1{font-size:16px;margin:4px 0 8px}
+.boards{display:flex;gap:10px;justify-content:center}
+.side{flex:1;max-width:300px}
+.side h2{font-size:13px;margin:0 0 4px;text-align:center}
+canvas{width:100%;image-rendering:pixelated;background:#000;border:1px solid #444}
+.info{font-size:12px;line-height:1.5;margin-top:4px;min-height:54px}
+.ctl{display:flex;gap:6px;align-items:center;margin:10px 0;flex-wrap:wrap}
+button{background:#333;color:#eee;border:1px solid #555;border-radius:6px;padding:8px 12px;font-size:15px}
+input[type=range]{flex:1;min-width:120px}
+.tag{display:inline-block;background:#553;padding:0 5px;border-radius:4px;margin-right:4px}
+.note{font-size:12px;color:#aaa}
+</style></head><body><div class="wrap">
+<div style="font-size:14px;margin:4px 0">「組む」と判断した12場面で、実際に組んで勝ったシミュレーション（各場面で最初に勝てた試行）。積み込み開始の8秒前から表示。左が自分。</div><select id="game" style="width:100%;font-size:13px;margin-bottom:6px"><option value="0">#1・65秒に積み込み開始（12回中 勝ち3 負け0）→ 83秒で勝ち・最大13REN</option><option value="1">#2・48秒に積み込み開始（12回中 勝ち4 負け1）→ 69秒で勝ち・最大15REN</option><option value="2">#3・8秒に積み込み開始（12回中 勝ち6 負け4）→ 28秒で勝ち・最大15REN</option><option value="3">#4・52秒に積み込み開始（12回中 勝ち6 負け1）→ 69秒で勝ち・最大12REN</option><option value="4">#5・104秒に積み込み開始（12回中 勝ち5 負け0）→ 125秒で勝ち・最大17REN</option><option value="5">#6・7秒に積み込み開始（12回中 勝ち3 負け0）→ 24秒で勝ち・最大13REN</option><option value="6">#7・7秒に積み込み開始（12回中 勝ち6 負け1）→ 26秒で勝ち・最大15REN</option><option value="7">#8・5秒に積み込み開始（12回中 勝ち4 負け0）→ 24秒で勝ち・最大12REN</option><option value="8">#9・91秒に積み込み開始（12回中 勝ち2 負け0）→ 108秒で勝ち・最大13REN</option><option value="9">#10・5秒に積み込み開始（12回中 勝ち3 負け0）→ 23秒で勝ち・最大14REN</option><option value="10">#11・121秒に積み込み開始（12回中 勝ち8 負け1）→ 138秒で勝ち・最大12REN</option><option value="11">#12・149秒に積み込み開始（12回中 勝ち6 負け1）→ 168秒で勝ち・最大13REN</option></select>
+<h1 id="title"></h1>
+<div class="boards">
+ <div class="side"><h2 id="na"></h2><canvas id="ca" width="100" height="300"></canvas><div class="info" id="ia"></div></div>
+ <div class="side"><h2 id="nb"></h2><canvas id="cb" width="100" height="300"></canvas><div class="info" id="ib"></div></div>
+</div>
+<div class="ctl">
+ <button id="prev">◀</button><button id="play">▶ 再生</button><button id="next">▶|</button>
+ <select id="speed"><option value="300">遅い</option><option value="120" selected>普通</option><option value="40">速い</option></select>
+ <input type="range" id="pos" min="0" value="0">
+</div>
+<div class="note" id="foot"></div>
+</div>
+<script>
