@@ -643,7 +643,9 @@ pub mod switch {
                 (Some(a), Some(b)) if b.0 >= a.0 + 3000 => (b.1 - a.1) as f32 / (b.0 - a.0) as f32,
                 _ => v.opp.attack_total as f32 / v.now.max(5000) as f32,
             };
-            let rate = rate * v3core::cfg::var("V3_SURV_RATE").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
+            // V3_SURV_MINRATE (lines/s): floor for the rate (early in a game the observed rate lags the real one)
+            let minrate = v3core::cfg::var("V3_SURV_MINRATE").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0) / 1000.0;
+            let rate = rate.max(minrate) * v3core::cfg::var("V3_SURV_RATE").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
             // queue of (confirm_at, lines), oldest first
             let mut q: Vec<(u32, f32)> = Vec::new();
             if me.pending > 0 { q.push((v.now, me.pending as f32)); }
