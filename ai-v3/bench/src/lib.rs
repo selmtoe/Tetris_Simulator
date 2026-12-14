@@ -1307,8 +1307,11 @@ pub mod switch {
                         // V3_PRED: start the stack at this candidate when the predicted 12 * (p_win - p_loss) >= V3_PRED_THR
                         if let Some(m) = pred_model() {
                             let mut thr: f32 = self.pred_thr.unwrap_or_else(|| v3core::cfg::var("V3_PRED_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(2.0));
-                            // V3_PRED_THR_RE: start threshold for any stack after the first one of the game (re-stacking)
-                            if self.info.lock().unwrap().starts > 0 {
+                            // V3_PRED_THR_RE: start threshold for re-stacking = a stack started within V3_RE_WIN pieces after
+                            // the previous REN/stack ended (default: any later stack of the game). After the bot has been back
+                            // in normal play longer than that, a new REN is judged like the first one (V3_PRED_THR).
+                            let re_win: u32 = v3core::cfg::var("V3_RE_WIN").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
+                            if self.info.lock().unwrap().starts > 0 && self.last_end > 0 && self.n < self.last_end.saturating_add(re_win) {
                                 if let Some(t) = v3core::cfg::var("V3_PRED_THR_RE").ok().and_then(|x| x.parse::<f32>().ok()) { thr = t; }
                             }
                             let w = self.pick_well(me) as i32;
