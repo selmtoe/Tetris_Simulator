@@ -1313,6 +1313,9 @@ pub mod switch {
                             let re_win: u32 = v3core::cfg::var("V3_RE_WIN").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
                             if self.info.lock().unwrap().starts > 0 && self.last_end > 0 && self.n < self.last_end.saturating_add(re_win) {
                                 if let Some(t) = v3core::cfg::var("V3_PRED_THR_RE").ok().and_then(|x| x.parse::<f32>().ok()) { thr = t; }
+                            } else if self.info.lock().unwrap().starts > 0 {
+                                // V3_PRED_THR_LATE: threshold for a fresh later REN (bot back in normal play; default = V3_PRED_THR)
+                                if let Some(t) = v3core::cfg::var("V3_PRED_THR_LATE").ok().and_then(|x| x.parse::<f32>().ok()) { thr = t; }
                             }
                             let w = self.pick_well(me) as i32;
                             let xf = Self::xf_now_ofc(v, w, precomputed_ofc);
