@@ -208,3 +208,102 @@ impl V3Bot {
         match &mut self.bot { Brain::V3(b) => b.choose(&v), Brain::Other(b) => b.choose(&v) }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Simulator wire format (copy of ds-v3wasm `encode_snapshot` / `decode_snapshot` / `to_sim`), used by
+// `ppt2bot replay` and PPT2BOT_DUMP so the same snapshots can be fed to the simulator's ren-ai.wasm.
+// ---------------------------------------------------------------------------
+
+const SNAP_MAGIC: [u8; 4] = *b"V3S1";
+const SNAP_VERSION: u32 = 1;
+
+fn write_player(out: &mut Vec<u8>, p: &SnapPlayer) {
+    for y in 0..40 {
+        out.extend_from_slice(&((p.rows[y] & 0x03ff) | if p.gmask >> y & 1 != 0 { 0x8000 } else { 0 }).to_le_bytes());
+    }
+    out.push(p.current.map_or(0, |c| c.to_char() as u8));
+    out.push(p.queue.len().min(255) as u8);
+    for &q in p.queue.iter().take(255) {
+        out.push(q.to_char() as u8);
+    }
+    out.push(p.hold.map_or(0, |c| c.to_char() as u8));
+    out.push(p.can_hold as u8);
+    out.push(p.b2b as u8);
+    out.extend_from_slice(&p.ren.to_le_bytes());
+    out.extend_from_slice(&p.incoming.to_le_bytes());
+    out.extend_from_slice(&p.pieces.to_le_bytes());
+    out.extend_from_slice(&p.avg_piece_ms.to_le_bytes());
+}
+
+pub fn encode_snapshot(s: &Snapshot) -> Vec<u8> {
+    let mut out = Vec::with_capacity(320);
+    out.extend_from_slice(&SNAP_MAGIC);
+    out.extend_from_slice(&SNAP_VERSION.to_le_bytes());
+    out.push(if s.opp.is_some() { 1 } else { 0 });
+    write_player(&mut out, &s.me);
+    if let Some(o) = &s.opp {
+        write_player(&mut out, o);
+    }
+    out.extend_from_slice(&s.now.to_le_bytes());
+    out.extend_from_slice(&s.seed.to_le_bytes());
+    out
+}
+
+struct Reader<'a> { b: &'a [u8], p: usize }
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.b.get(self.p..self.p + n)?;
+        self.p += n;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> { Some(self.take(1)?[0]) }
+    fn u16(&mut self) -> Option<u16> { Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?)) }
+    fn u32(&mut self) -> Option<u32> { Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?)) }
+    fn piece(&mut self) -> Option<Option<Piece>> {
+        let c = self.u8()?;
+        Some(if c == 0 { None } else { Some(Piece::from_char(c as char)?) })
+    }
+}
+
+fn read_player(r: &mut Reader) -> Option<SnapPlayer> {
+    let mut rows = [0u16; 40];
+    let mut gmask = 0u64;
+    for (y, row) in rows.iter_mut().enumerate() {
+        let w = r.u16()?;
+        *row = w & 0x03ff;
+        if w & 0x8000 != 0 { gmask |= 1 << y; }
+    }
+    let current = r.piece()?;
+    let n = r.u8()? as usize;
+    let mut queue = Vec::with_capacity(n);
+    for _ in 0..n { queue.push(r.piece()??); }
+    let hold = r.piece()?;
+    let can_hold = r.u8()? != 0;
+    let b2b = r.u8()? != 0;
+    let ren = r.u32()? as i32;
+    let incoming = r.u32()?;
+    let pieces = r.u32()?;
+    let avg_piece_ms = r.u32()?;
+    Some(SnapPlayer { rows, current, queue, hold, can_hold, b2b, ren, incoming, pieces, avg_piece_ms, gmask })
+}
+
+pub fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
+    let mut r = Reader { b: bytes, p: 0 };
+    if r.take(4)? != SNAP_MAGIC || r.u32()? != SNAP_VERSION { return None; }
+    let flags = r.u8()?;
+    let me = read_player(&mut r)?;
+    let opp = if flags & 1 != 0 { Some(read_player(&mut r)?) } else { None };
+    let now = r.u32()?;
+    let seed = r.u32()?;
+    if r.p != bytes.len() { return None; }
+    Some(Snapshot { me, opp, now, seed })
+}
+
+/// The simulator's move coordinates (ds-v3wasm `to_sim`): (piece, hold, rotation, x, y, tspin).
+pub fn to_sim(mv: &Move) -> (char, u8, u8, i32, i32, u8) {
+    let p = mv.pl.piece;
+    let r = mv.pl.rot;
+    let xo = match (p, r) { (Piece::I, 0) | (Piece::I, 3) => -1, (Piece::I, 1) | (Piece::I, 2) => -2, _ => 0 };
+    let yo = match (p, r) { (Piece::I, 2) | (Piece::I, 3) => -1, _ => 0 };
+    (p.to_char(), mv.hold as u8, r, mv.pl.x as i32 + xo, 39 - mv.pl.y as i32 + yo, mv.pl.spin as u8)
+}

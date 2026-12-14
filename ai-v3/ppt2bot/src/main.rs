@@ -48,15 +48,28 @@ fn parse_rows(s: &str) -> Option<[u16; 40]> {
     Some(rows)
 }
 
-fn parse_player(t: &[&str]) -> Option<SnapPlayer> {
+/// One player: 8 positional tokens, then optional `p=<pieces>` `a=<avg piece ms>` `g=<garbage row mask>`
+/// (the simulator sends the opponent's piece count and average piece time). Returns the tokens used.
+fn parse_player(t: &[&str]) -> Option<(SnapPlayer, usize)> {
     if t.len() < 8 {
         return None;
+    }
+    let mut used = 8;
+    let (mut pieces, mut avg, mut gmask) = (0u32, 0u32, 0u64);
+    while let Some((k, v)) = t.get(used).and_then(|x| x.split_once('=')) {
+        match k {
+            "p" => pieces = v.parse().ok()?,
+            "a" => avg = v.parse().ok()?,
+            "g" => gmask = v.parse().ok()?,
+            _ => return None,
+        }
+        used += 1;
     }
     let rows = parse_rows(t[0])?;
     let current = Some(piece_of(t[1])?);
     let queue: Vec<Piece> = if t[2] == "-" { Vec::new() } else { t[2].chars().filter_map(Piece::from_char).collect() };
     let hold = if t[3] == "-" { None } else { Some(piece_of(t[3])?) };
-    Some(SnapPlayer {
+    Some((SnapPlayer {
         rows,
         current,
         queue,
@@ -65,10 +78,10 @@ fn parse_player(t: &[&str]) -> Option<SnapPlayer> {
         b2b: t[5] != "0",
         ren: t[6].parse().ok()?,
         incoming: t[7].parse().ok()?,
-        pieces: 0,
-        avg_piece_ms: 0,
-        gmask: 0,
-    })
+        pieces,
+        avg_piece_ms: avg,
+        gmask,
+    }, used))
 }
 
 fn cells_key(p: Piece, r: u8, x: i32, y: i32) -> [(i32, i32); 4] {
@@ -197,10 +210,49 @@ fn backtrack(prev: &[(usize, &'static str)], state: &[(i32, i32, u8)], si: usize
     ops
 }
 
+/// `ppt2bot replay <file>`: feed recorded snapshots (one hex wire snapshot per line, `reset` starts a new
+/// game; or ds-v3wasm corpus lines `gseed idx move ... hex`) to the bot in order, as the simulator's worker
+/// does, and print `<line> <piece> <hold> <rot> <x> <y> <tspin> <ms> <mode>` (simulator coordinates).
+fn replay(path: &str, nodes: u32, spec: &str) {
+    let text = std::fs::read_to_string(path).expect("read replay file");
+    let mut bot = V3Bot::new(nodes, 0x5EED_1234, spec).expect("bot");
+    let mut game = String::new();
+    let mut total = 0f64;
+    let mut n = 0;
+    for (i, line) in text.lines().enumerate() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.is_empty() { continue; }
+        if f[0] == "reset" { bot = V3Bot::new(nodes, 0x5EED_1234, spec).expect("bot"); println!("{i} reset"); continue; }
+        let hex = if f.len() >= 5 {
+            if f[0] != game { game = f[0].to_string(); bot = V3Bot::new(nodes, 0x5EED_1234, spec).expect("bot"); }
+            f[4]
+        } else { f[0] };
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|k| u8::from_str_radix(&hex[k..k + 2], 16).unwrap()).collect();
+        let snap = bot::decode_snapshot(&bytes).expect("bad snapshot");
+        let t0 = std::time::Instant::now();
+        let mv = bot.choose_native(&snap);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total += ms;
+        n += 1;
+        match mv {
+            Some(m) => { let (p, h, r, x, y, s) = bot::to_sim(&m); println!("{i} {p} {h} {r} {x} {y} {s} {ms:.1} {}", bot.mode()); }
+            None => println!("{i} none {ms:.1}"),
+        }
+    }
+    eprintln!("replay: {n} decisions, {:.1} ms/decision, nodes {nodes}", total / n.max(1) as f64);
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("replay") {
+        let nodes = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(120_000);
+        replay(&args[2], nodes, args.get(4).map(|s| s.as_str()).unwrap_or("v3"));
+        return;
+    }
+    let mut dump = std::env::var("PPT2BOT_DUMP").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
-    let nodes: u32 = std::env::var("PPT2BOT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000);
+    let nodes: u32 = std::env::var("PPT2BOT_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000);
     // PPT2BOT_BOT: "v3" (default, production ai-v3) or e.g. "cc30" (Cold Clear, --features cc)
     let spec = std::env::var("PPT2BOT_BOT").unwrap_or_default();
     let mut bot = match V3Bot::new(nodes, 0x5EED_1234, &spec) {
@@ -224,9 +276,12 @@ fn main() {
                 let seed: u64 = t.get(1).and_then(|s| s.parse().ok()).unwrap_or(0x5EED_1234);
                 bot.reset();
                 bot.seed_game(seed);
+                if let Some(f) = dump.as_mut() {
+                    let _ = writeln!(f, "reset");
+                }
                 "ok".to_string()
             }
-            "think" => think(&mut bot, &t[1..]).unwrap_or_else(|| "none".to_string()),
+            "think" => think(&mut bot, &t[1..], &mut dump).unwrap_or_else(|| "none".to_string()),
             "path" => path_cmd(&t[1..]).unwrap_or_else(|| "nopath".to_string()),
             _ => "error unknown command".to_string(),
         };
@@ -235,19 +290,24 @@ fn main() {
     }
 }
 
-fn think(bot: &mut V3Bot, t: &[&str]) -> Option<String> {
-    let me = parse_player(t)?;
-    let mut rest = &t[8..];
+fn think(bot: &mut V3Bot, t: &[&str], dump: &mut Option<std::fs::File>) -> Option<String> {
+    let (me, n) = parse_player(t)?;
+    let mut rest = &t[n..];
     let mut opp = None;
     if rest.first() == Some(&"opp") {
-        opp = Some(parse_player(&rest[1..])?);
-        rest = &rest[9..];
+        let (o, n) = parse_player(&rest[1..])?;
+        opp = Some(o);
+        rest = &rest[1 + n..];
     }
     let mut now = 0u32;
     if rest.first() == Some(&"now") {
         now = rest.get(1)?.parse().ok()?;
     }
-    let snap = Snapshot { me, opp, now, seed: 0 };
+    let snap = Snapshot { me, opp, now, seed: 0x5EED_1234 };
+    if let Some(f) = dump.as_mut() {
+        let hex: String = bot::encode_snapshot(&snap).iter().map(|b| format!("{b:02x}")).collect();
+        let _ = writeln!(f, "{hex}");
+    }
     let t0 = std::time::Instant::now();
     let mv = bot.choose_native(&snap)?;
     let ms = t0.elapsed().as_millis();

@@ -90,7 +90,7 @@ Bot = `bench::switch::make_switch("own30#theta=runs/tune5/theta_snap_0850.json;r
 plus the simulator's `SETTINGS` (copied in `src/bot.rs`; the REN-start predictor
 `models/oracle_pred_r1.txt`, the abort model `models/abort_a1.txt` and the theta are embedded with
 `include_str!`). An environment variable of the same name overrides a setting.
-`PPT2BOT_NODES` sets the node budget (default 30000, ~30–250 ms per move).
+`PPT2BOT_NODES` sets the node budget (default 120000, the simulator's default).
 `PPT2BOT_BOT` picks the brain: `v3` (default) or `ccN` (Cold Clear with N thousand nodes, e.g.
 `cc30` ≈ 150 ms per move; needs `--features cc`). The driver's `--bot` sets it.
 
@@ -183,10 +183,59 @@ on ゲームをつづける.)
 Garbage: incoming meter values were seen in vs CPU (e.g. `inc=2`) and garbage rows (cell id 9) were
 handled as normal stack; the meter is non-zero only between the attack's arrival and our next lock.
 
-**ai-v3 (1P) vs Cold Clear 30k (2P)**, both at 100 % speed, みんなで VS, 5.5 min: 7 rounds,
-ai-v3 1 – 6 Cold Clear, ~1.6 PPS each (game-limited). Not analysed yet; one candidate is that the
-incoming-garbage meter is visible only briefly (see above), so ai-v3's garbage-aware REN timing
-sees less than in the simulator.
+**Same moves as the simulator.** `ppt2bot replay <file> [nodes]` feeds wire snapshots (the simulator's
+`V3S1` format; `PPT2BOT_DUMP=<file>` records them from a live game) to the bot in order, like the
+simulator's worker. On `ds-v3wasm/tests/corpus_120k.txt` (149 decisions of a 2P game) the native bot and
+the simulator's deployed `simulator/workers/ren-ai.wasm` (run with Deno, `v3_analyze`) chose identical
+moves on 149/149 at 120k and at 250k nodes.
+
+**Inputs the simulator sends** (fixed 2026-12-14; before, the driver sent wall-clock time): `now` = ms
+since the round's first piece (the REN-start predictor uses `now / 1000` as a feature, so epoch time
+gave it out-of-range input), the opponent's piece count `p=` and average piece time `a=` (spawn → lock
+EWMA 0.75/0.25 from 350 ms, as `player-engine.js` `averagePieceMs`), garbage rows `g=` (cell id > 6).
+
+**Search time** (native, quiet CPU, same corpus; avg / p90 / max ms for Normal and Stack decisions):
+
+| nodes | Normal | Stack | all |
+|---|---|---|---|
+| 30k | 82 / 102 / 114 | 39 / 48 / 76 | 54 |
+| 60k | 107 / 146 / 186 | 81 / 105 / 128 | 80 |
+| 120k | 164 / 201 / 228 | 156 / 189 / 203 | 115–130 |
+| 250k | 277 / 355 / 448 | 288 / 339 / 383 | 231 |
+| 350k | 387 / 481 / 520 | 440 / 529 / 603 | 335 |
+| 500k | 496 / 626 / 666 | 616 / 791 / 847 | 447 |
+
+At 120k the native build (fat LTO, `target-cpu=native`) is ~1.5× faster than the simulator's wasm
+(110 vs 165 ms/decision, same moves). Pre-thinking hides the search behind the previous piece's
+inputs + the game's 116 ms spawn delay (~300 ms), so **120k (the simulator's default) never makes the
+piece wait; 250k fits on average but its p90 decisions wait ~50–150 ms; 500k+ waits every piece.**
+Training (bench) uses 30k (`own30`); the simulator and the abort model's check use 120k.
+
+**Training-equivalent speed.** bench charges 50 ms per input (hard drop and hold included), 50 ms per
+soft-drop row, 750 ms per line clear and no spawn delay. PPT2 at 100 % is one input per 2 frames (33 ms);
+**67 % = one input per 3 frames = 50 ms**, the same input interval (the GUI has a 67 % button). The pace is
+dominated by the game's spawn delay and line-clear animation, so PPS hardly changes (1.6–1.8 at both).
+
+**ai-v3 (1P) vs Cold Clear 30k (2P)**, みんなで VS (rounds = finished rounds):
+
+| run | ai-v3 nodes | speed (both) | driver | rounds ai-v3 – CC |
+|---|---|---|---|---|
+| 0 | 30k | 100 % | old (epoch `now`) | 1 – 6 (5.5 min) |
+| A | 30k | 67 % | fixed | 0 – 1 (10 min, one long round) |
+| B | 120k | 67 % | fixed | **4 – 0** (15 min) |
+| C | 120k | 100 % | fixed | **4 – 2** (15 min) |
+
+So with the simulator's inputs and node budget ai-v3 beats Cold Clear 30k (8 – 2 over B + C); the speed
+setting (67 % vs 100 %) made little difference. Small samples (one heavy CPU benchmark was running).
+
+**Hesitation on screen** (run C, 1,774 ai-v3 decisions): the spawn → first input wait is 0 ms for the
+median piece, ≥ 100 ms for 15 % and ≥ 300 ms for 4 %. These are pre-think misses (garbage or an
+unexpected state; the bot then searches from scratch) and pre-thinks that were not finished, both made
+longer by CPU load (a 22-thread benchmark ran at 100 % CPU; 120k then takes 300–500 ms instead of ~110).
+The game's own 60 Hz counter showed no dropped frames. The driver's frame wait used to busy-spin one
+core per AI (two AIs in the GUI = two spinning threads sharing Python's GIL); it now polls with
+0.5 ms sleeps (`PPT2_SPIN=1` restores spinning): 0 missed frames out of ~5,800 per AI in a 2-minute
+two-AI check.
 
 **Idle time after a lock** (`--timing`, 270 pieces vs CPU): lock → next piece controllable is the
 game's own delay, median 116 ms without a line clear and 732 ms after a clear (line-clear animation;

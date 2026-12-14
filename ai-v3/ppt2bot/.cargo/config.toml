@@ -1,0 +1,3 @@
+# this PC only: ~10% faster search, same moves (checked against the simulator corpus)
+[build]
+rustflags = ["-C", "target-cpu=native"]
