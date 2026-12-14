@@ -588,13 +588,15 @@ pub mod switch {
         pub cx_on: bool,
         /// (time, opponent attack_total) of recent decisions: the opponent's attack rate for V3_SURV
         pub oatt: Vec<(u32, u32)>,
+        /// V3_SURV opponent timeline cache: (opponent position key, horizon end, per-sample (confirm_at, lines) events)
+        pub otl: Option<(u64, u32, Vec<Vec<(u32, u32)>>)>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
         /// A fork gets its own BranchInfo (a copy of the current one).
         fn box_clone(&self) -> Box<dyn Bot> { Box::new(self.fork()) }
         fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
-        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; self.oatt.clear(); self.clear_bg(); }
+        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; self.oatt.clear(); self.otl = None; self.clear_bg(); }
         fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); self.clear_bg(); }
         fn choose(&mut self, v: &View) -> Option<Move> {
             if self.oatt.last().map_or(true, |l| l.0 != v.now) { self.oatt.push((v.now, v.opp.attack_total)); }
@@ -628,50 +630,117 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone() }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone(), otl: self.otl.clone() }
+        }
+        /// V3_SURV opponent timeline: the opponent is played on from its real board, hold and preview (unknown pieces
+        /// from its 7-bag, V3_SURV_SAMPLES continuations, V3_SURV_NODES per move with the opponent-forecast weights) at
+        /// its own speed: each move takes the rule time of its inputs scaled by the opponent's measured speed (its
+        /// recent piece times against the rule times of the same number of simulated moves), a clearing move adds the
+        /// 750 ms clear delay. What it sends after cancelling the garbage we already sent it confirms on our side
+        /// 1000 ms after its lock. Returns per sample (confirm_at, lines) events up to `until`. Cached per position.
+        pub fn opp_timeline(&mut self, v: &View, until: u32) -> Vec<Vec<(u32, u32)>> {
+            let o = v.opp;
+            let key = {
+                let mut k = (o.pieces as u64) ^ (o.total_incoming() as u64) << 20 ^ (o.ready_at as u64) << 32 ^ (o.current as u64) << 60;
+                k ^= (o.b2b as u64) << 13 ^ ((o.ren + 2) as u64) << 15 ^ (o.last_lock as u64).rotate_left(41);
+                for r in o.board.rows.iter() { k = k.rotate_left(5) ^ *r as u64; }
+                for q in o.queue.iter().chain(o.hold.iter()) { k = k.rotate_left(3) ^ (*q as u64 + 1); }
+                k
+            };
+            if let Some((k, u, ev)) = &self.otl { if *k == key && *u >= until { return ev.clone(); } }
+            let (_, w) = opp_forecast_weights();
+            let nodes: usize = v3core::cfg::var("V3_SURV_NODES").ok().and_then(|x| x.parse().ok()).unwrap_or(1000);
+            let samples: usize = v3core::cfg::var("V3_SURV_SAMPLES").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+            let ov = View { me: o, opp: v.me, now: v.now };
+            let root = v3core::ccsearch::root_from_view(&ov);
+            let t0 = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::LINE_CLEAR_MS) } else { o.ready_at }.max(v.now);
+            let seed = (o.pieces as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5u64;
+            let mut out = Vec::new();
+            for smp in 0..samples {
+                let mut rng = v3core::game::Rng::new(seed ^ (smp as u64 * 0x1234_5678_9abc));
+                let mut sb = root.clone();
+                let mut bag = sb.bag;
+                // first pass: the moves (rule times), then the time scale from the opponent's measured piece times
+                let mut mv: Vec<(u32, u32, u32)> = Vec::new(); // (rule input time, lines, sent)
+                let mut tt = t0;
+                for i in 0..200 {
+                    while sb.queue.len() < 7 {
+                        if bag == 0 { bag = 127; }
+                        let opts: Vec<u8> = (0..7u8).filter(|b| bag >> b & 1 == 1).collect();
+                        let b = opts[(rng.next_u64() % opts.len() as u64) as usize];
+                        bag &= !(1 << b);
+                        sb.queue.push(v3core::piece::Piece::from_index(b as usize));
+                    }
+                    let mut s = v3core::ccsearch::CcSearch::new_with_cap(sb.clone(), w.clone(), seed ^ (smp * 977 + i) as u64, nodes.min(1 << 16));
+                    let mut fails = 0;
+                    while s.node_count() < nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+                    let c = s.candidates();
+                    let Some(m) = c.first().map(|c| c.0) else { break };
+                    let before = sb.inc;
+                    let (lines, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
+                    mv.push((m.time_ms, lines, atk.saturating_sub(before - sb.inc)));
+                    tt += m.time_ms + if lines > 0 { v3core::rules::LINE_CLEAR_MS } else { 0 };
+                    if tt > until + 2000 { break; }
+                }
+                // speed: observed piece times (clear delay included) vs the same count of simulated moves
+                let obs = &o.last_pieces_ms;
+                let scale = if obs.len() >= 3 && !mv.is_empty() {
+                    let n = obs.len().min(mv.len());
+                    let sim: u32 = mv[..n].iter().map(|m| m.0).sum::<u32>().max(1);
+                    let clr: u32 = mv[..n].iter().filter(|m| m.1 > 0).count() as u32 * v3core::rules::LINE_CLEAR_MS;
+                    let ob: u32 = obs[obs.len() - n..].iter().sum();
+                    (ob.saturating_sub(clr).max(n as u32 * 50) as f32 / sim as f32).clamp(0.3, 5.0)
+                } else { 1.0 };
+                let mut ev = Vec::new();
+                let mut t = t0;
+                for (ti, lines, sent) in mv {
+                    let lock = t + (ti as f32 * scale) as u32;
+                    if sent > 0 { ev.push((lock + v3core::rules::GARBAGE_GRACE_MS, sent)); }
+                    t = lock + if lines > 0 { v3core::rules::LINE_CLEAR_MS } else { 0 };
+                    if lock > until { break; }
+                }
+                out.push(ev);
+            }
+            self.otl = Some((key, until, out.clone()));
+            out
         }
         /// V3_SURV: the highest stack top (board rows) during a REN of `fuel` single clears that starts after
-        /// `delay_ms` more stacking with the top `extra_h` rows higher. Garbage: our pending/incoming at their confirm
-        /// times plus the opponent's recent gross attack rate (last 20 s; whole game if shorter) from now + grace on,
-        /// none of it cancelled on the opponent's side (an upper estimate). Each REN step locks after our average
-        /// piece time, sends REN_BONUS (cancelling our queued garbage oldest first), clears one row, and after the
-        /// 750 ms clear delay every confirmed line rises.
-        pub fn ren_survival_top(&self, v: &View, fuel: i32, delay_ms: u32, extra_h: i32) -> i32 {
+        /// `delay_ms` more stacking with the top `extra_h` rows higher, worst over the opponent timeline samples.
+        /// Garbage: our pending/incoming at their confirm times plus the simulated opponent's attacks. Each REN step
+        /// locks after our average piece time, sends REN_BONUS (cancelling our queued garbage oldest first), clears
+        /// one row, and after the 750 ms clear delay every confirmed line rises.
+        pub fn ren_survival_top(&mut self, v: &View, fuel: i32, delay_ms: u32, extra_h: i32) -> i32 {
             let me = v.me;
-            let piece_ms = if me.last_pieces_ms.is_empty() { 250.0 } else { me.last_pieces_ms.iter().sum::<u32>() as f32 / me.last_pieces_ms.len() as f32 };
-            let rate = match (self.oatt.first(), self.oatt.last()) {
-                (Some(a), Some(b)) if b.0 >= a.0 + 3000 => (b.1 - a.1) as f32 / (b.0 - a.0) as f32,
-                _ => v.opp.attack_total as f32 / v.now.max(5000) as f32,
-            };
-            // V3_SURV_MINRATE (lines/s): floor for the rate (early in a game the observed rate lags the real one)
-            let minrate = v3core::cfg::var("V3_SURV_MINRATE").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0) / 1000.0;
-            let rate = rate.max(minrate) * v3core::cfg::var("V3_SURV_RATE").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
-            // queue of (confirm_at, lines), oldest first
-            let mut q: Vec<(u32, f32)> = Vec::new();
-            if me.pending > 0 { q.push((v.now, me.pending as f32)); }
-            for g in &me.incoming { q.push((g.confirm_at, g.lines as f32)); }
-            let mut fed = v.now; // opponent attack generated up to this time is in q
-            let mut feed = |q: &mut Vec<(u32, f32)>, fed: &mut u32, until: u32| {
-                while *fed + 250 <= until { *fed += 250; q.push((*fed + v3core::rules::GARBAGE_GRACE_MS, rate * 250.0)); }
-            };
-            let rise = |q: &mut Vec<(u32, f32)>, t: u32| -> f32 { let r: f32 = q.iter().filter(|g| g.0 <= t).map(|g| g.1).sum(); q.retain(|g| g.0 > t); r };
-            let mut t = v.now + delay_ms;
-            let mut top = me.board.height_max() as f32 + extra_h as f32;
-            feed(&mut q, &mut fed, t); top += rise(&mut q, t);
-            let mut max_top = top;
-            for k in 0..fuel.max(0) {
-                t += piece_ms as u32;
-                feed(&mut q, &mut fed, t);
-                let mut a = v3core::rules::REN_BONUS[(k as usize).min(13)] as f32;
-                for g in q.iter_mut() { let c = a.min(g.1); g.1 -= c; a -= c; if a <= 0.0 { break; } }
-                q.retain(|g| g.1 > 0.0);
-                top -= 1.0;
-                t += v3core::rules::LINE_CLEAR_MS;
-                feed(&mut q, &mut fed, t);
+            let piece_ms = if me.last_pieces_ms.is_empty() { 250 } else { me.last_pieces_ms.iter().sum::<u32>() / me.last_pieces_ms.len() as u32 };
+            let until = v.now + delay_ms + fuel.max(0) as u32 * (piece_ms + v3core::rules::LINE_CLEAR_MS) + 500;
+            let tl = self.opp_timeline(v, until);
+            if v3core::cfg::var("V3_SURV_DBG").is_ok() { eprintln!("SURVTL now {} fuel {} delay {} top {} pend {} inc {:?} opp_ms {:?} tl {:?}", v.now, fuel, delay_ms, me.board.height_max(), me.pending, me.incoming.iter().map(|g| (g.confirm_at, g.lines)).collect::<Vec<_>>(), v.opp.last_pieces_ms, tl); }
+            let mut worst = i32::MIN;
+            for evs in tl.iter() {
+                let mut q: Vec<(u32, f32)> = Vec::new();
+                if me.pending > 0 { q.push((v.now, me.pending as f32)); }
+                for g in &me.incoming { q.push((g.confirm_at, g.lines as f32)); }
+                for e in evs { q.push((e.0, e.1 as f32)); }
+                q.sort_by_key(|g| g.0);
+                let rise = |q: &mut Vec<(u32, f32)>, t: u32| -> f32 { let r: f32 = q.iter().filter(|g| g.0 <= t).map(|g| g.1).sum(); q.retain(|g| g.0 > t); r };
+                let mut t = v.now + delay_ms;
+                let mut top = me.board.height_max() as f32 + extra_h as f32;
                 top += rise(&mut q, t);
-                if top > max_top { max_top = top; }
+                let mut max_top = top;
+                for k in 0..fuel.max(0) {
+                    t += piece_ms;
+                    let mut a = v3core::rules::REN_BONUS[(k as usize).min(13)] as f32;
+                    // our attack cancels garbage already on its way to us (sent before this lock), oldest first
+                    for g in q.iter_mut() { if g.0 > t + v3core::rules::GARBAGE_GRACE_MS { break; } let c = a.min(g.1); g.1 -= c; a -= c; if a <= 0.0 { break; } }
+                    q.retain(|g| g.1 > 0.0);
+                    top -= 1.0;
+                    t += v3core::rules::LINE_CLEAR_MS;
+                    top += rise(&mut q, t);
+                    if top > max_top { max_top = top; }
+                }
+                worst = worst.max(max_top.ceil() as i32);
             }
-            max_top.ceil() as i32
+            if worst == i32::MIN { me.board.height_max() + extra_h } else { worst }
         }
         /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
         fn pick_well(&self, me: &v3core::game::PlayerState) -> i8 {
@@ -1482,6 +1551,17 @@ pub mod switch {
                         }
                     }
                 }
+                // V3_SURV=1: fire at the last moment the whole REN still stays under the cap (V3_SURV_CAP, default
+                // V3_MAXH): if one more stacking piece would push the projected REN top over it, fire now (stack mode, before
+                // the stacker's own fire decision)
+                let mut surv_fire = false;
+                if v3core::cfg::var("V3_SURV").map_or(false, |x| x == "1") && p.hf >= 1 {
+                    let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(self.max_h);
+                    let pm = if me.last_pieces_ms.is_empty() { 250 } else { me.last_pieces_ms.iter().sum::<u32>() / me.last_pieces_ms.len() as u32 };
+                    let next = self.ren_survival_top(v, p.hf + 1, pm, 1);
+                    surv_fire = next > cap;
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("SURV n{} fuel {} top {} next {} cap {} fire {}", self.n, p.hf, me.board.height_max(), next, cap, surv_fire); }
+                }
                 let mut i = self.info.lock().unwrap();
                 let stop_inc: u32 = v3core::cfg::var("V3_STOP_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
                 let floor_max: i32 = v3core::cfg::var("V3_FLOORMAX").ok().and_then(|x| x.parse().ok()).unwrap_or(99);
@@ -1521,16 +1601,6 @@ pub mod switch {
                     }
                     fire = p.hf >= 1 && flat && proj >= self.max_h as f32;
                     if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("FIRECHK n{} fuel {} side_max {} inc {} fc {:.1} proj {:.1} cap {} flat {} flatten {} fire {}", self.n, p.hf, side_max, me.total_incoming(), fc, proj, self.max_h, flat, flatten, fire); }
-                }
-                // V3_SURV=1: fire at the last moment the whole REN still stays under the cap (V3_SURV_CAP, default
-                // V3_MAXH): if one more stacking piece would push the projected REN top over it, fire now
-                let mut surv_fire = false;
-                if v3core::cfg::var("V3_SURV").map_or(false, |x| x == "1") && p.hf >= 1 {
-                    let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(self.max_h);
-                    let pm = if me.last_pieces_ms.is_empty() { 250 } else { me.last_pieces_ms.iter().sum::<u32>() / me.last_pieces_ms.len() as u32 };
-                    let next = self.ren_survival_top(v, p.hf + 1, pm, 1);
-                    surv_fire = next > cap;
-                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("SURV n{} fuel {} top {} next {} cap {} fire {}", self.n, p.hf, me.board.height_max(), next, cap, surv_fire); }
                 }
                 let reason = if abort_ren { 10 } else if surv_fire { 12 } else if fire { 11 } else if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
@@ -1711,7 +1781,7 @@ pub mod switch {
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new() }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new(), otl: None }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

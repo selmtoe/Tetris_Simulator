@@ -225,6 +225,7 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         normal: Box::new(base),
         cx_on,
         oatt: Vec::new(),
+        otl: None,
         stack,
         renner,
         ren_started: false,
