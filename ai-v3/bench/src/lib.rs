@@ -586,15 +586,19 @@ pub mod switch {
         pub bg_next: Option<CcSearch>, pub bg_stack: Option<BgStack>, pub last_stack_seed_plan: Option<BgStackSeed>,
         /// cancel-dodge mode of the Normal bot (its StdW cx_* weights set): build a CancelPlan every Normal decision
         pub cx_on: bool,
+        /// (time, opponent attack_total) of recent decisions: the opponent's attack rate for V3_SURV
+        pub oatt: Vec<(u32, u32)>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
         /// A fork gets its own BranchInfo (a copy of the current one).
         fn box_clone(&self) -> Box<dyn Bot> { Box::new(self.fork()) }
         fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
-        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; self.clear_bg(); }
+        fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; self.oatt.clear(); self.clear_bg(); }
         fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); self.clear_bg(); }
         fn choose(&mut self, v: &View) -> Option<Move> {
+            if self.oatt.last().map_or(true, |l| l.0 != v.now) { self.oatt.push((v.now, v.opp.attack_total)); }
+            self.oatt.retain(|l| l.0 + 20000 >= v.now);
             {
                 let me = v.me;
                 let now = (me.attack_total, me.cx_pend + me.cx_inc, me.sent);
@@ -624,7 +628,48 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone() }
+        }
+        /// V3_SURV: the highest stack top (board rows) during a REN of `fuel` single clears that starts after
+        /// `delay_ms` more stacking with the top `extra_h` rows higher. Garbage: our pending/incoming at their confirm
+        /// times plus the opponent's recent gross attack rate (last 20 s; whole game if shorter) from now + grace on,
+        /// none of it cancelled on the opponent's side (an upper estimate). Each REN step locks after our average
+        /// piece time, sends REN_BONUS (cancelling our queued garbage oldest first), clears one row, and after the
+        /// 750 ms clear delay every confirmed line rises.
+        pub fn ren_survival_top(&self, v: &View, fuel: i32, delay_ms: u32, extra_h: i32) -> i32 {
+            let me = v.me;
+            let piece_ms = if me.last_pieces_ms.is_empty() { 250.0 } else { me.last_pieces_ms.iter().sum::<u32>() as f32 / me.last_pieces_ms.len() as f32 };
+            let rate = match (self.oatt.first(), self.oatt.last()) {
+                (Some(a), Some(b)) if b.0 >= a.0 + 3000 => (b.1 - a.1) as f32 / (b.0 - a.0) as f32,
+                _ => v.opp.attack_total as f32 / v.now.max(5000) as f32,
+            };
+            let rate = rate * v3core::cfg::var("V3_SURV_RATE").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
+            // queue of (confirm_at, lines), oldest first
+            let mut q: Vec<(u32, f32)> = Vec::new();
+            if me.pending > 0 { q.push((v.now, me.pending as f32)); }
+            for g in &me.incoming { q.push((g.confirm_at, g.lines as f32)); }
+            let mut fed = v.now; // opponent attack generated up to this time is in q
+            let mut feed = |q: &mut Vec<(u32, f32)>, fed: &mut u32, until: u32| {
+                while *fed + 250 <= until { *fed += 250; q.push((*fed + v3core::rules::GARBAGE_GRACE_MS, rate * 250.0)); }
+            };
+            let rise = |q: &mut Vec<(u32, f32)>, t: u32| -> f32 { let r: f32 = q.iter().filter(|g| g.0 <= t).map(|g| g.1).sum(); q.retain(|g| g.0 > t); r };
+            let mut t = v.now + delay_ms;
+            let mut top = me.board.height_max() as f32 + extra_h as f32;
+            feed(&mut q, &mut fed, t); top += rise(&mut q, t);
+            let mut max_top = top;
+            for k in 0..fuel.max(0) {
+                t += piece_ms as u32;
+                feed(&mut q, &mut fed, t);
+                let mut a = v3core::rules::REN_BONUS[(k as usize).min(13)] as f32;
+                for g in q.iter_mut() { let c = a.min(g.1); g.1 -= c; a -= c; if a <= 0.0 { break; } }
+                q.retain(|g| g.1 > 0.0);
+                top -= 1.0;
+                t += v3core::rules::LINE_CLEAR_MS;
+                feed(&mut q, &mut fed, t);
+                top += rise(&mut q, t);
+                if top > max_top { max_top = top; }
+            }
+            max_top.ceil() as i32
         }
         /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
         fn pick_well(&self, me: &v3core::game::PlayerState) -> i8 {
@@ -1475,13 +1520,23 @@ pub mod switch {
                     fire = p.hf >= 1 && flat && proj >= self.max_h as f32;
                     if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("FIRECHK n{} fuel {} side_max {} inc {} fc {:.1} proj {:.1} cap {} flat {} flatten {} fire {}", self.n, p.hf, side_max, me.total_incoming(), fc, proj, self.max_h, flat, flatten, fire); }
                 }
-                let reason = if abort_ren { 10 } else if fire { 11 } else if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
+                // V3_SURV=1: fire at the last moment the whole REN still stays under the cap (V3_SURV_CAP, default
+                // V3_MAXH): if one more stacking piece would push the projected REN top over it, fire now
+                let mut surv_fire = false;
+                if v3core::cfg::var("V3_SURV").map_or(false, |x| x == "1") && p.hf >= 1 {
+                    let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(self.max_h);
+                    let pm = if me.last_pieces_ms.is_empty() { 250 } else { me.last_pieces_ms.iter().sum::<u32>() / me.last_pieces_ms.len() as u32 };
+                    let next = self.ren_survival_top(v, p.hf + 1, pm, 1);
+                    surv_fire = next > cap;
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("SURV n{} fuel {} top {} next {} cap {} fire {}", self.n, p.hf, me.board.height_max(), next, cap, surv_fire); }
+                }
+                let reason = if abort_ren { 10 } else if surv_fire { 12 } else if fire { 11 } else if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
                     else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
                     else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
                     else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
                 // V3_PLAN=1: the stacker's own search decides when to fire (only the piece cap stays)
                 let plan_on = v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1");
-                let reason = if plan_on { if reason == 3 { 3 } else { 0 } } else { reason };
+                let reason = if plan_on { if reason == 3 || reason == 12 { reason } else { 0 } } else { reason };
                 if reason != 0 {
                     if let Some((b1, b2, bal)) = i.flat_save.take() { self.stack.w.bumpiness = b1; self.stack.w.bumpiness_sq = b2; self.stack.w.st_balance = bal; self.stack.keep = None; }
                     i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = reason;
@@ -1654,7 +1709,7 @@ pub mod switch {
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new() }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
