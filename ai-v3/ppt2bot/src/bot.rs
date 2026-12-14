@@ -37,6 +37,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("V3_CAND_MIN", "0"),
     ("V3_PRED_THR", "2"),
     ("V3_PRED_THR_RE", "6"),
+    ("V3_RE_WIN", "40"), // the re-stack threshold applies only within 40 pieces after a REN/stack ended (rewin1)
     ("V3_SEEDQ", "0"),
     ("V3_WELLHOLE", "1"),
     ("V3_PLAN", "1"),

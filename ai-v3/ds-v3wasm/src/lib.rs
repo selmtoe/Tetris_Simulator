@@ -74,6 +74,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     // re-stacking (any stack after the first of the game) needs a stronger start score: val A 400 seeds,
     // REN-related deaths 5.5% -> 1.0% (runs/long1/STATUS.md P6d)
     ("V3_PRED_THR_RE", "6"),
+    ("V3_RE_WIN", "40"), // the re-stack threshold applies only within 40 pieces after a REN/stack ended (rewin1)
     ("V3_SEEDQ", "0"),
     // prefer a well that contains the latest garbage hole (1800 paired seeds: 101 vs 77 discordant wins)
     ("V3_WELLHOLE", "1"),
@@ -219,8 +220,10 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
     let info = std::sync::Arc::new(std::sync::Mutex::new(
         bench::switch::BranchInfo::default(),
     ));
+    let cx_on = base.w.cx_on();
     bench::switch::Switch {
         normal: Box::new(base),
+        cx_on,
         stack,
         renner,
         ren_started: false,
