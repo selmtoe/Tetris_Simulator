@@ -648,7 +648,8 @@ pub mod switch {
                 k
             };
             if let Some((k, u, ev)) = &self.otl { if *k == key && *u >= until { return ev.clone(); } }
-            let (_, w) = opp_forecast_weights();
+            // V3_SURV_SPEC: the opponent's own spec for this simulation (default: the opponent-forecast weights)
+            let w = match v3core::cfg::var("V3_SURV_SPEC") { Ok(sp) => crate::make_own(&sp).w.clone(), Err(_) => opp_forecast_weights().1 };
             let nodes: usize = v3core::cfg::var("V3_SURV_NODES").ok().and_then(|x| x.parse().ok()).unwrap_or(1000);
             let samples: usize = v3core::cfg::var("V3_SURV_SAMPLES").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
             let ov = View { me: o, opp: v.me, now: v.now };
@@ -723,6 +724,7 @@ pub mod switch {
             if v3core::cfg::var("V3_SURV_DBG").is_ok() { eprintln!("SURVTL now {} fuel {} delay {} top {} pend {} inc {:?} opp_ms {:?} tl {:?}", v.now, fuel, delay_ms, me.board.height_max(), me.pending, me.incoming.iter().map(|g| (g.confirm_at, g.lines)).collect::<Vec<_>>(), v.opp.last_pieces_ms, tl); }
             let grace = v3core::rules::GARBAGE_GRACE_MS;
             let mut worst = i32::MIN;
+            let mut tops: Vec<f32> = Vec::new();
             for evs in tl.iter() {
                 // q: garbage on its way to us (confirm time, lines); credit: our attack sitting in the opponent's queue
                 // (confirm time there, lines) — its sends cancel against it first, and once confirmed it rises on the
@@ -764,8 +766,11 @@ pub mod switch {
                     let top = level(k + 1) + risen;
                     if top > max_top { max_top = top; }
                 }
+                tops.push(max_top);
                 worst = worst.max(max_top.ceil() as i32);
             }
+            // V3_SURV_AGG=mean: the samples' mean instead of the worst
+            if v3core::cfg::var("V3_SURV_AGG").map_or(false, |x| x == "mean") && !tops.is_empty() { return (tops.iter().sum::<f32>() / tops.len() as f32).ceil() as i32; }
             if worst == i32::MIN { level(0) as i32 } else { worst }
         }
         /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
