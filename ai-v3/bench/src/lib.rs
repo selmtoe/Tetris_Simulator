@@ -828,7 +828,8 @@ pub mod switch {
                 }
             }
             let jobs: Vec<(usize, u64)> = (0..list.len()).flat_map(|i| (0..samples).map(move |s| (i, s))).collect();
-            let res: Vec<(usize, i32)> = std::thread::scope(|sc| {
+            let (a0, o0) = (v.me.attack_total as i32, v.opp.attack_total as i32);
+            let res: Vec<(usize, i32, i32)> = std::thread::scope(|sc| {
                 let hs: Vec<_> = jobs.iter().map(|&(i, smp)| {
                     let (m, mut b, o) = (list[i], mybot.clone(), opp.clone());
                     sc.spawn(move || {
@@ -850,14 +851,28 @@ pub mod switch {
                         let r = match_run(&mut bots, &cfg, &mut st, None);
                         let dead = r.map_or(false, |r| r.winner == Some(1)) || !st.ps[0].alive;
                         let top = bots[0].as_any_mut().and_then(|a| a.downcast_mut::<MeN>()).map_or(0, |m| m.top);
-                        (i, if dead { 99 } else { top.max((3..=6).map(|c| st.ps[0].board.heights()[c]).max().unwrap_or(0)) })
+                        let odead = r.map_or(false, |r| r.winner == Some(0)) || !st.ps[1].alive;
+                        let sc = (st.ps[0].attack_total as i32 - a0) - (st.ps[1].attack_total as i32 - o0) + if dead { -1000 } else if odead { 1000 } else { 0 };
+                        (i, if dead { 99 } else { top.max((3..=6).map(|c| st.ps[0].board.heights()[c]).max().unwrap_or(0)) }, sc)
                     })
                 }).collect();
                 hs.into_iter().map(|h| h.join().unwrap()).collect()
             });
             let mut danger = vec![0i32; list.len()];
-            for (i, d) in res { danger[i] = danger[i].max(d); }
-            if v3core::cfg::var("V3_NFORK_DBG").is_ok() { eprintln!("NFORK n{} now {} danger {:?}", self.n, v.now, danger); }
+            let mut score = vec![0i32; list.len()];
+            for (i, d, s) in res { danger[i] = danger[i].max(d); score[i] += s; }
+            if v3core::cfg::var("V3_NFORK_DBG").is_ok() { eprintln!("NFORK n{} now {} danger {:?} score {:?}", self.n, v.now, danger, score); }
+            // V3_NFORK_ATK=1: among the candidates within the cap, play the one with the best forked outcome
+            // (our attack minus the opponent's over the horizon, summed over samples; death -1000, kill +1000)
+            if v3core::cfg::var("V3_NFORK_ATK").as_deref() == Ok("1") {
+                let mut bi = 0;
+                for i in 1..list.len() {
+                    let ok = |j: usize| danger[j] <= cap;
+                    if (ok(i) && !ok(bi)) || (ok(i) && ok(bi) && score[i] > score[bi]) || (!ok(i) && !ok(bi) && danger[i] < danger[bi]) { bi = i; }
+                }
+                if bi != 0 { self.info.lock().unwrap().nfork_swaps += 1; cc.keep = None; }
+                return Some(list[bi]);
+            }
             if danger[0] <= cap { return Some(best); }
             let mut bi = 0;
             for i in 1..list.len() { if danger[i] < danger[bi] { bi = i; } }
