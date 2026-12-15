@@ -823,8 +823,16 @@ pub mod switch {
                 let truth = v3core::cfg::var("V3_SURV_TRUE").is_ok(); // debug: keep the real future pieces
                 let mut me = v.me.clone(); if !truth { me.bag.hide_future(seed ^ 0x11); } me.ready_at = v.now;
                 let mut op = v.opp.clone(); if !truth { op.bag.hide_future(seed ^ 0x22); }
+                // V3_SURV_LEAD (ms): the opponent runs that much ahead (its next moves and the garbage already on its
+                // way to us come earlier): a safety margin for its timing
+                let lead: u32 = v3core::cfg::var("V3_SURV_LEAD").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                if lead > 0 {
+                    op.ready_at = op.ready_at.saturating_sub(lead).max(v.now.saturating_sub(lead));
+                    op.last_lock = op.last_lock.saturating_sub(lead);
+                    for g in me.incoming.iter_mut() { g.confirm_at = g.confirm_at.saturating_sub(lead); }
+                }
                 let mut rise_at = [None, None];
-                if op.ren >= 0 && op.last_lock + v3core::rules::LINE_CLEAR_MS > op.ready_at { rise_at[1] = Some((op.last_lock + v3core::rules::LINE_CLEAR_MS).max(v.now)); }
+                if op.ren >= 0 && op.last_lock + v3core::rules::LINE_CLEAR_MS > op.ready_at { rise_at[1] = Some((op.last_lock + v3core::rules::LINE_CLEAR_MS).max(v.now.saturating_sub(lead))); }
                 let top = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
                 let end_t = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
                 let mut sw = self.fork(); sw.clear_bg(); sw.surv_left = stack_first as i32; sw.surv_off = true;
