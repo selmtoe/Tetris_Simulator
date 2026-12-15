@@ -232,7 +232,7 @@ pub mod switch {
 
     /// What happened at the branch point (side features) and during stacking.
     #[derive(Clone, Default)]
-    pub struct BranchInfo { pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)>, pub ofc: f32, pub xf: Vec<f32>,
+    pub struct BranchInfo { pub nfork_swaps: u32, pub mode_now: u8, pub stop_f: Vec<f32>, pub t: u32, pub f: Vec<f32>, pub stack_pieces: u32, pub fuel_reached: i32, pub stack_end_t: u32, pub stop_reason: u8, pub cand: Vec<(u32, u32)>, pub ofc: f32, pub xf: Vec<f32>,
         /// V3_FIRE flatten phase: the stacker's (bumpiness, bumpiness_sq, st_balance) before it was switched to flattening
         pub flat_save: Option<(i32, i32, i32)>,
         /// every V3_PLAN stacking decision: (decision index, time, abort features); stacks started, stacks aborted
@@ -404,6 +404,17 @@ pub mod switch {
     }
 
     /// The opponent-forecast search weights (V3_OSIM_SPEC, default `own2` with the tuned theta).
+    /// The opponent of the V3_SURV=2 / V3_NFORK game forks: V3_SURV_SPEC (PC search off), V3_SURV_NODES (1000) per move.
+    fn surv_opp_bot() -> v3core::ccsearch::CcStyleBot {
+        static OPP: std::sync::OnceLock<v3core::ccsearch::CcStyleBot> = std::sync::OnceLock::new();
+        OPP.get_or_init(|| {
+            let sp = v3core::cfg::var("V3_SURV_SPEC").unwrap_or("2#theta=runs/tune5/theta_snap_0850.json;pc=0".into());
+            let mut b = crate::make_own(&sp); b.w.perfect_clear = 0;
+            b.nodes = v3core::cfg::var("V3_SURV_NODES").ok().and_then(|x| x.parse().ok()).unwrap_or(1000);
+            b
+        }).clone()
+    }
+
     fn opp_forecast_weights() -> (usize, v3core::cceval::StdW) {
         static W: std::sync::OnceLock<(usize, v3core::cceval::StdW)> = std::sync::OnceLock::new();
         W.get_or_init(|| {
@@ -784,6 +795,75 @@ pub mod switch {
             if v3core::cfg::var("V3_SURV_AGG").map_or(false, |x| x == "mean") && !tops.is_empty() { return (tops.iter().sum::<f32>() / tops.len() as f32).ceil() as i32; }
             if worst == i32::MIN { level(0) as i32 } else { worst }
         }
+        /// V3_NFORK=1: normal play checks its top V3_NFORK_K (3) root candidates by game forks: each candidate is
+        /// played, then both players go on under the match rules for V3_NFORK_MS (6000) ms (unknown pieces from fresh
+        /// 7-bags, V3_SURV_SAMPLES samples, opponent spec as in V3_SURV, our side the normal bot at V3_NFORK_NODES
+        /// (3000) nodes per move, opponent V3_SURV_LEAD ms ahead). Danger = 99 if we die, else the highest
+        /// spawn-area column (3..=6). The search's best move is kept unless its danger passes V3_NFORK_CAP (18);
+        /// then the candidate with the least danger (ties: search order) is played. All forks run in parallel.
+        fn nfork_pick(&mut self, v: &View, best: Option<Move>) -> Option<Move> {
+            use v3core::game::{Bot, MatchConfig, MatchState, match_run};
+            let best = best?;
+            let k: usize = v3core::cfg::var("V3_NFORK_K").ok().and_then(|x| x.parse().ok()).unwrap_or(3);
+            let horizon: u32 = v3core::cfg::var("V3_NFORK_MS").ok().and_then(|x| x.parse().ok()).unwrap_or(6000);
+            let cap: i32 = v3core::cfg::var("V3_NFORK_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
+            let nodes: usize = v3core::cfg::var("V3_NFORK_NODES").ok().and_then(|x| x.parse().ok()).unwrap_or(3000);
+            let samples: u64 = v3core::cfg::var("V3_SURV_SAMPLES").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+            let lead: u32 = v3core::cfg::var("V3_SURV_LEAD").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) else { return Some(best) };
+            let mut cands: Vec<(Move, (i32, i32))> = match cc.keep.as_ref() { Some(b) => b.0.candidates().into_iter().map(|c| (c.0, (c.1, c.2))).collect(), None => Vec::new() };
+            cands.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut list: Vec<Move> = vec![best];
+            for c in cands { if list.len() >= k { break; } if c.0.pl != best.pl || c.0.hold != best.hold { list.push(c.0); } }
+            let mut mybot = cc.clone(); mybot.nodes = nodes; mybot.keep = None;
+            let opp = surv_opp_bot();
+            struct MeN { first: Option<Move>, bot: CcStyleBot, top: i32 }
+            impl Bot for MeN {
+                fn name(&self) -> String { "nfork-me".into() }
+                fn choose(&mut self, v: &View) -> Option<Move> {
+                    let h = v.me.board.heights();
+                    self.top = self.top.max((3..=6).map(|c| h[c]).max().unwrap_or(0));
+                    if let Some(m) = self.first.take() { return Some(m); }
+                    self.bot.choose(v)
+                }
+            }
+            let jobs: Vec<(usize, u64)> = (0..list.len()).flat_map(|i| (0..samples).map(move |s| (i, s))).collect();
+            let res: Vec<(usize, i32)> = std::thread::scope(|sc| {
+                let hs: Vec<_> = jobs.iter().map(|&(i, smp)| {
+                    let (m, mut b, o) = (list[i], mybot.clone(), opp.clone());
+                    sc.spawn(move || {
+                        let seed = (v.me.pieces as u64) << 20 ^ (v.opp.pieces as u64) << 40 ^ smp.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x77u64;
+                        b.seed_game(seed ^ 0x55);
+                        let mut me = v.me.clone(); me.bag.hide_future(seed ^ 0x11); me.ready_at = v.now;
+                        let mut op = v.opp.clone(); op.bag.hide_future(seed ^ 0x22);
+                        if lead > 0 {
+                            op.ready_at = op.ready_at.saturating_sub(lead).max(v.now.saturating_sub(lead));
+                            op.last_lock = op.last_lock.saturating_sub(lead);
+                            for g in me.incoming.iter_mut() { g.confirm_at = g.confirm_at.saturating_sub(lead); }
+                        }
+                        let mut rise_at = [None, None];
+                        if op.ren >= 0 && op.last_lock + v3core::rules::LINE_CLEAR_MS > op.ready_at { rise_at[1] = Some((op.last_lock + v3core::rules::LINE_CLEAR_MS).max(v.now.saturating_sub(lead))); }
+                        let mut ob: Box<dyn Bot> = Box::new(o); ob.seed_game(seed ^ 0x33);
+                        let mut bots: [Box<dyn Bot>; 2] = [Box::new(MeN { first: Some(m), bot: b, top: 0 }), ob];
+                        let mut st = MatchState { ps: [me, op], rng: v3core::game::Rng::new(seed ^ 0x44), planned: [None, None], rise_at, reseed: None };
+                        let cfg = MatchConfig { preview: v.me.queue.len(), time_cap_ms: v.now + horizon, seed, start: None, reseed: None };
+                        let r = match_run(&mut bots, &cfg, &mut st, None);
+                        let dead = r.map_or(false, |r| r.winner == Some(1)) || !st.ps[0].alive;
+                        let top = bots[0].as_any_mut().and_then(|a| a.downcast_mut::<MeN>()).map_or(0, |m| m.top);
+                        (i, if dead { 99 } else { top.max((3..=6).map(|c| st.ps[0].board.heights()[c]).max().unwrap_or(0)) })
+                    })
+                }).collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut danger = vec![0i32; list.len()];
+            for (i, d) in res { danger[i] = danger[i].max(d); }
+            if v3core::cfg::var("V3_NFORK_DBG").is_ok() { eprintln!("NFORK n{} now {} danger {:?}", self.n, v.now, danger); }
+            if danger[0] <= cap { return Some(best); }
+            let mut bi = 0;
+            for i in 1..list.len() { if danger[i] < danger[bi] { bi = i; } }
+            if bi != 0 { self.info.lock().unwrap().nfork_swaps += 1; cc.keep = None; }
+            Some(list[bi])
+        }
         /// V3_SURV=2: the REN survival check as a real game fork. Both players are played on under the match rules
         /// (cancelling, grace, clear delay, rising garbage) from the current position, the unknown pieces of both
         /// drawn from fresh 7-bags (V3_SURV_SAMPLES continuations): we place `stack_first` more stacking moves with
@@ -808,13 +888,7 @@ pub mod switch {
                     self.sw.choose(v)
                 }
             }
-            static OPP: std::sync::OnceLock<v3core::ccsearch::CcStyleBot> = std::sync::OnceLock::new();
-            let ob = OPP.get_or_init(|| {
-                let sp = v3core::cfg::var("V3_SURV_SPEC").unwrap_or("2#theta=runs/tune5/theta_snap_0850.json;pc=0".into());
-                let mut b = crate::make_own(&sp); b.w.perfect_clear = 0;
-                b.nodes = v3core::cfg::var("V3_SURV_NODES").ok().and_then(|x| x.parse().ok()).unwrap_or(1000);
-                b
-            });
+            let ob = &surv_opp_bot();
             let samples: u64 = v3core::cfg::var("V3_SURV_SAMPLES").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
             let post: u32 = v3core::cfg::var("V3_SURV_POST").ok().and_then(|x| x.parse().ok()).unwrap_or(3000);
             let mut worst = 0;
@@ -1460,6 +1534,11 @@ pub mod switch {
         /// Run `self.normal.choose` (or the speculative equivalent, which is bit-identical).
         /// `timed` selects `spec_finish_now` (stop at the nodes searched) over `spec_finish`.
         fn normal_move(&mut self, v: &View, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
+            let m = self.normal_move_raw(v, spec, timed);
+            if self.mode == Mode::Normal && !self.surv_off && v3core::cfg::var("V3_NFORK").map_or(false, |x| x == "1") { return self.nfork_pick(v, m); }
+            m
+        }
+        fn normal_move_raw(&mut self, v: &View, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
             if self.cx_on {
                 let cp = build_cancel_plan(v);
                 if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) { cc.cancel = Some(cp); }
