@@ -849,7 +849,7 @@ pub mod switch {
                         let mut st = MatchState { ps: [me, op], rng: v3core::game::Rng::new(seed ^ 0x44), planned: [None, None], rise_at, reseed: None };
                         let cfg = MatchConfig { preview: v.me.queue.len(), time_cap_ms: v.now + horizon, seed, start: None, reseed: None };
                         let r = match_run(&mut bots, &cfg, &mut st, None);
-                        let dead = r.map_or(false, |r| r.winner == Some(1)) || !st.ps[0].alive;
+                        let dead = r.as_ref().map_or(false, |r| r.winner == Some(1)) || !st.ps[0].alive;
                         let top = bots[0].as_any_mut().and_then(|a| a.downcast_mut::<MeN>()).map_or(0, |m| m.top);
                         let odead = r.map_or(false, |r| r.winner == Some(0)) || !st.ps[1].alive;
                         let sc = (st.ps[0].attack_total as i32 - a0) - (st.ps[1].attack_total as i32 - o0) + if dead { -1000 } else if odead { 1000 } else { 0 };
