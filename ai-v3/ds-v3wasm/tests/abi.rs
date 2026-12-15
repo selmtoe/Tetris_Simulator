@@ -197,7 +197,8 @@ fn two_instances_play_a_whole_game() {
     assert!(r.pieces[0] > 0 && r.pieces[1] > 0, "both bots must play");
     assert!(r.sent[0] > 0 || r.sent[1] > 0, "the game must see combat");
     assert!(
-        r.winner.is_some() || r.time_ms >= cfg.time_cap_ms,
+        // a draw ends at the last event before the time cap, not at the cap itself
+        r.winner.is_some() || r.time_ms + 5_000 >= cfg.time_cap_ms,
         "the game must terminate: {r:?}"
     );
 }

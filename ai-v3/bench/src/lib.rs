@@ -648,8 +648,9 @@ pub mod switch {
                 k
             };
             if let Some((k, u, ev)) = &self.otl { if *k == key && *u >= until { return ev.clone(); } }
-            // V3_SURV_SPEC: the opponent's own spec for this simulation (default: the opponent-forecast weights)
-            let w = match v3core::cfg::var("V3_SURV_SPEC") { Ok(sp) => crate::make_own(&sp).w.clone(), Err(_) => opp_forecast_weights().1 };
+            // V3_SURV_SPEC: the opponent's own spec for this simulation (default: the opponent-forecast weights with the
+            // perfect-clear search off: in the learning phase the opponent is assumed never to take a PC)
+            let w = match v3core::cfg::var("V3_SURV_SPEC") { Ok(sp) => crate::make_own(&sp).w.clone(), Err(_) => { let mut w = opp_forecast_weights().1; w.perfect_clear = 0; w } };
             let nodes: usize = v3core::cfg::var("V3_SURV_NODES").ok().and_then(|x| x.parse().ok()).unwrap_or(1000);
             let samples: usize = v3core::cfg::var("V3_SURV_SAMPLES").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
             let ov = View { me: o, opp: v.me, now: v.now };

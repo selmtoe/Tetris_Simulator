@@ -75,6 +75,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     // REN-related deaths 5.5% -> 1.0% (runs/long1/STATUS.md P6d)
     ("V3_PRED_THR_RE", "6"),
     ("V3_RE_WIN", "40"), // the re-stack threshold applies only within 40 pieces after a REN/stack ended (rewin1)
+    ("V3_PRED_THR_LATE", "4"), // a fresh later REN (after a return to normal play) starts at threshold 4: REN-related losses A 19->13, B 22->8 (late1)
     ("V3_SEEDQ", "0"),
     // prefer a well that contains the latest garbage hole (1800 paired seeds: 101 vs 77 discordant wins)
     ("V3_WELLHOLE", "1"),
