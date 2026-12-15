@@ -1766,7 +1766,13 @@ pub mod switch {
                     let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
                     let next = self.surv_fork(v, v3core::cfg::var("V3_SURV_FIRST").ok().and_then(|x| x.parse().ok()).unwrap_or(1));
                     surv_fire = next > cap;
-                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("SURV2 n{} well {} fuel {} top {} next {} cap {} fire {}", self.n, self.stack.w.st_well, p.hf, me.board.height_max(), next, cap, surv_fire); }
+                    // V3_SURV_CMP=1: also fork "fire now" and fire only when that is not worse than stacking on
+                    let mut now_d = -1;
+                    if surv_fire && v3core::cfg::var("V3_SURV_CMP").map_or(false, |x| x == "1") {
+                        now_d = self.surv_fork(v, 0);
+                        surv_fire = now_d <= next;
+                    }
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("SURV2 n{} well {} fuel {} top {} next {} now {} cap {} fire {}", self.n, self.stack.w.st_well, p.hf, me.board.height_max(), next, now_d, cap, surv_fire); }
                 }
                 if !self.surv_off && self.surv_left < 0 && v3core::cfg::var("V3_SURV").map_or(false, |x| x == "1") && p.hf >= 1 {
                     let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
