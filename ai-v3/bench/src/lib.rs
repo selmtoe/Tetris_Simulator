@@ -724,6 +724,8 @@ pub mod switch {
             let tl = self.opp_timeline(v, until);
             if v3core::cfg::var("V3_SURV_DBG").is_ok() { eprintln!("SURVTL now {} fuel {} delay {} top {} pend {} inc {:?} opp_ms {:?} tl {:?}", v.now, fuel, delay_ms, me.board.height_max(), me.pending, me.incoming.iter().map(|g| (g.confirm_at, g.lines)).collect::<Vec<_>>(), v.opp.last_pieces_ms, tl); }
             let grace = v3core::rules::GARBAGE_GRACE_MS;
+            // V3_SURV_ASCALE: scale on the simulated opponent's sends (calibration against real games; default 1)
+            let ascale: f32 = v3core::cfg::var("V3_SURV_ASCALE").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0);
             let mut worst = i32::MIN;
             let mut tops: Vec<f32> = Vec::new();
             for evs in tl.iter() {
@@ -740,7 +742,7 @@ pub mod switch {
                         let (lock, lines, sent) = evs[*oi];
                         *oi += 1;
                         if lines == 0 { credit.retain(|c| c.0 > lock); continue; }
-                        let mut a = sent as f32;
+                        let mut a = sent as f32 * ascale;
                         for c in credit.iter_mut() { let x = a.min(c.1); c.1 -= x; a -= x; if a <= 0.0 { break; } }
                         credit.retain(|c| c.1 > 0.0);
                         if a > 0.0 { q.push((lock + grace, a)); }
