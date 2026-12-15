@@ -590,6 +590,8 @@ pub mod switch {
         pub oatt: Vec<(u32, u32)>,
         /// V3_SURV opponent timeline cache: (opponent position key, horizon end, per-sample (confirm_at, lines) events)
         pub otl: Option<(u64, u32, Vec<Vec<(u32, u32, u32)>>)>,
+        /// V3_SURV=2 game fork: stacking moves left before the forced fire (-1 = not a fork); the fork never runs the survival check itself
+        pub surv_left: i32, pub surv_off: bool,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -600,6 +602,7 @@ pub mod switch {
         fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); self.clear_bg(); }
         fn choose(&mut self, v: &View) -> Option<Move> {
             if self.oatt.last().map_or(true, |l| l.0 != v.now) { self.oatt.push((v.now, v.opp.attack_total)); }
+            if v3core::cfg::var("V3_SURV_DBG").is_ok() { eprintln!("SURVOBS now {} opp_pieces {} opp_atk {} opp_sent {} last_lock {}", v.now, v.opp.pieces, v.opp.attack_total, v.opp.sent, v.opp.last_lock); }
             self.oatt.retain(|l| l.0 + 20000 >= v.now);
             {
                 let me = v.me;
@@ -630,7 +633,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone(), otl: self.otl.clone() }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off }
         }
         /// V3_SURV opponent timeline: the opponent is played on from its real board, hold and preview (unknown pieces
         /// from its 7-bag, V3_SURV_SAMPLES continuations, V3_SURV_NODES per move with the opponent-forecast weights) at
@@ -664,6 +667,8 @@ pub mod switch {
                 let mut bag = sb.bag;
                 // first pass: the moves (rule times), then the time scale from the opponent's measured piece times
                 let mut mv: Vec<(u32, u32, u32)> = Vec::new(); // (rule input time, lines, sent)
+                let dbg = v3core::cfg::var("V3_SURV_DBG").is_ok();
+                let mut raw: Vec<u32> = Vec::new();
                 let mut tt = t0;
                 for i in 0..200 {
                     while sb.queue.len() < 7 {
@@ -681,6 +686,7 @@ pub mod switch {
                     let before = sb.inc;
                     let (lines, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
                     mv.push((m.time_ms, lines, atk.saturating_sub(before - sb.inc)));
+                    if dbg { raw.push(atk); }
                     tt += m.time_ms + if lines > 0 { v3core::rules::LINE_CLEAR_MS } else { 0 };
                     if tt > until + 2000 { break; }
                 }
@@ -692,6 +698,8 @@ pub mod switch {
                     let sim: f32 = mv.iter().map(|m| m.0).sum::<u32>().max(1) as f32 / mv.len() as f32;
                     (ob / sim).clamp(0.3, 5.0)
                 } else { 1.0 };
+                if dbg { eprintln!("SURVMV now {} smp {} t0 {} scale {:.3} opp_pieces {} opp_atk {} opp_ms {:?} mv {:?}", v.now, smp, t0, scale, o.pieces, o.attack_total, o.last_pieces_ms,
+                    mv.iter().zip(raw.iter()).map(|(m, a)| (m.0, m.1, *a)).collect::<Vec<_>>()); }
                 let mut ev = Vec::new();
                 let mut t = t0;
                 for (ti, lines, sent) in mv {
@@ -775,6 +783,77 @@ pub mod switch {
             // V3_SURV_AGG=mean: the samples' mean instead of the worst
             if v3core::cfg::var("V3_SURV_AGG").map_or(false, |x| x == "mean") && !tops.is_empty() { return (tops.iter().sum::<f32>() / tops.len() as f32).ceil() as i32; }
             if worst == i32::MIN { level(0) as i32 } else { worst }
+        }
+        /// V3_SURV=2: the REN survival check as a real game fork. Both players are played on under the match rules
+        /// (cancelling, grace, clear delay, rising garbage) from the current position, the unknown pieces of both
+        /// drawn from fresh 7-bags (V3_SURV_SAMPLES continuations): we place `stack_first` more stacking moves with
+        /// the stacker, then run the REN with the real REN executor (then normal play), the opponent plays with the
+        /// opponent spec (V3_SURV_SPEC, PC search off, V3_SURV_NODES per move). The game runs until our REN has ended
+        /// plus V3_SURV_POST ms (default 3000). Returns the highest spawn-area column (columns 3..=6) we reached
+        /// over the samples, or 99 if we died in any sample.
+        pub fn surv_fork(&self, v: &View, stack_first: u32) -> i32 {
+            use v3core::game::{Bot, MatchConfig, MatchState, match_run};
+            struct Me { trace: bool, sw: Switch, started: bool, ended: bool, top: std::sync::Arc<std::sync::atomic::AtomicI32>, end_t: std::sync::Arc<std::sync::atomic::AtomicU32> }
+            impl Bot for Me {
+                fn name(&self) -> String { "surv-me".into() }
+                fn choose(&mut self, v: &View) -> Option<Move> {
+                    let h = v.me.board.heights();
+                    let t = (3..=6).map(|c| h[c]).max().unwrap_or(0);
+                    if self.trace { eprintln!("  FORKME t {} ren {} inc {:?} pend {} oinc {} cur {:?} ready {} last_lock {} h {:?}", v.now, v.me.ren, v.me.incoming.iter().map(|g| (g.confirm_at, g.lines)).collect::<Vec<_>>(), v.me.pending, v.opp.total_incoming(), v.me.current, v.me.ready_at, v.me.last_lock, h); }
+                    self.top.fetch_max(t, std::sync::atomic::Ordering::Relaxed);
+                    if !self.ended {
+                        if v.me.ren >= 0 && self.sw.mode == Mode::Ren { self.started = true; }
+                        if self.started && (v.me.ren < 0 || self.sw.mode != Mode::Ren) { self.ended = true; self.end_t.store(v.now, std::sync::atomic::Ordering::Relaxed); }
+                    }
+                    self.sw.choose(v)
+                }
+            }
+            static OPP: std::sync::OnceLock<v3core::ccsearch::CcStyleBot> = std::sync::OnceLock::new();
+            let ob = OPP.get_or_init(|| {
+                let sp = v3core::cfg::var("V3_SURV_SPEC").unwrap_or("2#theta=runs/tune5/theta_snap_0850.json;pc=0".into());
+                let mut b = crate::make_own(&sp); b.w.perfect_clear = 0;
+                b.nodes = v3core::cfg::var("V3_SURV_NODES").ok().and_then(|x| x.parse().ok()).unwrap_or(1000);
+                b
+            });
+            let samples: u64 = v3core::cfg::var("V3_SURV_SAMPLES").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+            let post: u32 = v3core::cfg::var("V3_SURV_POST").ok().and_then(|x| x.parse().ok()).unwrap_or(3000);
+            let mut worst = 0;
+            for smp in 0..samples {
+                let seed = (v.me.pieces as u64) << 20 ^ (v.opp.pieces as u64) << 40 ^ smp.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5u64;
+                let truth = v3core::cfg::var("V3_SURV_TRUE").is_ok(); // debug: keep the real future pieces
+                let mut me = v.me.clone(); if !truth { me.bag.hide_future(seed ^ 0x11); } me.ready_at = v.now;
+                let mut op = v.opp.clone(); if !truth { op.bag.hide_future(seed ^ 0x22); }
+                let mut rise_at = [None, None];
+                if op.ren >= 0 && op.last_lock + v3core::rules::LINE_CLEAR_MS > op.ready_at { rise_at[1] = Some((op.last_lock + v3core::rules::LINE_CLEAR_MS).max(v.now)); }
+                let top = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+                let end_t = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+                let mut sw = self.fork(); sw.clear_bg(); sw.surv_left = stack_first as i32; sw.surv_off = true;
+                let mut bots: [Box<dyn Bot>; 2] = [
+                    Box::new(Me { trace: v3core::cfg::var("V3_SURV_TRACE").ok().and_then(|x| x.parse::<u32>().ok()) == Some(v.now), sw, started: false, ended: false, top: top.clone(), end_t: end_t.clone() }),
+                    Box::new(ob.clone()),
+                ];
+                bots[1].seed_game(seed ^ 0x33);
+                let mut st = MatchState { ps: [me, op], rng: v3core::game::Rng::new(seed ^ 0x44), planned: [None, None], rise_at, reseed: None };
+                // play in slices until our REN has ended + post (or 40 s at most)
+                let cap = v.now + 40_000;
+                let mut t = v.now;
+                let mut dead = false;
+                loop {
+                    t += 500;
+                    let cfg = MatchConfig { preview: v.me.queue.len(), time_cap_ms: cap, seed, start: None, reseed: None };
+                    match match_run(&mut bots, &cfg, &mut st, Some(t)) {
+                        Some(r) => { dead = r.winner == Some(1) || !st.ps[0].alive; break; }
+                        None => {}
+                    }
+                    let e = end_t.load(std::sync::atomic::Ordering::Relaxed);
+                    if e != u32::MAX && t >= e.saturating_add(post) { break; }
+                    if t >= cap { break; }
+                }
+                let mx = if dead { 99 } else { top.load(std::sync::atomic::Ordering::Relaxed) };
+                if v3core::cfg::var("V3_SURV_DBG").is_ok() { eprintln!("SURVFORK now {} first {} smp {} dead {} top {} ren_end {:?} maxren {}", v.now, stack_first, smp, dead, mx, end_t.load(std::sync::atomic::Ordering::Relaxed), st.ps[0].max_ren); }
+                worst = worst.max(mx);
+            }
+            worst
         }
         /// The well the stack would use now (V3_WELLS, V3_WCHOOSE, ...).
         fn pick_well(&self, me: &v3core::game::PlayerState) -> i8 {
@@ -1589,7 +1668,20 @@ pub mod switch {
                 // 20, the row where spawn is blocked or a lock is a lock out): if one more stacking piece would push the projected REN level over it, fire now (stack mode, before
                 // the stacker's own fire decision)
                 let mut surv_fire = false;
-                if v3core::cfg::var("V3_SURV").map_or(false, |x| x == "1") && p.hf >= 1 {
+                if self.surv_left >= 0 {
+                    // inside a survival fork: stack surv_left more moves, then fire
+                    surv_fire = self.surv_left == 0;
+                    self.surv_left -= 1;
+                } else if self.surv_off {
+                } else if v3core::cfg::var("V3_SURV").map_or(false, |x| x == "2") && p.hf >= 1 {
+                    // V3_SURV=2: real game fork: one more stacking move, then the REN; fire now if we would die or
+                    // a spawn-area column would pass the cap
+                    let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+                    let next = self.surv_fork(v, v3core::cfg::var("V3_SURV_FIRST").ok().and_then(|x| x.parse().ok()).unwrap_or(1));
+                    surv_fire = next > cap;
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("SURV2 n{} well {} fuel {} top {} next {} cap {} fire {}", self.n, self.stack.w.st_well, p.hf, me.board.height_max(), next, cap, surv_fire); }
+                }
+                if !self.surv_off && self.surv_left < 0 && v3core::cfg::var("V3_SURV").map_or(false, |x| x == "1") && p.hf >= 1 {
                     let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
                     let pm = if me.last_pieces_ms.is_empty() { 250 } else { me.last_pieces_ms.iter().sum::<u32>() / me.last_pieces_ms.len() as u32 };
                     let next = self.ren_survival_top(v, p.hf + 1, pm, 1, self.stack.w.st_well as i32);
@@ -1815,7 +1907,7 @@ pub mod switch {
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new(), otl: None }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

@@ -25,6 +25,11 @@ impl Rng {
 pub struct Bag { pub rng: Rng, buf: Vec<Piece> }
 impl Bag {
     pub fn new(seed: u64) -> Bag { Bag { rng: Rng::new(seed), buf: Vec::new() } }
+    /// Forget the real future: new RNG, and the rest of the current bag (its composition is public) reshuffled.
+    pub fn hide_future(&mut self, seed: u64) {
+        self.rng = Rng::new(seed);
+        for i in (1..self.buf.len()).rev() { let j = self.rng.below(i as u32 + 1) as usize; self.buf.swap(i, j); }
+    }
     pub fn next(&mut self) -> Piece {
         if self.buf.is_empty() {
             let mut b = ALL_PIECES.to_vec();
@@ -63,7 +68,7 @@ pub struct PlayerState {
     pub gmask: u64,          // bit y = board row y is a garbage row that rose (kept through line clears)
     /// measurement only: own attack lines spent cancelling own confirmed (pending) / unconfirmed (incoming) garbage
     pub cx_pend: u32, pub cx_inc: u32,
-    bag: Bag,
+    pub bag: Bag,
 }
 
 impl PlayerState {
