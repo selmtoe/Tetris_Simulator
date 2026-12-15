@@ -113,7 +113,7 @@ fn main() {
             let side = (i % 2) as usize;
             let dv = div && i % 5 < 2;
             let thr = if dv { Some(0.0) } else { None };
-            let (r, info) = play(&me, &opp, seed, side, thr, None, None, None);
+            let (r, info) = play(&me, &opp, seed, side, thr, None, None, v3core::cfg::var("V3_GAME_CAP").ok().and_then(|x| x.parse().ok()));
             {
                 let mut tot = pace_tot.lock().unwrap();
                 for m in 0..4 { for k in 0..6 { tot[m][k] += info.pace[m][k]; } }
