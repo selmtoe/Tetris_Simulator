@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 v3core = { path = "../core" }
 pcfind = { path = "../ds-pcfind" }
+stall-algo = { path = "../ds-stall-algo" }
 ccbridge = { path = "../ccbridge", optional = true }
 
 [features]

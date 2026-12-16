@@ -66,6 +66,7 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
 
 pub mod cands;
 pub mod pc;
+pub mod wait;
 
 pub mod rec {
     use std::sync::{Arc, Mutex};
@@ -1599,6 +1600,7 @@ pub mod switch {
         fn choose_impl(&mut self, v: &View, precomputed_ofc: Option<f32>, spec: Option<NormalSpec>) -> Option<Move> {
             let pm = self.mode;
             let r = self.choose_impl_mode(v, precomputed_ofc, spec, false);
+            let r = if self.surv_off { r } else { crate::wait::apply_debug_wait(v.me, r) };
             // V3_STARTLOG: one line per mode change (stack start, fire, REN end) with the state at that decision
             if self.mode != pm && !self.quiet && v3core::cfg::var("V3_STARTLOG").is_ok() {
                 let (me, op) = (v.me, v.opp);
