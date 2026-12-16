@@ -925,6 +925,11 @@ pub mod switch {
                 let top = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
                 let end_t = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
                 let mut sw = self.fork(); sw.clear_bg(); sw.surv_left = stack_first as i32; sw.surv_off = true;
+                // V3_SURV_ME_NODES: our side's node budget inside the fork (normal, stacker, REN executor); default = ours
+                if let Some(n) = v3core::cfg::var("V3_SURV_ME_NODES").ok().and_then(|x| x.parse::<usize>().ok()) {
+                    sw.stack.nodes = n; sw.renner.nodes = n;
+                    if let Some(c) = sw.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) { c.nodes = n; c.keep = None; }
+                }
                 let mut bots: [Box<dyn Bot>; 2] = [
                     Box::new(Me { trace: v3core::cfg::var("V3_SURV_TRACE").ok().and_then(|x| x.parse::<u32>().ok()) == Some(v.now), sw, started: false, ended: false, top: top.clone(), end_t: end_t.clone() }),
                     Box::new(ob.clone()),
