@@ -297,9 +297,9 @@ fn stepped_stack_no_bg_is_bit_identical() {
     let h_step = fnv(&step_hashes);
     println!("stepped Stack moves: {stack_moves}/{}; hash ref=0x{:08x} stepped=0x{:08x}", cases.len(), h_ref, h_step);
     assert_eq!(h_ref, h_step, "stepped Stack path changed the corpus moves");
-    // 0x101a2e97 since the opponent forecast works in the worker (snapshot timing, 2026-12-17; was 0x028cddeb
+    // 0x96be535c since the T-slot fix (cceval keeps the solid stand-in rows, adopted 2026-12-17); 0x101a2e97 before (snapshot timing; was 0x028cddeb
     // while the browser forecast was empty after 8 s)
-    assert_eq!(h_ref, 0x101a2e97, "corpus moves_hash regressed");
+    assert_eq!(h_ref, 0x96be535c, "corpus moves_hash regressed");
 }
 
 // ---------------------------------------------------------------------------
