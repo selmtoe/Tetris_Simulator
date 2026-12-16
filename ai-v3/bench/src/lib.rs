@@ -1567,7 +1567,18 @@ pub mod switch {
         }
 
         fn choose_impl(&mut self, v: &View, precomputed_ofc: Option<f32>, spec: Option<NormalSpec>) -> Option<Move> {
-            self.choose_impl_mode(v, precomputed_ofc, spec, false)
+            let pm = self.mode;
+            let r = self.choose_impl_mode(v, precomputed_ofc, spec, false);
+            // V3_STARTLOG: one line per mode change (stack start, fire, REN end) with the state at that decision
+            if self.mode != pm && v3core::cfg::var("V3_STARTLOG").is_ok() {
+                let (me, op) = (v.me, v.opp);
+                let h = me.board.heights();
+                let holes: i32 = (0..10).map(|x| (0..h[x]).filter(|&y| !me.board.occupied(x as i32, y as i32)).count() as i32).sum();
+                eprintln!("MODE g{} t{} n{} {:?}->{:?} well {} fuel {} h {:?} holes {} inc {} pend {} ren {} | oh {} oinc {} oren {} oatk20 {} | atk {} oatk {}",
+                    self.gseed, v.now, self.n, pm, self.mode, self.stack.w.st_well, self.fuel0, h, holes, me.total_incoming(), me.pending, me.ren,
+                    op.board.height_max(), op.total_incoming(), op.ren, op.attack_total - self.oatt.first().map_or(op.attack_total, |l| l.1), me.attack_total, op.attack_total);
+            }
+            r
         }
 
         fn choose_impl_mode(&mut self, v: &View, precomputed_ofc: Option<f32>, mut spec: Option<NormalSpec>, timed: bool) -> Option<Move> {
