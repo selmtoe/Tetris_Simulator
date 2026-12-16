@@ -577,6 +577,8 @@ pub struct V3Bot {
     /// Started-but-not-finished stepped Stack decision (`v3_stack_step_begin`). Same rule: the
     /// game state is only committed by `v3_stack_step_finish`.
     pending_stack: Option<PendingStackStep>,
+    /// The state and move of the last decision (`v3_wait_route` delays it).
+    last_choice: Option<(v3core::game::PlayerState, Move)>,
 }
 
 struct PendingSpec {
@@ -738,6 +740,7 @@ impl V3Bot {
             decisions: 0,
             pending: None,
             pending_stack: None,
+            last_choice: None,
         }
     }
 
@@ -767,6 +770,7 @@ impl V3Bot {
             now,
         })?;
         self.last_nodes = self.nodes;
+        self.last_choice = Some((me.clone(), mv));
         Some(to_sim(&mv, (mv.inputs as u32).max(1)))
     }
 
@@ -1114,6 +1118,7 @@ pub unsafe extern "C" fn v3_spec_finish(
     let ofc = if has_ofc != 0 { Some(ofc) } else { None };
     match bot.bot.choose_with_ofc(&view, ofc, Some(p.spec)) {
         Some(m) => {
+            bot.last_choice = Some((me.clone(), m));
             bot.last_nodes = bot.nodes;
             let sim = to_sim(&m, (m.inputs as u32).max(1));
             fill_move(out, &sim, bot.last_nodes);
@@ -1212,6 +1217,7 @@ pub unsafe extern "C" fn v3_spec_finish_now(
     let ofc = if has_ofc != 0 { Some(ofc) } else { None };
     match bot.bot.choose_with_ofc_now(&view, ofc, Some(p.spec)) {
         Some(m) => {
+            bot.last_choice = Some((me.clone(), m));
             // the retained tree is the search that just ran; when the trigger switched straight
             // into Stack (running a full `stack.choose`), report `bot.nodes`; otherwise report the
             // node count observed before the finish
@@ -1370,6 +1376,7 @@ pub unsafe extern "C" fn v3_stack_step_finish(
     bot.last_nodes = searched;
     match m {
         Some(m) => {
+            bot.last_choice = Some((me.clone(), m));
             if finish_to_target == 0 {
                 bot.post_timed_decision(&view, &m);
             }
@@ -1529,3 +1536,23 @@ mod history_tests {
     }
 }
 
+
+/// The last decision's move delayed to its latest lock (Extended Placement Lock Down, `bench::wait`).
+/// Writes `out[0]` = lock time in ms from the moment the piece is controllable, then one word per input:
+/// `at_ms << 3 | action` (0 L, 1 R, 2 CW, 3 CCW, 4 SOFT1, 5 HOLD, 6 HARD). Returns the number of inputs, or -1
+/// when there is no decision or no longer route, -2 when `cap` is too small.
+#[no_mangle]
+pub unsafe extern "C" fn v3_wait_route(bot: *mut V3Bot, out: *mut u32, cap: u32) -> i32 {
+    if bot.is_null() || out.is_null() { return -1; }
+    let Some((me, m)) = (*bot).last_choice.as_ref() else { return -1 };
+    let Some((_, r)) = bench::wait::wait_max(me, m, &stall_algo::StallRules::default()) else { return -1 };
+    if r.steps.len() + 1 > cap as usize { return -2; }
+    let o = slice::from_raw_parts_mut(out, cap as usize);
+    o[0] = r.lock_at_ms;
+    for (i, st) in r.steps.iter().enumerate() {
+        use stall_algo::Action::*;
+        let a = match st.action { L => 0, R => 1, CW => 2, CCW => 3, SOFT1 => 4, HOLD => 5, HARD => 6 };
+        o[1 + i] = st.at_ms << 3 | a;
+    }
+    r.steps.len() as i32
+}

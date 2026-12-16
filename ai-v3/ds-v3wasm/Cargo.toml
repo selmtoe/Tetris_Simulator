@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 # model support from proposed.patch are applied there). vendor/ is the old snapshot and is no longer used.
 v3core = { path = "../core" }
 bench = { path = "../bench", default-features = false }
+stall-algo = { path = "../ds-stall-algo" }
 
 # Own empty workspace: this crate must not join ../Cargo.toml.
 [workspace]
