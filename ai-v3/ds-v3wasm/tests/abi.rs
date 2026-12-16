@@ -44,6 +44,9 @@ fn snap_player(p: &PlayerState) -> SnapPlayer {
         pieces: p.pieces,
         avg_piece_ms: avg_ms(p),
         gmask: p.gmask,
+        ready_at: p.ready_at,
+        last_lock: p.last_lock,
+        packets: std::iter::once((p.pending, 0)).filter(|g| g.0 > 0).chain(p.incoming.iter().map(|g| (g.lines, g.confirm_at))).collect(),
     }
 }
 

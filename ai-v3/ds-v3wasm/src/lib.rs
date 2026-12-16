@@ -277,7 +277,8 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
 // ---------------------------------------------------------------------------
 
 pub const SNAP_MAGIC: [u8; 4] = *b"V3S1";
-pub const SNAP_VERSION: u32 = 1;
+/// 2: per player also ready_at / last_lock (game ms, u32::MAX = unknown) and the garbage packets (lines, confirm ms)
+pub const SNAP_VERSION: u32 = 2;
 pub const ABI_VERSION: u32 = 1;
 
 /// One player as the worker knows it. `rows` use the v3core convention (`rows[0]` = bottom row,
@@ -297,6 +298,13 @@ pub struct SnapPlayer {
     pub avg_piece_ms: u32,
     /// garbage rows (bit y = row y bottom-up), from bit 15 of each wire row
     pub gmask: u64,
+    /// game ms the player can act next (its piece spawned / its clear delay ends); u32::MAX = unknown (v1 wire)
+    pub ready_at: u32,
+    /// game ms of its last lock; u32::MAX = unknown
+    pub last_lock: u32,
+    /// garbage on its way to this player: (lines, game ms it confirms); confirm <= now = already pending.
+    /// Empty = only the `incoming` total is known (all of it treated as pending).
+    pub packets: Vec<(u32, u32)>,
 }
 
 impl Default for SnapPlayer {
@@ -313,6 +321,9 @@ impl Default for SnapPlayer {
             pieces: 0,
             avg_piece_ms: 0,
             gmask: 0,
+            ready_at: u32::MAX,
+            last_lock: u32::MAX,
+            packets: Vec::new(),
         }
     }
 }
@@ -368,7 +379,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn read_player(r: &mut Reader<'_>) -> Option<SnapPlayer> {
+fn read_player(r: &mut Reader<'_>, version: u32) -> Option<SnapPlayer> {
     let mut rows = [0u16; 40];
     let (mut gmask, mut y_i) = (0u64, 0u32);
     for y in rows.iter_mut() {
@@ -395,6 +406,17 @@ fn read_player(r: &mut Reader<'_>) -> Option<SnapPlayer> {
     let incoming = r.u32()?;
     let pieces = r.u32()?;
     let avg_piece_ms = r.u32()?;
+    let (mut ready_at, mut last_lock, mut packets) = (u32::MAX, u32::MAX, Vec::new());
+    if version >= 2 {
+        ready_at = r.u32()?;
+        last_lock = r.u32()?;
+        let n = r.u8()? as usize;
+        for _ in 0..n {
+            let lines = r.u16()? as u32;
+            let at = r.u32()?;
+            packets.push((lines, at));
+        }
+    }
     Some(SnapPlayer {
         rows,
         current,
@@ -407,6 +429,9 @@ fn read_player(r: &mut Reader<'_>) -> Option<SnapPlayer> {
         pieces,
         avg_piece_ms,
         gmask,
+        ready_at,
+        last_lock,
+        packets,
     })
 }
 
@@ -416,13 +441,14 @@ pub fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
     if r.take(4)? != SNAP_MAGIC {
         return None;
     }
-    if r.u32()? != SNAP_VERSION {
+    let version = r.u32()?;
+    if version != 1 && version != SNAP_VERSION {
         return None;
     }
     let flags = r.u8()?;
-    let me = read_player(&mut r)?;
+    let me = read_player(&mut r, version)?;
     let opp = if flags & 1 != 0 {
-        Some(read_player(&mut r)?)
+        Some(read_player(&mut r, version)?)
     } else {
         None
     };
@@ -450,6 +476,14 @@ fn write_player(out: &mut Vec<u8>, p: &SnapPlayer) {
     out.extend_from_slice(&p.incoming.to_le_bytes());
     out.extend_from_slice(&p.pieces.to_le_bytes());
     out.extend_from_slice(&p.avg_piece_ms.to_le_bytes());
+    out.extend_from_slice(&p.ready_at.to_le_bytes());
+    out.extend_from_slice(&p.last_lock.to_le_bytes());
+    let n = p.packets.len().min(255);
+    out.push(n as u8);
+    for &(lines, at) in p.packets.iter().take(n) {
+        out.extend_from_slice(&(lines.min(65535) as u16).to_le_bytes());
+        out.extend_from_slice(&at.to_le_bytes());
+    }
 }
 
 /// Encode a snapshot in the wire format (the reference implementation of the JS encoder).
@@ -593,18 +627,29 @@ pub fn initial_seen(p: &SnapPlayer) -> Vec<Piece> {
 /// Build the two `PlayerState`s the bot's `View` needs. Used by the ABI and by the native
 /// same-position test so both feed the engine identical state.
 pub fn view_for(snap: &Snapshot, seen: &[Piece]) -> (PlayerState, PlayerState) {
-    let me = player_state(&snap.me, seen);
+    let me = player_state(&snap.me, seen, snap.now, true);
     let opp = match &snap.opp {
         Some(o) => {
-            let seen = initial_seen(o);
-            player_state(o, &seen)
+            let seen = opp_seen(o);
+            player_state(o, &seen, snap.now, false)
         }
         None => empty_player(),
     };
     (me, opp)
 }
 
-fn player_state(p: &SnapPlayer, seen: &[Piece]) -> PlayerState {
+/// The opponent's history for the 7-bag position: the worker sees only its window, but every drawn piece before
+/// the current one was placed or is in hold, so the window starts at draw index `pieces + hold`. Only the length mod
+/// 7 and the window's own pieces are ever read (the current bag's leftover), so the earlier part is padding.
+pub fn opp_seen(o: &SnapPlayer) -> Vec<Piece> {
+    let w = initial_seen(o);
+    let i0 = o.pieces as usize + o.hold.is_some() as usize;
+    let mut s = vec![Piece::I; i0 % 7];
+    s.extend_from_slice(&w);
+    s
+}
+
+fn player_state(p: &SnapPlayer, seen: &[Piece], now: u32, is_me: bool) -> PlayerState {
     let mut ps = PlayerState::new(0, p.queue.len());
     ps.board = Board { rows: p.rows };
     ps.current = p.current.unwrap_or(Piece::I);
@@ -620,12 +665,26 @@ fn player_state(p: &SnapPlayer, seen: &[Piece]) -> PlayerState {
     // search's hold branch is a no-op (`alt == cur`) and only plain placements are considered.
     // See proposed.patch for the small core change that makes this explicit.
     ps.hold = if p.can_hold { p.hold } else { Some(ps.current) };
-    // The snapshot only carries a number, so treat it as garbage that is already confirmed:
-    // that is the conservative reading (it rises at the next lock).
-    ps.pending = p.incoming;
-    ps.incoming = Vec::new();
+    // garbage: the packets with their confirm times when the simulator sent them (wire v2), else the total as
+    // already confirmed (the conservative reading: it rises at the next lock)
+    if p.packets.is_empty() {
+        ps.pending = p.incoming;
+        ps.incoming = Vec::new();
+    } else {
+        ps.pending = p.packets.iter().filter(|g| g.1 <= now).map(|g| g.0).sum();
+        ps.incoming = p.packets.iter().filter(|g| g.1 > now).map(|g| v3core::game::Incoming { lines: g.0, confirm_at: g.1 }).collect();
+        ps.incoming.sort_by_key(|g| g.confirm_at);
+    }
     ps.pieces = p.pieces;
-    ps.ready_at = 0;
+    // timing: we decide now; the opponent acts at its own ready time (mid-move: when its piece spawned; clearing:
+    // when the delay ends). Unknown (v1 wire): now. Without this the opponent forecast (cut 8 s after the
+    // opponent's ready time) was empty from 8 s into every browser game (adversarial review 2, 2026-12-17).
+    let lc = v3core::rules::rules().line_clear_ms;
+    ps.ready_at = if is_me || p.ready_at == u32::MAX { now } else { p.ready_at };
+    ps.last_lock = if p.last_lock != u32::MAX { p.last_lock } else if p.ren >= 0 { ps.ready_at.saturating_sub(lc) } else { ps.ready_at };
+    // the real current bag (its leftover after the window), not the seed-0 bag `PlayerState::new` drew: the
+    // survival fork plays on from `bag` (hide_future keeps its composition)
+    ps.bag = v3core::game::Bag::from_seen(seen, 0x5EED ^ p.pieces as u64);
     ps.last_pieces_ms = if p.avg_piece_ms > 0 {
         vec![p.avg_piece_ms]
     } else {
@@ -653,8 +712,10 @@ fn advance_history(seen: &mut Vec<Piece>, window: &mut Vec<Piece>, me: &SnapPlay
         let n = window.len().saturating_sub(1);
         if expected.len() == window.len() && expected.len() >= 2 && expected[1..] == window[1..] {
             // HOLD swap: the queue did not move, nothing new was drawn.
-        } else if !window.is_empty() && expected.len() >= n && expected[..n] == window[1..] {
-            seen.extend_from_slice(&expected[n..]);
+        } else if let Some(k) = (1..window.len()).find(|&k| expected.len() >= window.len() - k && expected[..window.len() - k] == window[k..]) {
+            // the window moved by k pieces (k = 2: a hold from the empty slot and a placement in one decision)
+            let _ = n;
+            seen.extend_from_slice(&expected[window.len() - k..]);
         } else {
             *seen = expected.clone();
         }
@@ -1418,6 +1479,53 @@ mod history_tests {
         // unknown history: resynchronise to the window
         advance_history(&mut seen, &mut win, &window('S', "ZJLOT"));
         assert_eq!(chars(&seen), "SZJLOT");
+    }
+
+    #[test]
+    fn hold_from_empty_and_place_in_one_decision() {
+        // the simulator runs "hold (empty slot) + place the next piece" as one AI move: the window moves by 2
+        let mut seen = Vec::new();
+        let mut win = Vec::new();
+        advance_history(&mut seen, &mut win, &window('T', "ILJSZ"));
+        advance_history(&mut seen, &mut win, &window('L', "JSZOI"));
+        assert_eq!(chars(&seen), "TILJSZOI");
+        assert_eq!(seen.len() % 7, 1);
+    }
+
+    #[test]
+    fn opponent_bag_position_from_its_piece_count() {
+        // 9 placed + 1 in hold: the window starts at draw 10 (bag position 3)
+        let mut o = window('J', "SZOTLIJ");
+        o.pieces = 9;
+        o.hold = Some(p('T'));
+        let s = opp_seen(&o);
+        assert_eq!(s.len() % 7, (10 + 8) % 7);
+        // the last (len % 7) entries are the start of the current bag = real window pieces
+        let k = s.len() % 7;
+        assert_eq!(chars(&s[s.len() - k..]), "TLIJ");
+    }
+
+    #[test]
+    fn browser_timing_reaches_the_engine() {
+        let mut snap = Snapshot::default();
+        snap.now = 30_000;
+        snap.me = window('T', "ILJSZ");
+        snap.me.packets = vec![(2, 29_500), (4, 30_400)];
+        let mut o = window('I', "LJSZO");
+        o.ready_at = 30_200; // clearing until 30.2 s
+        o.last_lock = 29_450;
+        o.ren = 0;
+        snap.opp = Some(o);
+        let seen = initial_seen(&snap.me);
+        let (me, opp) = view_for(&snap, &seen);
+        assert_eq!((me.ready_at, me.pending), (30_000, 2));
+        assert_eq!(me.incoming.len(), 1);
+        assert_eq!((me.incoming[0].lines, me.incoming[0].confirm_at), (4, 30_400));
+        assert_eq!((opp.ready_at, opp.last_lock), (30_200, 29_450));
+        // wire v2 round trip
+        let back = decode_snapshot(&encode_snapshot(&snap)).unwrap();
+        assert_eq!(back.me.packets, snap.me.packets);
+        assert_eq!(back.opp.as_ref().unwrap().ready_at, 30_200);
     }
 }
 

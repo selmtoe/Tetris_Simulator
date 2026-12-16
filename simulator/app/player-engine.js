@@ -605,6 +605,7 @@ hold() {
 
     lockPiece() {
         if (!this.player.pieceType) return;
+        this.lastLockAtMs = performance.now();
 
         const measuredPieceMs = performance.now() - this.pieceStartedAtMs;
         if (Number.isFinite(measuredPieceMs) && measuredPieceMs >= 0) {
@@ -1127,6 +1128,27 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         return packets;
     }
 
+    /**
+     * REN AI timing (snapshot wire v2), in ms since the game start: when the player can act next (its piece
+     * spawned / its clear or spawn delay ends), its last lock, and each garbage packet with the time it confirms.
+     */
+    aiTimingSnapshot(player, nowMs) {
+        const rel = t => Math.max(0, Math.floor(t - gameStartTime));
+        let readyAtMs = Math.floor(nowMs);
+        if (player.isClearingLine && Number.isFinite(player.lineClearDelayEndsAtMs)) readyAtMs = rel(player.lineClearDelayEndsAtMs);
+        else if (player.isSpawning && Number.isFinite(player.spawnDelayEndsAtMs)) readyAtMs = rel(player.spawnDelayEndsAtMs);
+        else if (player.player?.pieceType && Number.isFinite(player.pieceStartedAtMs)) readyAtMs = rel(player.pieceStartedAtMs);
+        const packets = player.garbageQueue
+            .filter(packet => packet.lines > 0)
+            .map(packet => ({ lines: packet.lines, confirmMs: rel(packet.receivedTime + gameSettings.garbageGrace) }));
+        if (player.pendingGarbage > 0) packets.unshift({ lines: player.pendingGarbage, confirmMs: 0 });
+        return {
+            readyAtMs,
+            lastLockMs: Number.isFinite(player.lastLockAtMs) ? rel(player.lastLockAtMs) : null,
+            packets
+        };
+    }
+
     aiPhaseSnapshot(player, nowMs) {
         if (player.isClearingLine) {
             const endsMs = Number.isFinite(player.lineClearDelayEndsAtMs)
@@ -1211,6 +1233,8 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
             aiWorkerStartPayload.opponent = this.aiPlayerSnapshot(this.opponent, nowMs);
             aiWorkerStartPayload.opponent.incoming = this.opponent.pendingGarbage
                 + this.opponent.garbageQueue.reduce((sum, packet) => sum + packet.lines, 0);
+            aiWorkerStartPayload.timing = this.aiTimingSnapshot(this, nowMs);
+            aiWorkerStartPayload.opponent.timing = this.aiTimingSnapshot(this.opponent, nowMs);
         }
         if (this.aiWorker) {
             this.aiSearchInitialized = true;

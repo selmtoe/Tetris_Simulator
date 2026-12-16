@@ -28,6 +28,14 @@ pub struct Bag { pub rng: Rng, buf: Vec<Piece>, /// pieces given out before `buf
     pre: Vec<Piece> }
 impl Bag {
     pub fn new(seed: u64) -> Bag { Bag { rng: Rng::new(seed), buf: Vec::new(), pre: Vec::new() } }
+    /// The bag right after the drawn history `seen` (bag-aligned from its start): the current bag's leftover pieces
+    /// (fixed order), then fresh bags from `seed`. For a position known only from what was drawn (the browser).
+    pub fn from_seen(seen: &[Piece], seed: u64) -> Bag {
+        let k = seen.len() % 7;
+        let mut left: Vec<Piece> = if k == 0 { Vec::new() } else { ALL_PIECES.iter().copied().filter(|p| !seen[seen.len() - k..].contains(p)).collect() };
+        left.reverse(); // `next` pops from the end: give them out in ALL_PIECES order
+        Bag { rng: Rng::new(seed), buf: left, pre: Vec::new() }
+    }
     /// Forget the real future: new RNG, and the rest of the current bag (its composition is public) reshuffled.
     pub fn hide_future(&mut self, seed: u64) {
         self.rng = Rng::new(seed);

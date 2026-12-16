@@ -49,6 +49,9 @@ fn player(
         pieces,
         avg_piece_ms: 250,
         gmask: 0,
+        ready_at: u32::MAX,
+        last_lock: u32::MAX,
+        packets: Vec::new(),
     }
 }
 
@@ -91,6 +94,7 @@ pub fn all() -> Vec<Fixture> {
                     pieces: 40,
                     avg_piece_ms: 250,
         gmask: 0,
+        ..SnapPlayer::default()
                 }),
                 now: 5500,
                 seed: 0x2222,
@@ -124,6 +128,7 @@ pub fn all() -> Vec<Fixture> {
                     pieces: 41,
                     avg_piece_ms: 250,
         gmask: 0,
+        ..SnapPlayer::default()
                 }),
                 now: 11800,
                 seed: 0x3333,

@@ -12,7 +12,15 @@
 
 const V3_MOVE_SIZE = 28;
 const V3_SNAPSHOT_MAGIC = [0x56, 0x33, 0x53, 0x31]; // "V3S1"
-const V3_SNAPSHOT_VERSION = 1;
+const V3_SNAPSHOT_VERSION = 2;
+const V3_UNKNOWN_MS = 0xffffffff;
+
+function v3Timing(player) {
+    const t = player && player.timing;
+    const ms = v => (v === null || v === undefined || !Number.isFinite(Number(v))) ? V3_UNKNOWN_MS : (Math.max(0, Math.trunc(Number(v))) >>> 0);
+    const packets = t && Array.isArray(t.packets) ? t.packets.filter(p => p && Number(p.lines) > 0).slice(0, 255) : [];
+    return { readyAt: ms(t && t.readyAtMs), lastLock: ms(t && t.lastLockMs), packets };
+}
 const V3_DEFAULT_SEED = 0x5eed1234;
 
 function v3PieceByte(value) {
@@ -42,7 +50,7 @@ function v3SeedOf(snapshot) {
 
 function v3PlayerSize(player) {
     const queue = Array.isArray(player && player.nextQueue) ? player.nextQueue : [];
-    return 80 + 1 + 1 + Math.min(255, queue.length) + 1 + 1 + 1 + 16;
+    return 80 + 1 + 1 + Math.min(255, queue.length) + 1 + 1 + 1 + 16 + 4 + 4 + 1 + 6 * v3Timing(player).packets.length;
 }
 
 function v3WritePlayer(view, bytes, offset, player) {
@@ -88,6 +96,20 @@ function v3WritePlayer(view, bytes, offset, player) {
     const avg = Number(player && (player.averagePieceMs !== undefined ? player.averagePieceMs : player.avgPieceMs));
     view.setUint32(o, Number.isFinite(avg) && avg > 0 ? Math.trunc(avg) : 0, true);
     o += 4;
+    // wire v2: ready_at, last_lock (game ms, 0xffffffff = unknown), garbage packets (u16 lines, u32 confirm ms)
+    const tm = v3Timing(player);
+    view.setUint32(o, tm.readyAt, true);
+    o += 4;
+    view.setUint32(o, tm.lastLock, true);
+    o += 4;
+    view.setUint8(o, tm.packets.length);
+    o += 1;
+    for (const p of tm.packets) {
+        view.setUint16(o, Math.min(65535, Math.trunc(Number(p.lines))), true);
+        o += 2;
+        view.setUint32(o, Math.max(0, Math.trunc(Number(p.confirmMs) || 0)) >>> 0, true);
+        o += 4;
+    }
     return o;
 }
 
@@ -142,7 +164,7 @@ class V3WasmBridge {
         this.drawsPtr = this.exports.v3_opp_forecast_sample ? this.exports.v3_alloc(4) : 0;
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-18') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-19') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);

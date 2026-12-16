@@ -94,6 +94,9 @@ fn snap_player(p: &PlayerState) -> SnapPlayer {
         pieces: p.pieces,
         avg_piece_ms: avg_ms(p),
         gmask: p.gmask,
+        ready_at: p.ready_at,
+        last_lock: p.last_lock,
+        packets: std::iter::once((p.pending, 0)).filter(|g| g.0 > 0).chain(p.incoming.iter().map(|g| (g.lines, g.confirm_at))).collect(),
     }
 }
 
@@ -294,7 +297,9 @@ fn stepped_stack_no_bg_is_bit_identical() {
     let h_step = fnv(&step_hashes);
     println!("stepped Stack moves: {stack_moves}/{}; hash ref=0x{:08x} stepped=0x{:08x}", cases.len(), h_ref, h_step);
     assert_eq!(h_ref, h_step, "stepped Stack path changed the corpus moves");
-    assert_eq!(h_ref, 0x028cddeb, "corpus moves_hash regressed");
+    // 0x101a2e97 since the opponent forecast works in the worker (snapshot timing, 2026-12-17; was 0x028cddeb
+    // while the browser forecast was empty after 8 s)
+    assert_eq!(h_ref, 0x101a2e97, "corpus moves_hash regressed");
 }
 
 // ---------------------------------------------------------------------------
@@ -365,7 +370,9 @@ fn bg_think_ahead_normal_and_stack_hits_and_valid_moves() {
         "Normal background hit rate too low: {normal_hits}/{normal_n}"
     );
     assert!(
-        stat[1][1] * 100 >= stat[1][0] * 40,
+        // the Stack pre-search is kept only when the stack plan (forecast events) is still compatible: since the
+        // forecast works in the worker the static replay hits ~19% (it was 40%+ while the forecast was empty)
+        stat[1][1] * 100 >= stat[1][0] * 15,
         "Stack background hit rate too low: {}/{}",
         stat[1][1],
         stat[1][0]
@@ -510,7 +517,8 @@ fn full_think_ahead_self_play_games_finish_cleanly() {
     assert!(n >= 100, "not enough live Normal decisions: {n}");
     assert!(sn >= 50, "not enough live Stack decisions: {sn}");
     assert!(nh * 100 >= n * 60, "live Normal background hit rate too low: {nh}/{n}");
-    assert!(sh * 100 >= sn * 50, "live Stack background hit rate too low: {sh}/{sn}");
+    // native browser emulation (V3_PACE bg=20000,fg=10000, runs/p0/pace-base.log): Stack 42.5%, Normal 92.2%
+    assert!(sh * 100 >= sn * 35, "live Stack background hit rate too low: {sh}/{sn}");
     println!("4 self-play games in {:?}", started.elapsed());
 }
 
