@@ -5,8 +5,9 @@
 use crate::board::{Board, Placement};
 use crate::piece::{kicks, Piece, Spin, CELLS};
 
-pub const INPUT_MS: u32 = 50;
-pub const SOFT_ROW_MS: u32 = 50;
+/// Time per input and per soft-drop row (`rules::Rules`).
+#[inline] pub fn input_ms() -> u32 { crate::rules::rules().input_ms }
+#[inline] pub fn soft_row_ms() -> u32 { crate::rules::rules().soft_row_ms }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Move {
@@ -75,7 +76,7 @@ pub fn gen_piece_ref(board: &Board, p: Piece, hold_flag: bool, out: &mut Vec<Mov
         let key = cell_key(p, s.r, x, fy);
         let soft = if s.dropped { (sy - fy).max(0) as u8 } else { 0 };
         let inputs = s.inputs + 1 + hold_in;
-        let time = inputs as u32 * INPUT_MS + soft as u32 * SOFT_ROW_MS;
+        let time = inputs as u32 * input_ms() + soft as u32 * soft_row_ms();
         let mv = Move { pl: Placement { piece: p, rot: s.r, x: x as i8, y: fy as i8, spin }, hold: hold_flag,
                         inputs, soft_rows: soft, time_ms: time };
         if let Some(f) = found.iter().find(|f| f.0 == key && f.1 == spin) {

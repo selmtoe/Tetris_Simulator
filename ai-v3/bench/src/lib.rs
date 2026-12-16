@@ -296,19 +296,19 @@ pub mod switch {
             while s.node_count() < self.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
             let mut sb = root;
             // a clearing lock leaves ready_at stale until its 750 ms delay ends
-            let mut t = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::LINE_CLEAR_MS) } else { o.ready_at };
+            let mut t = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::rules().line_clear_ms) } else { o.ready_at };
             let t_end = t + 8000;
             let mut ev = Vec::new();
             let mut evg = Vec::new();
             for m in s.pv_moves() {
                 let t_lock = t + m.time_ms;
-                if t_lock + 1000 > t_end { break; }
+                if t_lock + v3core::rules::rules().garbage_grace_ms > t_end { break; }
                 let before = sb.inc;
                 let (lines, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
                 let sent = atk.saturating_sub(before - sb.inc);
-                if sent > 0 { ev.push((t_lock + 1000, sent)); }
+                if sent > 0 { ev.push((t_lock + v3core::rules::rules().garbage_grace_ms, sent)); }
                 if atk > 0 { evg.push((t_lock, atk)); }
-                t = t_lock + if lines > 0 { v3core::rules::LINE_CLEAR_MS } else { 0 };
+                t = t_lock + if lines > 0 { v3core::rules::rules().line_clear_ms } else { 0 };
             }
             self.key = Some(key); self.last = ev; self.last_g = evg;
             pick(&self.last)
@@ -368,7 +368,7 @@ pub mod switch {
         ev.sort();
         let mut merged: Vec<(u8, u8)> = Vec::new();
         for (p, l) in ev { match merged.last_mut() { Some(m) if m.0 == p => m.1 = (m.1 as u32 + l).min(40) as u8, _ => merged.push((p, l.min(40) as u8)) } }
-        v3core::ccsearch::StackPlan { ev: merged, clear_slots: (750.0 / slot).round() as u8, well, knee: pw.knee, cap: pw.cap, w_overcap: pw.w_overcap,
+        v3core::ccsearch::StackPlan { ev: merged, clear_slots: (v3core::rules::rules().line_clear_ms as f32 / slot).round() as u8, well, knee: pw.knee, cap: pw.cap, w_overcap: pw.w_overcap,
             hcx_unk: pw.hcx_unk, step_risk: pw.step_risk, fire: true, fire_hcx: pw.fire_hcx, fire_unk: pw.fire_unk, fire_hollow: pw.fire_hollow,
             fire_danger: pw.fire_danger, vuln_slots: (pw.vuln_ms as f32 / slot).round() as u8, min_hf: pw.min_hf }
     }
@@ -408,8 +408,8 @@ pub mod switch {
         let mut left = v.opp.total_incoming();
         let mut opp: Vec<(u8, u32)> = Vec::new();
         for (t, l) in g { let c = l.min(left); left -= c; if l > c { opp.push((ply(t), l - c)); } }
-        v3core::ccsearch::CancelPlan { ev: merge(ev), opp: merge(opp), clear_slots: (750.0 / slot).round() as u8,
-            vuln_slots: ((1000.0 + avg(v.opp)) / slot).round() as u8 }
+        v3core::ccsearch::CancelPlan { ev: merge(ev), opp: merge(opp), clear_slots: (v3core::rules::rules().line_clear_ms as f32 / slot).round() as u8,
+            vuln_slots: ((v3core::rules::rules().garbage_grace_ms as f32 + avg(v.opp)) / slot).round() as u8 }
     }
 
     /// The opponent-forecast search weights (V3_OSIM_SPEC, default `own2` with the tuned theta).
@@ -678,7 +678,7 @@ pub mod switch {
             let samples: usize = v3core::cfg::var("V3_SURV_SAMPLES").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
             let ov = View { me: o, opp: v.me, now: v.now };
             let root = v3core::ccsearch::root_from_view(&ov);
-            let t0 = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::LINE_CLEAR_MS) } else { o.ready_at }.max(v.now);
+            let t0 = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::rules().line_clear_ms) } else { o.ready_at }.max(v.now);
             let seed = (o.pieces as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5u64;
             let mut out = Vec::new();
             for smp in 0..samples {
@@ -707,14 +707,14 @@ pub mod switch {
                     let (lines, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
                     mv.push((m.time_ms, lines, atk.saturating_sub(before - sb.inc)));
                     if dbg { raw.push(atk); }
-                    tt += m.time_ms + if lines > 0 { v3core::rules::LINE_CLEAR_MS } else { 0 };
+                    tt += m.time_ms + if lines > 0 { v3core::rules::rules().line_clear_ms } else { 0 };
                     if tt > until + 2000 { break; }
                 }
                 // speed: the opponent's observed piece times (a clearing move's 750 ms clear delay taken off) against the
                 // mean rule input time of the simulated moves
                 let obs = &o.last_pieces_ms;
                 let scale = if obs.len() >= 3 && !mv.is_empty() {
-                    let ob: f32 = obs.iter().map(|&x| if x >= 800 { x - v3core::rules::LINE_CLEAR_MS } else { x }.max(50)).sum::<u32>() as f32 / obs.len() as f32;
+                    let ob: f32 = obs.iter().map(|&x| if x >= 800 { x - v3core::rules::rules().line_clear_ms } else { x }.max(50)).sum::<u32>() as f32 / obs.len() as f32;
                     let sim: f32 = mv.iter().map(|m| m.0).sum::<u32>().max(1) as f32 / mv.len() as f32;
                     (ob / sim).clamp(0.3, 5.0)
                 } else { 1.0 };
@@ -725,7 +725,7 @@ pub mod switch {
                 for (ti, lines, sent) in mv {
                     let lock = t + (ti as f32 * scale) as u32;
                     ev.push((lock, lines, sent));
-                    t = lock + if lines > 0 { v3core::rules::LINE_CLEAR_MS } else { 0 };
+                    t = lock + if lines > 0 { v3core::rules::rules().line_clear_ms } else { 0 };
                     if lock > until { break; }
                 }
                 out.push(ev);
@@ -748,10 +748,10 @@ pub mod switch {
             let side_spawn: i32 = (3..=6).filter(|&c| c < well || c >= well + 4).map(|c| hs[c as usize] + extra_h).max().unwrap_or(0);
             let level = |k: i32| -> f32 { (side_spawn - k).max(wfloor + 1) as f32 };
             let piece_ms = if me.last_pieces_ms.is_empty() { 250 } else { me.last_pieces_ms.iter().sum::<u32>() / me.last_pieces_ms.len() as u32 };
-            let until = v.now + delay_ms + fuel.max(0) as u32 * (piece_ms + v3core::rules::LINE_CLEAR_MS) + 500;
+            let until = v.now + delay_ms + fuel.max(0) as u32 * (piece_ms + v3core::rules::rules().line_clear_ms) + 500;
             let tl = self.opp_timeline(v, until);
             if v3core::cfg::var("V3_SURV_DBG").is_ok() { eprintln!("SURVTL now {} fuel {} delay {} top {} pend {} inc {:?} opp_ms {:?} tl {:?}", v.now, fuel, delay_ms, me.board.height_max(), me.pending, me.incoming.iter().map(|g| (g.confirm_at, g.lines)).collect::<Vec<_>>(), v.opp.last_pieces_ms, tl); }
-            let grace = v3core::rules::GARBAGE_GRACE_MS;
+            let grace = v3core::rules::rules().garbage_grace_ms;
             // V3_SURV_ASCALE: scale on the simulated opponent's sends (calibration against real games; default 1)
             let ascale: f32 = v3core::cfg::var("V3_SURV_ASCALE").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0);
             let mut worst = i32::MIN;
@@ -785,13 +785,13 @@ pub mod switch {
                 for k in 0..fuel.max(0) {
                     t += piece_ms;
                     opp_upto(t, &mut q, &mut credit, &mut oi);
-                    let mut a = v3core::rules::REN_BONUS[(k as usize).min(13)] as f32;
+                    let mut a = v3core::rules::rules().ren_bonus_at(k as usize) as f32;
                     // our attack cancels garbage already on its way to us (sent before this lock), oldest first; the
                     // rest goes to the opponent's queue
                     for g in q.iter_mut() { if g.0 > t + grace { break; } let c = a.min(g.1); g.1 -= c; a -= c; if a <= 0.0 { break; } }
                     q.retain(|g| g.1 > 0.0);
                     if a > 0.0 { credit.push((t + grace, a)); }
-                    t += v3core::rules::LINE_CLEAR_MS;
+                    t += v3core::rules::rules().line_clear_ms;
                     opp_upto(t, &mut q, &mut credit, &mut oi);
                     risen += rise(&mut q, t);
                     let top = level(k + 1) + risen;
@@ -852,7 +852,7 @@ pub mod switch {
                             for g in me.incoming.iter_mut() { g.confirm_at = g.confirm_at.saturating_sub(lead); }
                         }
                         let mut rise_at = [None, None];
-                        if op.ren >= 0 && op.last_lock + v3core::rules::LINE_CLEAR_MS > op.ready_at { rise_at[1] = Some((op.last_lock + v3core::rules::LINE_CLEAR_MS).max(v.now.saturating_sub(lead))); }
+                        if op.ren >= 0 && op.last_lock + v3core::rules::rules().line_clear_ms > op.ready_at { rise_at[1] = Some((op.last_lock + v3core::rules::rules().line_clear_ms).max(v.now.saturating_sub(lead))); }
                         let mut ob: Box<dyn Bot> = Box::new(o); ob.seed_game(seed ^ 0x33);
                         let mut bots: [Box<dyn Bot>; 2] = [Box::new(MeN { first: Some(m), bot: b, top: 0 }), ob];
                         let mut st = MatchState { ps: [me, op], rng: v3core::game::Rng::new(seed ^ 0x44), planned: [None, None], rise_at, reseed: None };
@@ -930,7 +930,7 @@ pub mod switch {
                     for g in me.incoming.iter_mut() { g.confirm_at = g.confirm_at.saturating_sub(lead); }
                 }
                 let mut rise_at = [None, None];
-                if op.ren >= 0 && op.last_lock + v3core::rules::LINE_CLEAR_MS > op.ready_at { rise_at[1] = Some((op.last_lock + v3core::rules::LINE_CLEAR_MS).max(v.now.saturating_sub(lead))); }
+                if op.ren >= 0 && op.last_lock + v3core::rules::rules().line_clear_ms > op.ready_at { rise_at[1] = Some((op.last_lock + v3core::rules::rules().line_clear_ms).max(v.now.saturating_sub(lead))); }
                 let top = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
                 let end_t = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
                 let mut sw = self.fork(); sw.clear_bg(); sw.surv_left = stack_first as i32; sw.surv_off = true;

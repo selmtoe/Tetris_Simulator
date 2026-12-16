@@ -686,8 +686,9 @@ pub fn reward(w: &StdW, lines: u32, spin: Spin, pc: bool, b2b_continued: bool, r
 /// Rough attack of a clear, for the opponent-pressure term.
 fn attack_hint(lines: u32, spin: Spin, ren_after: i32, pc: bool) -> i32 {
     if lines == 0 { return 0; }
-    if pc { return 10; }
-    let base = match spin { Spin::Full => [0, 2, 4, 6, 6][lines as usize], _ => [0, 0, 1, 2, 4][lines as usize] };
+    let r = crate::rules::rules();
+    if pc { return r.pc_attack as i32; }
+    let base = match spin { Spin::Full => r.attack_tspin[lines as usize], _ => r.attack_plain[lines as usize] } as i32;
     base + COMBO_TABLE[(ren_after.max(0) as usize).min(11)]
 }
 

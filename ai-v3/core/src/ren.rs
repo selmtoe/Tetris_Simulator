@@ -165,7 +165,7 @@ impl RenSearch {
             Some(h) => { if h != cur { opts[1] = (h, 1, Some(cur), true); n = 2; } }
             None => { if seq.len() >= 2 { opts[1] = (seq[1], 2, Some(cur), true); n = 2; } }
         }
-        let ren = ren.min(13); // REN_BONUS saturates at index 13
+        let ren = ren.min(crate::rules::rules().ren_cap() as i32); // the REN bonus saturates here
         for &(p, consumed, nh, used_hold) in &opts[..n] {
             let gi = self.clears_of(board, p);
             for c in self.gens[gi].iter() {

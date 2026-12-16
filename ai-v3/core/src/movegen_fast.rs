@@ -27,7 +27,7 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use crate::board::{Board, Placement, H, W};
-use crate::movegen::{Move, INPUT_MS, SOFT_ROW_MS};
+use crate::movegen::{input_ms, soft_row_ms, Move};
 use crate::piece::{kicks, Piece, Spin, ALL_PIECES, CELLS};
 
 /// Power-of-two state layout: `((y + 2) << 6) | ((x + 2) << 2) | rot`.
@@ -580,7 +580,7 @@ fn emit_move(
         0
     };
     let total_inputs = inputs.wrapping_add(1).wrapping_add(hold_in);
-    let time_ms = total_inputs as u32 * INPUT_MS + soft as u32 * SOFT_ROW_MS;
+    let time_ms = total_inputs as u32 * input_ms() + soft as u32 * soft_row_ms();
     let mv = Move {
         pl: Placement {
             piece: p,

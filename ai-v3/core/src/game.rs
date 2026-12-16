@@ -3,7 +3,7 @@
 use crate::board::Board;
 use crate::movegen::{self, Move};
 use crate::piece::{Piece, ALL_PIECES};
-use crate::rules::{self, ClearInfo, GARBAGE_GRACE_MS, LINE_CLEAR_MS};
+use crate::rules::{self, rules as game_rules, ClearInfo};
 
 #[derive(Clone)]
 pub struct Rng(u64);
@@ -20,6 +20,8 @@ impl Rng {
     pub fn chance(&mut self, p: f64) -> bool { (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64 <= p - 1e-12 && p > 0.0 }
 }
 
+pub mod save;
+
 /// 7-bag piece stream.
 #[derive(Clone)]
 pub struct Bag { pub rng: Rng, buf: Vec<Piece> }
@@ -30,6 +32,16 @@ impl Bag {
         self.rng = Rng::new(seed);
         for i in (1..self.buf.len()).rev() { let j = self.rng.below(i as u32 + 1) as usize; self.buf.swap(i, j); }
     }
+    /// Chance-branch redraw (match `reseed`): the rest of the current bag is reshuffled with `shuffle_seed` and the
+    /// bags after it come from `future_seed`. Players given the same `future_seed` get the same later bags (the
+    /// shuffle of the leftover does not touch that stream).
+    pub fn redraw(&mut self, shuffle_seed: u64, future_seed: u64) {
+        let mut r = Rng::new(shuffle_seed);
+        for i in (1..self.buf.len()).rev() { let j = r.below(i as u32 + 1) as usize; self.buf.swap(i, j); }
+        self.rng = Rng::new(future_seed);
+    }
+    /// Pieces still to come from the current bag (public: a 7-bag's composition is known; the order is not).
+    pub fn left_in_bag(&self) -> &[Piece] { &self.buf }
     pub fn next(&mut self) -> Piece {
         if self.buf.is_empty() {
             let mut b = ALL_PIECES.to_vec();
@@ -71,6 +83,10 @@ pub struct PlayerState {
     pub bag: Bag,
 }
 
+/// Which pieces are still due from the current 7-bag after the visible queue (public information), as a bit set
+/// over `Piece as u8`.
+pub fn bag_left_kinds(p: &PlayerState) -> u8 { p.bag.left_in_bag().iter().fold(0u8, |m, &x| m | 1 << x as u8) }
+
 impl PlayerState {
     pub fn new(seed: u64, preview: usize) -> PlayerState {
         let mut bag = Bag::new(seed);
@@ -100,7 +116,7 @@ impl PlayerState {
         if n == 0 { return; }
         let mut holes = Vec::with_capacity(n as usize);
         let mut h = rng.below(10) as u8;
-        for k in 0..n { if k > 0 && rng.chance(rules::HOLE_CHANGE) { h = rng.below(10) as u8; } holes.push(h); }
+        for k in 0..n { if k > 0 && rng.chance(game_rules().hole_change) { h = rng.below(10) as u8; } holes.push(h); }
         self.received += n;
         self.pending = 0;
         let n64 = (n as u64).min(40);
@@ -116,6 +132,8 @@ impl PlayerState {
 }
 
 /// What a bot sees. Opponent state is fully visible (PPT shows both boards, holds and previews).
+/// Bots must not read `PlayerState::bag` beyond `Bag::left_in_bag` sorted as a set (the order is the real future);
+/// use `bag_left_kinds`.
 pub struct View<'a> { pub me: &'a PlayerState, pub opp: &'a PlayerState, pub now: u32 }
 
 pub trait Bot: Send {
@@ -172,7 +190,7 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
     if lines == 4 { st.tetrises += 1; }
     if lines == 0 && st.prev_ren >= 0 { st.ren_hist[(st.prev_ren as usize).min(15)] += 1; }
     st.prev_ren = st.ren;
-    st.last_pieces_ms.push(mv.time_ms + if lines > 0 { LINE_CLEAR_MS } else { 0 });
+    st.last_pieces_ms.push(mv.time_ms + if lines > 0 { game_rules().line_clear_ms } else { 0 });
     if st.last_pieces_ms.len() > 8 { st.last_pieces_ms.remove(0); }
     st.advance_piece();
     (info, t_lock)
@@ -208,7 +226,9 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
                 if pause.map_or(false, |p| t >= p) { return None; }
                 if let Some((rt, rs)) = *reseed {
                     if t >= rt {
-                        for p in ps.iter_mut() { p.bag.rng = Rng::new(rs ^ 0x9E37_79B9); } // same future for both players
+                        // the rest of each current bag reshuffled (it kept its real order before 2026-12-17) and the
+                        // same later bags for both players
+                        for (k, p) in ps.iter_mut().enumerate() { p.bag.redraw(rs ^ 0x51AF_F1E0 ^ k as u64, rs ^ 0x9E37_79B9); }
                         *rng = Rng::new(rs ^ 0x5EED_6A5B);
                         *reseed = None;
                     }
@@ -256,13 +276,13 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
                     if info.attack > 0 { sends[i] = st.cancel(info.attack); st.sent += sends[i]; }
                     planned[i] = None;
                     locked[i] = true;
-                    if info.lines > 0 { rise_at[i] = Some(t_next + LINE_CLEAR_MS); }
+                    if info.lines > 0 { rise_at[i] = Some(t_next + game_rules().line_clear_ms); }
                     else { st.rise(rng); st.ready_at = t_next; }
                 }
             }
         }
         for i in 0..2 {
-            if sends[i] > 0 { ps[1 - i].incoming.push(Incoming { lines: sends[i], confirm_at: t_next + GARBAGE_GRACE_MS }); }
+            if sends[i] > 0 { ps[1 - i].incoming.push(Incoming { lines: sends[i], confirm_at: t_next + game_rules().garbage_grace_ms }); }
         }
         let _ = locked;
         if !ps[0].alive || !ps[1].alive { break; }

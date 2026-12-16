@@ -633,7 +633,7 @@ impl CcSearch {
             let base = moves.len();
             let plain = gc.get(&sb.board, a);
             if plain.iter().all(|m| m.inputs <= 250) {
-                moves.extend(plain.iter().map(|m| Move { hold: true, inputs: m.inputs + 1, time_ms: m.time_ms + crate::movegen::INPUT_MS, ..*m }));
+                moves.extend(plain.iter().map(|m| Move { hold: true, inputs: m.inputs + 1, time_ms: m.time_ms + crate::movegen::input_ms(), ..*m }));
             } else {
                 moves.truncate(base);
                 let ctx = gc.ctx.as_ref().unwrap();

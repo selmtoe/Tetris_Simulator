@@ -66,7 +66,7 @@ pub fn beam_search(root: &Node, seq: &[Piece], w: &Weights, width: usize, depth:
                 let disc = 0.95f32.powi(d as i32);
                 c.acc += disc * reward(w, lines, info.attack, m.pl.spin, c.b2b, c.ren, m.time_ms);
                 c.attack += info.attack;
-                c.time += m.time_ms + if lines > 0 { 750 } else { 0 };
+                c.time += m.time_ms + if lines > 0 { crate::rules::rules().line_clear_ms } else { 0 };
                 if c.first.is_none() { c.first = Some(*m); }
                 let inc = if d == 0 && lines == 0 { incoming } else { incoming.saturating_sub(info.attack) };
                 c.value = c.acc + eval_board(&c.board, w, inc);
