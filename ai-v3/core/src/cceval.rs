@@ -493,6 +493,9 @@ pub fn static_value_cols(w: &StdW, b0: &Board, h0v: &[i32; 10], col0: &[u64; 10]
             // solid stand-in garbage rows (search-time rise) are full already: do not count them as cleared
             let solid = c.rows.iter().take_while(|&&r| r == crate::board::FULL).count() as u32;
             let lines = c.place(Piece::T, r, x, y) - solid;
+            // `place` cleared the stand-in rows too: put them back under the board (the shape terms below would see
+            // a board `solid` rows too low; adversarial review 2 #4)
+            c.shift_up_solid(solid as usize);
             v += w.tslot[(lines as usize).min(3)];
             if lines >= 2 {
                 let hm = c.height_max();
@@ -856,6 +859,9 @@ mod reference {
             // solid stand-in garbage rows (search-time rise) are full already: do not count them as cleared
             let solid = b.rows.iter().take_while(|&&r| r == crate::board::FULL).count() as u32;
             let lines = c.place(Piece::T, r, x, y) - solid;
+            // `place` cleared the stand-in rows too: put them back under the board (the shape terms below would see
+            // a board `solid` rows too low; adversarial review 2 #4)
+            c.shift_up_solid(solid as usize);
             v += w.tslot[(lines as usize).min(3)];
             if lines >= 2 { b = c; h = heights_top(&b, 40); } else { break; }
         }
