@@ -596,6 +596,8 @@ hold() {
             // spawnNewPiece resets the per-piece flag for ordinary spawns,
             // but this replacement was selected by the HOLD action.
             this.holdActionUsed = true;
+            // spawnNewPiece also re-enabled hold for an ordinary spawn: one hold per piece (no swap back)
+            this.canHold = false;
         }
 
         if (window.PCFinder && typeof window.PCFinder.onHold === 'function') {
