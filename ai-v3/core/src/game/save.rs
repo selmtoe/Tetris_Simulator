@@ -159,6 +159,29 @@ mod tests {
     }
 
     #[test]
+    fn timeline_records_every_death() {
+        // many short decisive games: the end time is the death time and the loser's last tick says dead
+        let mut decisive = 0;
+        for seed in 0..40u64 {
+            let mut b: [Box<dyn Bot>; 2] = [Box::new(crate::ccsearch::CcStyleBot::new(300)), Box::new(crate::ccsearch::CcStyleBot::new(60))];
+            let cfg = MatchConfig { seed, time_cap_ms: 60_000, ..Default::default() };
+            let mut s = match_start(&mut b, &cfg);
+            s.tl = Some(Vec::new());
+            let r = match_run(&mut b, &cfg, &mut s, None).unwrap();
+            let tl = s.tl.as_ref().unwrap();
+            assert_eq!(tl.len() as u32, r.time_ms / TICK_MS + 1, "seed {seed}");
+            if let Some(w) = r.winner {
+                decisive += 1;
+                assert!(!s.ps[1 - w].alive);
+                // nothing happens after the end: every lock is at or before time_ms
+                for i in 0..2 { assert!(r.time_ms >= s.ps[i].last_lock, "seed {seed}: end {} < lock {} of side {i}", r.time_ms, s.ps[i].last_lock); }
+                if r.time_ms % TICK_MS == 0 { assert!(!tl.last().unwrap()[1 - w].alive, "seed {seed}"); }
+            }
+        }
+        assert!(decisive > 0);
+    }
+
+    #[test]
     fn reseed_redraws_the_current_bag() {
         // the pieces after the visible queue must differ between two reseeds (they kept their real order before)
         let next_after = |rs: u64| {

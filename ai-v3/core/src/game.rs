@@ -252,6 +252,7 @@ pub fn match_start(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchStat
 /// time >= t; the state and bots can then be cloned and each copy continued (same result as an unbroken run).
 pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchState, pause: Option<u32>) -> Option<MatchResult> {
     let MatchState { ps, rng, planned, rise_at, reseed, tl } = s;
+    let mut t_death: Option<u32> = None;
     loop {
         // plan moves for players who are ready and have nothing planned
         for i in 0..2 {
@@ -277,14 +278,14 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
                 if movegen::spawn(&ps[i].board, ps[i].current).is_none() {
                     if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} spawn blocked t{t} piece {:?}
 {:?}", ps[i].current, ps[i].board); }
-                    ps[i].alive = false; continue;
+                    ps[i].alive = false; t_death.get_or_insert(t); continue;
                 }
                 let (a, b) = if i == 0 { let (x, y) = ps.split_at(1); (&x[0], &y[0]) } else { let (x, y) = ps.split_at(1); (&y[0], &x[0]) };
                 let mv = bots[i].choose(&View { me: a, opp: b, now: t });
                 match mv { Some(m) => planned[i] = Some((t + m.time_ms, m)), None => {
                     if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} no move t{t}
 {:?}", ps[i].board); }
-                    ps[i].alive = false } }
+                    ps[i].alive = false; t_death.get_or_insert(t); } }
             }
         }
         if !ps[0].alive || !ps[1].alive { break; }
@@ -295,7 +296,7 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
             if let Some(t) = rise_at[i] { t_next = t_next.min(t); }
         }
         tick_until(tl, ps, t_next.min(cfg.time_cap_ms), false);
-        if t_next >= cfg.time_cap_ms { break; }
+        if t_next >= cfg.time_cap_ms { t_death.get_or_insert(cfg.time_cap_ms); break; }
         // rises first (end of line-clear delay)
         for i in 0..2 {
             if rise_at[i] == Some(t_next) {
@@ -327,9 +328,12 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
             if sends[i] > 0 { ps[1 - i].incoming.push(Incoming { lines: sends[i], confirm_at: t_next + game_rules().garbage_grace_ms }); }
         }
         let _ = locked;
-        if !ps[0].alive || !ps[1].alive { break; }
+        if !ps[0].alive || !ps[1].alive { t_death.get_or_insert(t_next); break; }
     }
-    let t_end = (0..2).map(|i| planned[i].map(|p| p.0).unwrap_or(ps[i].ready_at)).min().unwrap_or(0);
+    // the match ends at the death (or the time cap). Before 2026-12-17 the end was the earliest next planned lock /
+    // ready time, but a player in its clear delay has a stale ready_at: time_ms went back before the death and the
+    // timeline missed it (adversarial review 2)
+    let t_end = t_death.unwrap_or_else(|| (0..2).map(|i| planned[i].map(|p| p.0).unwrap_or(ps[i].ready_at)).min().unwrap_or(0));
     // the final state at the ticks up to the end (a dead player shows alive = false from its death on)
     tick_until(tl, ps, t_end.min(cfg.time_cap_ms), true);
     let winner = match (ps[0].alive, ps[1].alive) { (true, false) => Some(0), (false, true) => Some(1), _ => None };
