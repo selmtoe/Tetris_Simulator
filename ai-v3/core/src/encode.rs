@@ -28,8 +28,12 @@ pub const GARBAGE_BUCKETS: usize = 5;
 pub const FC10_SECS: usize = 10;
 
 /// One player's block after its board plane and column summary.
+/// The first incoming packets one by one: (lines, ms to confirm / 1000).
+pub const PACKETS: usize = 3;
 pub const SIDE_SCALARS: usize = 7 /* current */ + 8 /* hold, incl. none */ + 5 * 7 /* queue */ + 7 /* bag left */
-    + 1 /* b2b */ + 1 /* ren */ + GARBAGE_BUCKETS + 1 /* piece time */ + 1 /* height max */ + 1 /* hollows */;
+    + 1 /* b2b */ + 1 /* ren */ + GARBAGE_BUCKETS + 2 * PACKETS + 1 /* piece time */ + 1 /* height max */ + 1 /* hollows */
+    + 11 /* hole column of the top garbage row, incl. none */ + 1 /* garbage rows standing */
+    + 1 /* ms until it can lock again (clear delay) */ + 1 /* ms since its last lock */;
 pub const SIDE: usize = PLANE + COLSUM + SIDE_SCALARS;
 
 /// Values the rule tools computed for this position (all optional tools default to zero).
@@ -48,9 +52,11 @@ pub struct Tools {
     pub pc_ok: bool, pub pc_pieces: f32,
     /// current switch mode one-hot (Normal, Stack, Ren) and pieces stacked so far
     pub mode: u8, pub stacked: f32,
+    /// the REN well column of the current / last stack, plus one (0 = none)
+    pub well1: u8,
 }
 
-pub const TOOLS: usize = 2 + 2 * FC10_SECS + 1 + 4 + 2 + 3 + 1;
+pub const TOOLS: usize = 2 + 2 * FC10_SECS + 1 + 4 + 2 + 3 + 1 + 11;
 pub const GLOBAL: usize = 1 /* match time */ + 1 /* speed ratio */;
 pub const STATE: usize = 2 * SIDE + TOOLS + GLOBAL;
 
@@ -94,8 +100,19 @@ fn colsum(b: &Board, out: &mut Vec<f32>) {
 
 fn onehot(i: Option<usize>, n: usize, out: &mut Vec<f32>) { for k in 0..n { out.push(if Some(k) == i { 1.0 } else { 0.0 }); } }
 
+/// Average time per piece without the line-clear delay (so a running REN does not look like slow play).
 fn avg_piece_ms(p: &PlayerState) -> f32 {
-    if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 }
+    if p.last_pieces_ms.is_empty() { return 250.0; }
+    let lc = crate::rules::rules().line_clear_ms;
+    let s: u32 = p.last_pieces_ms.iter().map(|&x| if x >= lc + 50 { x - lc } else { x }.max(50)).sum();
+    s as f32 / p.last_pieces_ms.len() as f32
+}
+
+/// Hole column of the highest risen garbage row still on the board (None = no garbage row).
+fn top_garbage_hole(p: &PlayerState) -> Option<usize> {
+    let y = (0..40).rev().find(|&y| (p.gmask >> y) & 1 == 1)?;
+    let row = p.board.rows[y];
+    (0..COLS).find(|&x| (row >> x) & 1 == 0)
 }
 
 fn side(p: &PlayerState, now: u32, out: &mut Vec<f32>) {
@@ -116,9 +133,21 @@ fn side(p: &PlayerState, now: u32, out: &mut Vec<f32>) {
         g[b] += inc.lines as f32;
     }
     for x in g { out.push(x / 10.0); }
+    let mut inc: Vec<_> = p.incoming.iter().collect();
+    inc.sort_by_key(|g| g.confirm_at);
+    for k in 0..PACKETS {
+        match inc.get(k) {
+            Some(g) => { out.push(g.lines as f32 / 10.0); out.push(g.confirm_at.saturating_sub(now) as f32 / 1000.0); }
+            None => { out.push(0.0); out.push(0.0); }
+        }
+    }
     out.push(avg_piece_ms(p) / 500.0);
     out.push(p.board.height_max() as f32 / 20.0);
     out.push(crate::features::hollows(&p.board) as f32 / 10.0);
+    onehot(Some(top_garbage_hole(p).unwrap_or(10)), 11, out);
+    out.push((p.gmask & ((1u64 << 40) - 1)).count_ones() as f32 / 10.0);
+    out.push(p.ready_at.saturating_sub(now).min(2000) as f32 / 1000.0);
+    out.push(now.saturating_sub(p.last_lock).min(5000) as f32 / 1000.0);
 }
 
 /// The position from `me`'s side. Appends exactly `STATE` values.
@@ -135,8 +164,9 @@ pub fn encode_state(me: &PlayerState, opp: &PlayerState, now: u32, t: &Tools, ou
     out.push(t.pc_ok as u8 as f32); out.push(t.pc_pieces / 10.0);
     onehot(Some(t.mode.min(2) as usize), 3, out);
     out.push(t.stacked / 20.0);
+    onehot(Some(if (1..=10).contains(&t.well1) { t.well1 as usize - 1 } else { 10 }), 11, out);
     out.push(now as f32 / 180_000.0);
-    out.push(avg_piece_ms(opp) / avg_piece_ms(me).max(1.0));
+    out.push((avg_piece_ms(opp) / avg_piece_ms(me).max(1.0)).clamp(0.25, 4.0));
     debug_assert_eq!(out.len() - n0, STATE);
 }
 
@@ -150,7 +180,7 @@ pub fn encode_cand(c: &CandInfo, out: &mut Vec<f32>) {
     out.push(c.attack as f32 / 10.0);
     plane(&c.after, out);
     colsum(&c.after, out);
-    out.push(c.line_len as f32 / 10.0); out.push(c.rose as f32 / 10.0); out.push(c.search_value);
+    out.push(c.line_len as f32 / 10.0); out.push(c.rose as f32 / 10.0); out.push(c.search_value.clamp(-5.0, 5.0));
     out.push(c.after.height_max() as f32 / 20.0);
     out.push(crate::features::hollows(&c.after) as f32 / 10.0);
     debug_assert_eq!(out.len() - n0, CAND);
@@ -169,6 +199,7 @@ mod tests {
         me.pending = 3;
         me.incoming.push(Incoming { lines: 4, confirm_at: 1300 });
         me.incoming.push(Incoming { lines: 2, confirm_at: 1100 });
+        me.gmask = 0b1; // row 0 is a garbage row: hole at x = 1
         let mut v = Vec::new();
         encode_state(&me, &opp, 1000, &Tools::default(), &mut v);
         assert_eq!(v.len(), STATE);
@@ -178,6 +209,13 @@ mod tests {
         // garbage buckets: pending 3, <250 ms 2 (1100), <500 ms 4 (1300)
         let g0 = PLANE + COLSUM + 7 + 8 + 35 + 7 + 2;
         assert_eq!(&v[g0..g0 + GARBAGE_BUCKETS], &[0.3, 0.2, 0.4, 0.0, 0.0]);
+        // packets in confirm order: (2 lines, 0.1 s), (4 lines, 0.3 s)
+        let p0 = g0 + GARBAGE_BUCKETS;
+        assert!((v[p0] - 0.2).abs() < 1e-6 && (v[p0 + 1] - 0.1).abs() < 1e-6 && (v[p0 + 2] - 0.4).abs() < 1e-6);
+        // top garbage hole one-hot at x = 1
+        let h0 = p0 + 2 * PACKETS + 3;
+        assert_eq!(v[h0 + 1], 1.0);
+        assert_eq!(v[h0..h0 + 11].iter().sum::<f32>(), 1.0);
         // determinism
         let mut w = Vec::new();
         encode_state(&me, &opp, 1000, &Tools::default(), &mut w);

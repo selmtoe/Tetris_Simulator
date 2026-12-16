@@ -800,6 +800,9 @@ pub unsafe extern "C" fn v3_set_setting(key: *const u8, key_len: u32, val: *cons
     let v = if val.is_null() || val_len == 0 { "" } else {
         match std::str::from_utf8(slice::from_raw_parts(val, val_len as usize)) { Ok(v) => v, Err(_) => return 0 }
     };
+    // the rule set is fixed for the life of this wasm instance once a bot used it: refuse instead of silently
+    // ignoring a change (the worker then has to be restarted)
+    if k == "V3_RULES" && v3core::rules::rules_in_use() { return 0; }
     v3core::cfg::set(k, if v.is_empty() { None } else { Some(v) });
     1
 }

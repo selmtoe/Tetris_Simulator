@@ -126,6 +126,9 @@ pub fn rules() -> &'static Rules {
     })
 }
 
+/// True once the rule set is fixed (first use or `set_rules`); a later `V3_RULES` setting has no effect.
+pub fn rules_in_use() -> bool { RULES.get().is_some() }
+
 /// Fix the rule set before first use. Panics if a different rule set is already in use.
 pub fn set_rules(r: Rules) {
     if let Err(r) = RULES.set(r) { assert!(rules() == &r, "rules already in use; one rule set per process"); }

@@ -8,7 +8,7 @@ use crate::board::Placement;
 use crate::piece::{Spin, ALL_PIECES};
 
 const MAGIC: &[u8; 4] = b"V3MS";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 struct W(Vec<u8>);
 impl W {
@@ -60,7 +60,7 @@ fn put_player(w: &mut W, p: &PlayerState) {
     w.i32(p.prev_ren); w.i32(p.max_ren); w.u32(p.tspins); w.u32(p.tetrises);
     for &x in p.ren_hist.iter() { w.u32(x); }
     w.u32s(&p.last_pieces_ms); w.pieces(&p.seen); w.u64(p.gmask); w.u32(p.cx_pend); w.u32(p.cx_inc);
-    w.u64(p.bag.rng.0); w.pieces(&p.bag.buf);
+    w.u64(p.bag.rng.0); w.pieces(&p.bag.buf); w.pieces(&p.bag.pre);
 }
 
 fn get_player(r: &mut R) -> Result<PlayerState, String> {
@@ -76,7 +76,7 @@ fn get_player(r: &mut R) -> Result<PlayerState, String> {
     let prev_ren = r.i32()?; let max_ren = r.i32()?; let tspins = r.u32()?; let tetrises = r.u32()?;
     let mut ren_hist = [0u32; 16]; for x in ren_hist.iter_mut() { *x = r.u32()?; }
     let last_pieces_ms = r.u32s()?; let seen = r.pieces()?; let gmask = r.u64()?; let cx_pend = r.u32()?; let cx_inc = r.u32()?;
-    let bag = Bag { rng: Rng(r.u64()?), buf: r.pieces()? };
+    let bag = Bag { rng: Rng(r.u64()?), buf: r.pieces()?, pre: r.pieces()? };
     Ok(PlayerState { board, current, queue, hold, b2b, ren, pending, incoming, ready_at, last_lock, alive, pieces, sent, received,
                      cleared, attack_total, prev_ren, max_ren, tspins, tetrises, ren_hist, last_pieces_ms, seen, gmask, cx_pend, cx_inc, bag })
 }
@@ -169,6 +169,17 @@ mod tests {
             s.ps[0].seen.clone()
         };
         let a = next_after(1); let b = next_after(2);
+        // both players keep one shared sequence after the reseed (also when one is ahead)
+        let both = |rs: u64, t: u32| {
+            let cfg = MatchConfig { seed: 99, time_cap_ms: 30_000, reseed: Some((t, rs)), ..Default::default() };
+            let mut b = bots();
+            let mut s = match_start(&mut b, &cfg);
+            let _ = match_run(&mut b, &cfg, &mut s, None);
+            let n = s.ps[0].seen.len().min(s.ps[1].seen.len());
+            assert!(n > 20);
+            assert_eq!(s.ps[0].seen[..n], s.ps[1].seen[..n], "reseed at {t}");
+        };
+        for t in [0, 2_345, 7_000, 11_111] { both(5, t); }
         let q = MatchConfig::default().preview + 1;
         assert_eq!(a[..q], b[..q]);
         // same 7-bag composition, different order somewhere in the first bags after the visible pieces

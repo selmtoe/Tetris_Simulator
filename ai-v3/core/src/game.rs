@@ -24,9 +24,10 @@ pub mod save;
 
 /// 7-bag piece stream.
 #[derive(Clone)]
-pub struct Bag { pub rng: Rng, buf: Vec<Piece> }
+pub struct Bag { pub rng: Rng, buf: Vec<Piece>, /// pieces given out before `buf` (popped from the end; chance-branch follower)
+    pre: Vec<Piece> }
 impl Bag {
-    pub fn new(seed: u64) -> Bag { Bag { rng: Rng::new(seed), buf: Vec::new() } }
+    pub fn new(seed: u64) -> Bag { Bag { rng: Rng::new(seed), buf: Vec::new(), pre: Vec::new() } }
     /// Forget the real future: new RNG, and the rest of the current bag (its composition is public) reshuffled.
     pub fn hide_future(&mut self, seed: u64) {
         self.rng = Rng::new(seed);
@@ -40,9 +41,8 @@ impl Bag {
         for i in (1..self.buf.len()).rev() { let j = r.below(i as u32 + 1) as usize; self.buf.swap(i, j); }
         self.rng = Rng::new(future_seed);
     }
-    /// Pieces still to come from the current bag (public: a 7-bag's composition is known; the order is not).
-    pub fn left_in_bag(&self) -> &[Piece] { &self.buf }
     pub fn next(&mut self) -> Piece {
+        if let Some(p) = self.pre.pop() { return p; }
         if self.buf.is_empty() {
             let mut b = ALL_PIECES.to_vec();
             for i in (1..7).rev() { let j = self.rng.below(i as u32 + 1) as usize; b.swap(i, j); }
@@ -83,9 +83,13 @@ pub struct PlayerState {
     pub bag: Bag,
 }
 
-/// Which pieces are still due from the current 7-bag after the visible queue (public information), as a bit set
-/// over `Piece as u8`.
-pub fn bag_left_kinds(p: &PlayerState) -> u8 { p.bag.left_in_bag().iter().fold(0u8, |m, &x| m | 1 << x as u8) }
+/// Which pieces are still due from the current 7-bag after the visible queue, as a bit set over `Piece as u8`
+/// (0 = a new bag starts). Derived from the drawn pieces only (public information; the same as the search root's).
+pub fn bag_left_kinds(p: &PlayerState) -> u8 {
+    let k = p.seen.len() % 7;
+    if k == 0 { return 0; }
+    p.seen[p.seen.len() - k..].iter().fold(127u8, |m, &x| m & !(1 << x as u8))
+}
 
 impl PlayerState {
     pub fn new(seed: u64, preview: usize) -> PlayerState {
@@ -132,8 +136,7 @@ impl PlayerState {
 }
 
 /// What a bot sees. Opponent state is fully visible (PPT shows both boards, holds and previews).
-/// Bots must not read `PlayerState::bag` beyond `Bag::left_in_bag` sorted as a set (the order is the real future);
-/// use `bag_left_kinds`.
+/// Bots must not read `PlayerState::bag` (it is the real future); use `bag_left_kinds` / `seen`.
 pub struct View<'a> { pub me: &'a PlayerState, pub opp: &'a PlayerState, pub now: u32 }
 
 pub trait Bot: Send {
@@ -249,9 +252,16 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
                 if pause.map_or(false, |p| t >= p) { return None; }
                 if let Some((rt, rs)) = *reseed {
                     if t >= rt {
-                        // the rest of each current bag reshuffled (it kept its real order before 2026-12-17) and the
-                        // same later bags for both players
-                        for (k, p) in ps.iter_mut().enumerate() { p.bag.redraw(rs ^ 0x51AF_F1E0 ^ k as u64, rs ^ 0x9E37_79B9); }
+                        // Both players draw from ONE piece sequence. The player ahead (more pieces drawn) has its
+                        // undrawn rest of the bag reshuffled and new later bags; the player behind first gets the
+                        // pieces the leader has already drawn (fixed, public), then exactly the leader's new stream.
+                        // (Before 2026-12-17 the rest of the current bag kept its real order.)
+                        let lead = if ps[0].seen.len() >= ps[1].seen.len() { 0 } else { 1 };
+                        ps[lead].bag.redraw(rs ^ 0x51AF_F1E0, rs ^ 0x9E37_79B9);
+                        let (pl, pf) = (ps[lead].seen.len(), ps[1 - lead].seen.len());
+                        let mut b = ps[lead].bag.clone();
+                        b.pre = ps[lead].seen[pf..pl].iter().rev().copied().collect();
+                        ps[1 - lead].bag = b;
                         *rng = Rng::new(rs ^ 0x5EED_6A5B);
                         *reseed = None;
                     }

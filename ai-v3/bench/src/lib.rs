@@ -191,7 +191,8 @@ pub mod switch {
     /// Replaces the switch's rule answers at its mode decisions (learned chooser, forced alternatives for training).
     /// Without a chooser (`Switch::chooser = None`) the switch plays exactly as before.
     pub trait ModeChooser: Send {
-        /// `n` = the switch's decision counter; `rule` = what the rules decided.
+        /// `n` = this decision's index (0-based: the switch's decision counter before this decision, the same
+        /// numbering as `Switch::force` / `abort_at`); `rule` = what the rules decided.
         fn choose_mode(&mut self, v: &View, at: ModeAt, n: u32, rule: Mode) -> Mode;
         fn box_clone(&self) -> Box<dyn ModeChooser>;
     }
@@ -1973,16 +1974,27 @@ pub mod switch {
                     }
                 }
             let rule = self.mode;
-            self.mode_override(v, ModeAt::StackStep, rule, p)
+            let r = self.mode_override(v, ModeAt::StackStep, rule, p);
+            // never keep stacking without a stacking move (the rule fired because the stack search had none)
+            if r == Mode::Stack && m.is_none() { self.mode = rule; return rule; }
+            r
         }
 
         /// Ask the mode chooser (if any) about a decision whose rule answer is `rule` (already applied to `self.mode`);
         /// an override sets the mode and the bookkeeping the rule path would have done for it. Returns the final mode.
+        /// Called after `self.n` was counted for this decision, so the decision index is `self.n - 1`. The stack-piece
+        /// counters follow the final answer: a stacking piece counts only when the decision stays Stack (the rule's
+        /// abort / fire already took it back; V3_STRICT's stops do not count it either way).
         fn mode_override(&mut self, v: &View, at: ModeAt, rule: Mode, p: &v3core::features::Plan) -> Mode {
             let Some(c) = self.chooser.as_mut() else { return rule };
-            let pick = c.choose_mode(v, at, self.n, rule);
+            let pick = c.choose_mode(v, at, self.n.saturating_sub(1), rule);
             if pick == rule { return rule; }
             self.mode = pick;
+            {
+                let mut i = self.info.lock().unwrap();
+                if rule == Mode::Stack { i.stack_pieces = i.stack_pieces.saturating_sub(1); self.sp = self.sp.saturating_sub(1); }
+                if pick == Mode::Stack { i.stack_pieces += 1; self.sp += 1; }
+            }
             match pick {
                 Mode::Normal => { self.last_end = self.n.max(1); }
                 Mode::Ren => { let mut i = self.info.lock().unwrap(); i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 14; }

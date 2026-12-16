@@ -1353,8 +1353,10 @@ impl CcSearch {
         Some(sb.board)
     }
 
-    /// Like `pv_board`, with the CancelPlan rise (garbage due within the line rises into the board as solid rows)
-    /// when `cp` is given. Returns (board at the end of the line, pieces in the line, rows risen).
+    /// Like `pv_board`, plus the garbage of `cp` that falls due within the line: the line is replayed exactly as the
+    /// tree searched it (no rise in between, so every move still fits), then the scheduled lines due by the line's
+    /// last slot, less the line's attack (cancelled earliest first), rise at the END as solid rows (hole column
+    /// unknown). Returns (board, pieces in the line, rows risen).
     pub fn pv_line(&self, mv: &Move, cp: Option<&CancelPlan>) -> Option<(Board, u8, u8)> {
         let k0 = self.nodes[0].kids;
         if k0 == NONE { return None; }
@@ -1362,8 +1364,8 @@ impl CcSearch {
         let e = self.edge_pool[r0.start as usize..r0.start as usize + r0.len as usize]
             .iter().find(|e| e.mv == *mv && self.edge_val(e).is_some())?;
         let mut sb = S::from_sb(&self.root);
-        let mut rose = 0u32;
-        let mut step = |sb: &mut S, m: &Move| match cp { Some(c) => { rose += advance_c(sb, m, c, true).4 as u32; } None => { advance_p(sb, m, None); } };
+        let (mut atk, mut clears) = (0u32, 0u32);
+        let mut step = |sb: &mut S, m: &Move| { let r = advance_p(sb, m, None); atk += r.1; if r.0 > 0 { clears += 1; } };
         step(&mut sb, &e.mv);
         let mut len = 1u8;
         let mut node = e.child;
@@ -1377,7 +1379,15 @@ impl CcSearch {
             len = len.saturating_add(1);
             node = b.child;
         }
-        Some((sb.board, len, rose.min(255) as u8))
+        let mut board = sb.board;
+        let mut rose = 0u32;
+        if let Some(c) = cp {
+            let slots = len as u32 + clears * c.clear_slots as u32;
+            let due: u32 = c.ev.iter().filter(|e| e.0 as u32 <= slots).map(|e| e.1 as u32).sum();
+            rose = due.saturating_sub(atk);
+            board.shift_up_solid(rose as usize);
+        }
+        Some((board, len, rose.min(255) as u8))
     }
 }
 
