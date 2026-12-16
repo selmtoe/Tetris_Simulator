@@ -135,8 +135,11 @@ pub mod switch {
         let mut s = CcStyleBot::new(base.nodes);
         s.w = base.w.clone();
         s.w.st_hf = k; s.w.st_intrude = -k; s.w.st_seed3 = k;
-        for i in 1..5 { s.w.clear[i] -= 3 * k; }
-        s.w.tspin = [0, s.w.tspin[1] - 3 * k, s.w.tspin[2] - 3 * k, s.w.tspin[3] - 3 * k];
+        // V3_STACK_CLEARPEN (x10, default 30 = 3.0): the per-clear penalty in units of k (fuel first, no clearing)
+        let cp = v3core::cfg::var("V3_STACK_CLEARPEN").ok().and_then(|x| x.parse::<i32>().ok()).unwrap_or(30);
+        let pen = cp * k / 10;
+        for i in 1..5 { s.w.clear[i] -= pen; }
+        s.w.tspin = [0, s.w.tspin[1] - pen, s.w.tspin[2] - pen, s.w.tspin[3] - pen];
         s.w.combo_garbage = 0; s.w.st_floor = true; s.w.tall_ok = true; s.w.valley = 0; s.w.wcol = 0;
         let e = |k: &str, d: i32| v3core::cfg::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
         s.w.st_holecol = -e("V3_HOLECOL", k / 2);          // per cell above the fuel top over a buried hole
