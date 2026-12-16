@@ -1354,6 +1354,13 @@ pub mod switch {
                 let dead = me.board.height_max() as i32 - p.ftop;
                 if dead > dk { return None; }
             }
+            // V3_SURV=2 (the same check as `choose_impl_mode`): when the survival fork says fire now, leave the
+            // stepped path; the blocking path then runs the same (deterministic) fork and starts the REN
+            if self.surv_left < 0 && !self.surv_off && p.hf >= 1 && v3core::cfg::var("V3_SURV").map_or(false, |x| x == "2") {
+                let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+                let next = self.surv_fork(v, v3core::cfg::var("V3_SURV_FIRST").ok().and_then(|x| x.parse().ok()).unwrap_or(1));
+                if next > cap { return None; }
+            }
             if let Some(ab) = v3core::cfg::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
                 if self.sp >= 2 && self.sp % 2 == 0 {
                     let k: f32 = v3core::cfg::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
