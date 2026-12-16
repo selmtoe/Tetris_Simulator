@@ -34,7 +34,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-17');
+importScripts('./ren-ai-wasm.js?v=ren-ai-18');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -143,7 +143,7 @@ function yieldNow(fn) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-17';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-18';
         const make = () => {
             const worker = new Worker('./ren-ai-subworker.js' + qs);
             return { worker, ready: false, busy: false, dead: false };
@@ -743,10 +743,24 @@ async function postAnalysis(data) {
     }
 }
 
+// A Rust panic traps the wasm instance (RuntimeError: unreachable) and leaves its memory unusable: every later
+// call fails (memory access out of bounds). Load a fresh instance; the next analyze builds a new bot.
+let recovering = null;
+function recoverWasm() {
+    if (recovering) return recovering;
+    stopBackground();
+    active = null;
+    bot = 0; botNodes = 0; botSeed = 0; botClearPen = null;
+    recovering = V3WasmBridge.load().then(value => { bridge = value; recovering = null; return value; },
+        error => { recovering = null; throw error; });
+    return recovering;
+}
+
 function handle(data) {
     if (data.type === 'analyze') {
         postAnalysis(data).catch(error => {
             self.postMessage({ type: 'error', message: String((error && error.stack) || error) });
+            if (error instanceof WebAssembly.RuntimeError) recoverWasm().catch(() => {});
         });
     } else if (data.type === 'commit') {
         // IMPORTANT: `commit` does NOT stop the thinking ahead. The simulator commits the move and
@@ -793,7 +807,7 @@ function handle(data) {
 }
 
 self.onmessage = event => {
-    ready.then(() => handle(event.data || {})).catch(error => {
+    ready.then(() => recovering || null).then(() => handle(event.data || {})).catch(error => {
         self.postMessage({ type: 'error', message: String(error && error.stack || error) });
     });
 };

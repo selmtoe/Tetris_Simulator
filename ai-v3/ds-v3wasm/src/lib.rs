@@ -107,6 +107,8 @@ pub fn install_settings() {
         // the predictor and the opponent forecast's tuned theta travel inline (no file system)
         v3core::cfg::set("V3_PRED", Some(&format!("inline:{PRED_TXT}")));
         v3core::cfg::set("V3_OSIM_SPEC", Some(&format!("2#theta={}", THETA_JSON.trim())));
+        // the V3_SURV=2 fork's opponent (its default spec names a theta FILE: a panic in wasm, 2026-12-17)
+        v3core::cfg::set("V3_SURV_SPEC", Some(&format!("2#theta={};pc=0", THETA_JSON.trim())));
         v3core::cfg::set("V3_FC_THETA", Some(THETA_JSON.trim()));
         v3core::cfg::set("V3_ABORT", Some(&format!("inline:{ABORT_TXT}")));
     });
