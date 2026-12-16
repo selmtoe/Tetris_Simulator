@@ -1,0 +1,191 @@
+//! Net inputs for the AlphaZero-style chooser (AZ-PREP-TASKS P3-1, AZ-DESIGN.md).
+//!
+//! Two parts, so the net can compute the position once and every candidate cheaply:
+//! - `encode_state`: both players (board planes, column summary, pieces, B2B/REN, garbage by time to confirm, speed),
+//!   the match clock and the values the rule tools computed (`Tools`). Same layout for "me" and "opponent" blocks.
+//! - `encode_cand`: one candidate (mode, the move's time / lines / attack, the board after the visible queue is placed,
+//!   forecast rise included, as planes + column summary).
+//!
+//! The layout is versioned (`ENCODE_VERSION`); the net's weight file stores the version and the sizes and refuses to
+//! load on a mismatch. Fields of later tools (perfect-clear finder, 10 s forecast) exist from v1 on and are zero until
+//! those tools run, so adding them does not change the layout.
+use crate::board::Board;
+use crate::game::{bag_left_kinds, PlayerState};
+use crate::piece::Piece;
+
+pub const ENCODE_VERSION: u32 = 1;
+
+/// Board rows given to the net (rows above are empty in any live position; the spawn zone is row 20..21).
+pub const ROWS: usize = 24;
+pub const COLS: usize = 10;
+pub const PLANE: usize = ROWS * COLS;
+/// Column summary per column: height, holes under the top, depth below both neighbours (well depth).
+pub const COL_FEATS: usize = 3;
+pub const COLSUM: usize = COLS * COL_FEATS;
+/// Garbage buckets by time until it confirms: confirmed (pending), <250 ms, <500 ms, <1000 ms, later.
+pub const GARBAGE_BUCKETS: usize = 5;
+/// Seconds of the coarse attack forecast (V1 tool; zero until it runs): mean and top-10 % per second.
+pub const FC10_SECS: usize = 10;
+
+/// One player's block after its board plane and column summary.
+pub const SIDE_SCALARS: usize = 7 /* current */ + 8 /* hold, incl. none */ + 5 * 7 /* queue */ + 7 /* bag left */
+    + 1 /* b2b */ + 1 /* ren */ + GARBAGE_BUCKETS + 1 /* piece time */ + 1 /* height max */ + 1 /* hollows */;
+pub const SIDE: usize = PLANE + COLSUM + SIDE_SCALARS;
+
+/// Values the rule tools computed for this position (all optional tools default to zero).
+#[derive(Clone, Debug, Default)]
+pub struct Tools {
+    /// precise forecast: lines the opponent is expected to land on us within 2.5 s (after cancels), and how many
+    /// of them confirm before our next lock could cancel them
+    pub fc_lines: f32, pub fc_early: f32,
+    /// coarse 10 s forecast (V1): per second, mean and top-10 % of the opponent's sent lines
+    pub fc10_mean: [f32; FC10_SECS], pub fc10_top: [f32; FC10_SECS],
+    /// opponent's largest immediate REN burst (lines it could send at once from its board)
+    pub opp_burst: f32,
+    /// max-REN tool, both sides: REN length reachable with the visible pieces, and its expectation over the bag
+    pub ren_vis: [f32; 2], pub ren_exp: [f32; 2],
+    /// perfect-clear finder (V1): a PC finishing before the forecast garbage lands exists, and its pieces needed
+    pub pc_ok: bool, pub pc_pieces: f32,
+    /// current switch mode one-hot (Normal, Stack, Ren) and pieces stacked so far
+    pub mode: u8, pub stacked: f32,
+}
+
+pub const TOOLS: usize = 2 + 2 * FC10_SECS + 1 + 4 + 2 + 3 + 1;
+pub const GLOBAL: usize = 1 /* match time */ + 1 /* speed ratio */;
+pub const STATE: usize = 2 * SIDE + TOOLS + GLOBAL;
+
+/// Candidate modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandMode { Normal = 0, StartStack = 1, Stack = 2, Fire = 3, Ren = 4, Abort = 5 }
+pub const CAND_MODES: usize = 6;
+
+/// What the candidate generator knows about one candidate.
+#[derive(Clone, Debug)]
+pub struct CandInfo {
+    pub mode: CandMode,
+    pub hold: bool,
+    /// time of the move (inputs + soft drop), lines cleared, attack sent (before cancels)
+    pub time_ms: u32, pub lines: u8, pub attack: u32,
+    /// the board after the visible queue is placed by the candidate's line, forecast rise included
+    pub after: Board,
+    /// pieces of that line, and the garbage rows that rose into `after`
+    pub line_len: u8, pub rose: u8,
+    /// the line's search value (rule eval, for the net to use or ignore), scaled to roughly unit range by the caller
+    pub search_value: f32,
+}
+
+pub const CAND: usize = CAND_MODES + 1 /* hold */ + 1 /* time */ + 5 /* lines one-hot */ + 1 /* attack */
+    + PLANE + COLSUM + 3 /* line len, rose, search value */ + 2 /* height max, hollows */;
+
+fn plane(b: &Board, out: &mut Vec<f32>) {
+    for y in 0..ROWS as i32 { for x in 0..COLS as i32 { out.push(if b.occupied(x, y) { 1.0 } else { 0.0 }); } }
+}
+
+fn colsum(b: &Board, out: &mut Vec<f32>) {
+    let h = b.heights();
+    for x in 0..COLS {
+        let holes = (0..h[x]).filter(|&y| !b.occupied(x as i32, y)).count();
+        let l = if x == 0 { 40 } else { h[x - 1] };
+        let r = if x == COLS - 1 { 40 } else { h[x + 1] };
+        let well = (l.min(r) - h[x]).max(0);
+        out.push(h[x] as f32 / 20.0); out.push(holes as f32 / 10.0); out.push(well.min(20) as f32 / 10.0);
+    }
+}
+
+fn onehot(i: Option<usize>, n: usize, out: &mut Vec<f32>) { for k in 0..n { out.push(if Some(k) == i { 1.0 } else { 0.0 }); } }
+
+fn avg_piece_ms(p: &PlayerState) -> f32 {
+    if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 }
+}
+
+fn side(p: &PlayerState, now: u32, out: &mut Vec<f32>) {
+    plane(&p.board, out);
+    colsum(&p.board, out);
+    onehot(Some(p.current as usize), 7, out);
+    onehot(Some(p.hold.map_or(7, |h| h as usize)), 8, out);
+    for i in 0..5 { onehot(p.queue.get(i).map(|&q: &Piece| q as usize), 7, out); }
+    let bag = bag_left_kinds(p);
+    for k in 0..7 { out.push(((bag >> k) & 1) as f32); }
+    out.push(p.b2b as u8 as f32);
+    out.push((p.ren + 1).clamp(0, 20) as f32 / 10.0);
+    let mut g = [0f32; GARBAGE_BUCKETS];
+    g[0] = p.pending as f32;
+    for inc in &p.incoming {
+        let dt = inc.confirm_at.saturating_sub(now);
+        let b = if dt < 250 { 1 } else if dt < 500 { 2 } else if dt < 1000 { 3 } else { 4 };
+        g[b] += inc.lines as f32;
+    }
+    for x in g { out.push(x / 10.0); }
+    out.push(avg_piece_ms(p) / 500.0);
+    out.push(p.board.height_max() as f32 / 20.0);
+    out.push(crate::features::hollows(&p.board) as f32 / 10.0);
+}
+
+/// The position from `me`'s side. Appends exactly `STATE` values.
+pub fn encode_state(me: &PlayerState, opp: &PlayerState, now: u32, t: &Tools, out: &mut Vec<f32>) {
+    let n0 = out.len();
+    side(me, now, out);
+    side(opp, now, out);
+    out.push(t.fc_lines / 10.0); out.push(t.fc_early / 10.0);
+    for x in t.fc10_mean { out.push(x / 10.0); }
+    for x in t.fc10_top { out.push(x / 10.0); }
+    out.push(t.opp_burst / 10.0);
+    for x in t.ren_vis { out.push(x / 10.0); }
+    for x in t.ren_exp { out.push(x / 10.0); }
+    out.push(t.pc_ok as u8 as f32); out.push(t.pc_pieces / 10.0);
+    onehot(Some(t.mode.min(2) as usize), 3, out);
+    out.push(t.stacked / 20.0);
+    out.push(now as f32 / 180_000.0);
+    out.push(avg_piece_ms(opp) / avg_piece_ms(me).max(1.0));
+    debug_assert_eq!(out.len() - n0, STATE);
+}
+
+/// One candidate. Appends exactly `CAND` values.
+pub fn encode_cand(c: &CandInfo, out: &mut Vec<f32>) {
+    let n0 = out.len();
+    onehot(Some(c.mode as usize), CAND_MODES, out);
+    out.push(c.hold as u8 as f32);
+    out.push(c.time_ms as f32 / 1000.0);
+    onehot(Some(c.lines.min(4) as usize), 5, out);
+    out.push(c.attack as f32 / 10.0);
+    plane(&c.after, out);
+    colsum(&c.after, out);
+    out.push(c.line_len as f32 / 10.0); out.push(c.rose as f32 / 10.0); out.push(c.search_value);
+    out.push(c.after.height_max() as f32 / 20.0);
+    out.push(crate::features::hollows(&c.after) as f32 / 10.0);
+    debug_assert_eq!(out.len() - n0, CAND);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::Incoming;
+
+    #[test]
+    fn sizes_and_content() {
+        let mut me = PlayerState::new(5, 5);
+        let opp = PlayerState::new(6, 5);
+        me.board = Board::from_strings(&["....######", "#.########"]);
+        me.pending = 3;
+        me.incoming.push(Incoming { lines: 4, confirm_at: 1300 });
+        me.incoming.push(Incoming { lines: 2, confirm_at: 1100 });
+        let mut v = Vec::new();
+        encode_state(&me, &opp, 1000, &Tools::default(), &mut v);
+        assert_eq!(v.len(), STATE);
+        // the board plane: row 0 = "#.########" (x = 1 empty), row 1 = "....######"
+        assert_eq!(&v[0..10], &[1., 0., 1., 1., 1., 1., 1., 1., 1., 1.]);
+        assert_eq!(&v[10..20], &[0., 0., 0., 0., 1., 1., 1., 1., 1., 1.]);
+        // garbage buckets: pending 3, <250 ms 2 (1100), <500 ms 4 (1300)
+        let g0 = PLANE + COLSUM + 7 + 8 + 35 + 7 + 2;
+        assert_eq!(&v[g0..g0 + GARBAGE_BUCKETS], &[0.3, 0.2, 0.4, 0.0, 0.0]);
+        // determinism
+        let mut w = Vec::new();
+        encode_state(&me, &opp, 1000, &Tools::default(), &mut w);
+        assert_eq!(v, w);
+        let c = CandInfo { mode: CandMode::Fire, hold: true, time_ms: 300, lines: 1, attack: 2, after: me.board, line_len: 6, rose: 0, search_value: 0.5 };
+        let mut cv = Vec::new();
+        encode_cand(&c, &mut cv);
+        assert_eq!(cv.len(), CAND);
+        assert_eq!(cv[CandMode::Fire as usize], 1.0);
+    }
+}
