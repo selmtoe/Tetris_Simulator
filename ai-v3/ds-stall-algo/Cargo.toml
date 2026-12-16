@@ -1,0 +1,9 @@
+[package]
+name = "stall-algo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+v3core = { path = "../core" }
+
+[workspace]
