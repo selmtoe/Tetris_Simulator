@@ -198,7 +198,30 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
 
 /// Everything a running match holds besides the bots (clone it together with the bots to fork the game).
 #[derive(Clone)]
-pub struct MatchState { pub ps: [PlayerState; 2], pub rng: Rng, pub planned: [Option<(u32, Move)>; 2], pub rise_at: [Option<u32>; 2], pub reseed: Option<(u32, u64)> }
+pub struct MatchState { pub ps: [PlayerState; 2], pub rng: Rng, pub planned: [Option<(u32, Move)>; 2], pub rise_at: [Option<u32>; 2], pub reseed: Option<(u32, u64)>,
+    /// Some = record both players every TICK_MS of match time (training labels, AZ-PREP-TASKS P0-7); None = off
+    pub tl: Option<Vec<[Tick; 2]>> }
+
+/// Timeline period of `MatchState::tl`.
+pub const TICK_MS: u32 = 1000;
+
+/// One player at one timeline tick (the state at that time: events at exactly the tick time are not in it yet).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tick { pub attack: u32, pub sent: u32, pub received: u32, pub max_ren: i32, pub ren: i32, pub incoming: u32, pub height: u8, pub alive: bool }
+
+impl Tick {
+    pub fn of(p: &PlayerState) -> Tick {
+        Tick { attack: p.attack_total, sent: p.sent, received: p.received, max_ren: p.max_ren, ren: p.ren, incoming: p.total_incoming(),
+               height: p.board.height_max() as u8, alive: p.alive }
+    }
+}
+
+/// Push the ticks of all timeline times < `t` (state before the events at `t`).
+fn tick_until(tl: &mut Option<Vec<[Tick; 2]>>, ps: &[PlayerState; 2], t: u32, inclusive: bool) {
+    if let Some(v) = tl.as_mut() {
+        while { let b = v.len() as u32 * TICK_MS; if inclusive { b <= t } else { b < t } } { v.push([Tick::of(&ps[0]), Tick::of(&ps[1])]); }
+    }
+}
 
 pub fn run_match(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchResult {
     let mut st = match_start(bots, cfg);
@@ -211,13 +234,13 @@ pub fn match_start(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchStat
     if let Some(b) = cfg.start { for p in ps.iter_mut() { p.board = b; } }
     let rng = Rng::new(cfg.seed ^ 0xABCDEF);
     for (i, b) in bots.iter_mut().enumerate() { b.reset(); b.seed_game(cfg.seed.wrapping_mul(2654435761).wrapping_add(i as u64 * 7919)); }
-    MatchState { ps, rng, planned: [None, None], rise_at: [None, None], reseed: cfg.reseed }
+    MatchState { ps, rng, planned: [None, None], rise_at: [None, None], reseed: cfg.reseed, tl: None }
 }
 
 /// Plays the match on. With `pause = Some(t)` it stops (returns None) right before any bot is asked for a move at
 /// time >= t; the state and bots can then be cloned and each copy continued (same result as an unbroken run).
 pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchState, pause: Option<u32>) -> Option<MatchResult> {
-    let MatchState { ps, rng, planned, rise_at, reseed } = s;
+    let MatchState { ps, rng, planned, rise_at, reseed, tl } = s;
     loop {
         // plan moves for players who are ready and have nothing planned
         for i in 0..2 {
@@ -253,6 +276,7 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
             if let Some((t, _)) = planned[i] { t_next = t_next.min(t); }
             if let Some(t) = rise_at[i] { t_next = t_next.min(t); }
         }
+        tick_until(tl, ps, t_next.min(cfg.time_cap_ms), false);
         if t_next >= cfg.time_cap_ms { break; }
         // rises first (end of line-clear delay)
         for i in 0..2 {
@@ -288,6 +312,8 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
         if !ps[0].alive || !ps[1].alive { break; }
     }
     let t_end = (0..2).map(|i| planned[i].map(|p| p.0).unwrap_or(ps[i].ready_at)).min().unwrap_or(0);
+    // the final state at the ticks up to the end (a dead player shows alive = false from its death on)
+    tick_until(tl, ps, t_end.min(cfg.time_cap_ms), true);
     let winner = match (ps[0].alive, ps[1].alive) { (true, false) => Some(0), (false, true) => Some(1), _ => None };
     Some(MatchResult { winner, time_ms: t_end.min(cfg.time_cap_ms), pieces: [ps[0].pieces, ps[1].pieces],
                   sent: [ps[0].sent, ps[1].sent], received: [ps[0].received, ps[1].received], attack: [ps[0].attack_total, ps[1].attack_total],

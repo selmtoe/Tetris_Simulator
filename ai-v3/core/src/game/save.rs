@@ -90,6 +90,11 @@ impl MatchState {
         for pl in &self.planned { match pl { Some((t, m)) => { w.u8(1); w.u32(*t); w.mv(m); } None => w.u8(0) } }
         for ra in &self.rise_at { match ra { Some(t) => { w.u8(1); w.u32(*t); } None => w.u8(0) } }
         match self.reseed { Some((t, s)) => { w.u8(1); w.u32(t); w.u64(s); } None => w.u8(0) }
+        match &self.tl {
+            Some(v) => { w.u8(1); w.u32(v.len() as u32); for t in v.iter().flatten() {
+                w.u32(t.attack); w.u32(t.sent); w.u32(t.received); w.i32(t.max_ren); w.i32(t.ren); w.u32(t.incoming); w.u8(t.height); w.u8(t.alive as u8); } }
+            None => w.u8(0),
+        }
         w.0
     }
 
@@ -104,8 +109,18 @@ impl MatchState {
         let mut rise_at = [None, None];
         for p in rise_at.iter_mut() { if r.bool()? { *p = Some(r.u32()?); } }
         let reseed = if r.bool()? { Some((r.u32()?, r.u64()?)) } else { None };
+        let tl = if r.bool()? {
+            let n = r.len()?;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut k = [Tick::default(); 2];
+                for t in k.iter_mut() { *t = Tick { attack: r.u32()?, sent: r.u32()?, received: r.u32()?, max_ren: r.i32()?, ren: r.i32()?, incoming: r.u32()?, height: r.u8()?, alive: r.bool()? }; }
+                v.push(k);
+            }
+            Some(v)
+        } else { None };
         if r.1 != b.len() { return Err(format!("match save: {} trailing bytes", b.len() - r.1)); }
-        Ok(MatchState { ps, rng, planned, rise_at, reseed })
+        Ok(MatchState { ps, rng, planned, rise_at, reseed, tl })
     }
 }
 
@@ -126,6 +141,7 @@ mod tests {
         // paused at 12 s, saved, restored, continued with clones of the bots
         let mut b1 = bots();
         let mut s1 = match_start(&mut b1, &cfg);
+        s1.tl = Some(Vec::new());
         assert!(match_run(&mut b1, &cfg, &mut s1, Some(12_000)).is_none());
         let bytes = s1.to_bytes();
         let mut s2 = MatchState::from_bytes(&bytes).unwrap();
@@ -133,6 +149,13 @@ mod tests {
         let r1 = match_run(&mut b1, &cfg, &mut s2, None).unwrap();
         assert_eq!((r0.winner, r0.time_ms, r0.pieces, r0.sent, r0.attack), (r1.winner, r1.time_ms, r1.pieces, r1.sent, r1.attack));
         assert!(MatchState::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        // the timeline: one tick per second up to the end, consistent with the result
+        let tl = s2.tl.as_ref().unwrap();
+        assert_eq!(tl.len() as u32, r1.time_ms / TICK_MS + 1);
+        let last = tl.last().unwrap();
+        for i in 0..2 { assert!(last[i].attack <= r1.attack[i] && last[i].sent <= r1.sent[i]); }
+        assert!(tl.windows(2).all(|w| (0..2).all(|i| w[1][i].attack >= w[0][i].attack && w[1][i].received >= w[0][i].received)));
+        if let Some(wi) = r1.winner { assert!(!last[1 - wi].alive && last[wi].alive); }
     }
 
     #[test]
