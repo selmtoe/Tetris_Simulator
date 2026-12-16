@@ -87,6 +87,13 @@ pub const SETTINGS: &[(&str, &str)] = &[
     // abort the stack (hand the game to normal play) when the abort model says so: val B 800 seeds +3.0 pt wins,
     // stack/REN deaths 3.9% -> 2.4%; 120k nodes 179 seeds +4.2 pt (runs/long1/STATUS.md)
     ("V3_ABORT_THR", "0.4"),
+    // REN survival check as a real game fork (V3_SURV=2): every stacking move forks the game (2 samples), stacks one
+    // more piece, fires and runs the REN; fire now if we would die or pass the spawn-area cap. Opponent 500 ms ahead.
+    // val A 400 seeds (surv8): 297W 27L, REN-related losses 7 (runs/long1/STATUS.md). Our side plays the fork at 5k
+    // nodes (V3_SURV_ME_NODES) to fit the browser's time budget (runs/svme).
+    ("V3_SURV", "2"),
+    ("V3_SURV_LEAD", "500"),
+    ("V3_SURV_ME_NODES", "5000"),
 ];
 
 static INIT: std::sync::Once = std::sync::Once::new();
@@ -229,6 +236,7 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         otl: None,
         surv_left: -1,
         surv_off: false,
+        quiet: false,
         stack,
         renner,
         ren_started: false,
