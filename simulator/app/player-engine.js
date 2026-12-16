@@ -1361,11 +1361,12 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         const offsetTable = (type === 'I' ? this.srsOffsets_forAI.I : this.srsOffsets_forAI.common);
         const offsetData = offsetTable[`${r}->${newR}`];
 
-        for (const [ox, oy] of offsetData) {
+        for (let i = 0; i < offsetData.length; i++) {
+            const [ox, oy] = offsetData[i];
             const newX = x + ox;
             const newY = y - oy;
             if (!this.checkCollision_forAI(type, newX, newY, newR, currentBoard)) {
-                return { x: newX, y: newY, r: newR };
+                return { x: newX, y: newY, r: newR, kick: i };
             }
         }
         return null;
@@ -1694,6 +1695,8 @@ if (newState) {
                             this.player.x = newState.x - offset;
 this.player.y = newState.y;
                             this.player.rotation = newState.r;
+                            // the T-Spin rule reads the kick (the 5th kick makes a Mini a full T-Spin), as for a human rotate
+                            this.lastSrsKickIndex = newState.kick;
                         }
                         break;
 }
@@ -1704,6 +1707,8 @@ if (newState) {
                             this.player.x = newState.x - offset;
 this.player.y = newState.y;
                             this.player.rotation = newState.r;
+                            // the T-Spin rule reads the kick (the 5th kick makes a Mini a full T-Spin), as for a human rotate
+                            this.lastSrsKickIndex = newState.kick;
                         }
                         break;
 }
