@@ -65,6 +65,7 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
 
 
 pub mod cands;
+pub mod pc;
 
 pub mod rec {
     use std::sync::{Arc, Mutex};
@@ -1569,6 +1570,10 @@ pub mod switch {
         /// `timed` selects `spec_finish_now` (stop at the nodes searched) over `spec_finish`.
         fn normal_move(&mut self, v: &View, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
             let m = self.normal_move_raw(v, spec, timed);
+            // V3_PC=1: follow a perfect clear that completes before any garbage rises (experiment; off by default)
+            if self.mode == Mode::Normal && !self.surv_off && v3core::cfg::var("V3_PC").map_or(false, |x| x == "1") {
+                if let Some(pl) = crate::pc::plan_now(v.me, v.now) { return Some(pl.first); }
+            }
             if self.mode == Mode::Normal && !self.surv_off && v3core::cfg::var("V3_NFORK").map_or(false, |x| x == "1") { return self.nfork_pick(v, m); }
             m
         }

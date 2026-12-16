@@ -64,6 +64,34 @@ impl Finder {
         max_lines: usize,
         hold_empty: bool,
     ) -> Option<Vec<Op>> {
+        self.find_pc_inner(rows_bottom_up, pieces, max_depth, max_lines, hold_empty, u64::MAX).0
+    }
+
+    /// `find_pc` with a cap on visited search states (for a bot: a position without a PC can take seconds).
+    /// Returns (solution, gave_up). Only the fast path (<= 6 rows, <= 6 lines) is capped; taller inputs return
+    /// (None, true).
+    pub fn find_pc_capped(
+        &self,
+        rows_bottom_up: &[u16],
+        pieces: &[u8],
+        max_depth: usize,
+        max_lines: usize,
+        hold_empty: bool,
+        node_limit: u64,
+    ) -> (Option<Vec<Op>>, bool) {
+        if rows_bottom_up.len() > 6 || max_lines > 6 { return (None, true); }
+        self.find_pc_inner(rows_bottom_up, pieces, max_depth, max_lines, hold_empty, node_limit)
+    }
+
+    fn find_pc_inner(
+        &self,
+        rows_bottom_up: &[u16],
+        pieces: &[u8],
+        max_depth: usize,
+        max_lines: usize,
+        hold_empty: bool,
+        node_limit: u64,
+    ) -> (Option<Vec<Op>>, bool) {
         if rows_bottom_up.is_empty()
             || rows_bottom_up.len() > MAX_FIELD_HEIGHT as usize
             || pieces.is_empty()
@@ -74,13 +102,13 @@ impl Finder {
             || rows_bottom_up.iter().any(|&row| (row & !0x03ff) != 0)
             || pieces.iter().any(|&piece| piece > 6)
         {
-            return None;
+            return (None, false);
         }
 
         let raw = if rows_bottom_up.len() <= 6 && max_lines <= 6 {
             let board = fast::build_initial(rows_bottom_up);
             let mut memo = self.memo.borrow_mut();
-            let solution = fast::find(
+            let (solution, aborted, _) = fast::find_limited(
                 &self.tables,
                 board,
                 pieces,
@@ -88,7 +116,10 @@ impl Finder {
                 max_lines,
                 hold_empty,
                 &mut memo,
-            )?;
+                node_limit,
+            );
+            if aborted { return (None, true); }
+            let Some(solution) = solution else { return (None, false) };
             // Replay exactly like pc_solver_api.cpp.
             let mut replay = board;
             let mut ops = Vec::new();
@@ -98,7 +129,7 @@ impl Finder {
                     break;
                 }
                 if count >= max_depth {
-                    return None;
+                    return (None, false);
                 }
                 let blocks = self.tables.blocks(op.piece as usize, op.rotation);
                 let mut cells = [(0, 0); 4];
@@ -116,7 +147,7 @@ impl Finder {
                 count += 1;
             }
             if count != max_depth || replay != 0 {
-                return None;
+                return (None, false);
             }
             ops
         } else {
@@ -128,7 +159,8 @@ impl Finder {
                 max_depth,
                 max_lines,
                 hold_empty,
-            )?;
+            );
+            let Some(solution) = solution else { return (None, false) };
             let mut replay = field;
             let mut ops = Vec::new();
             let mut count = 0usize;
@@ -137,7 +169,7 @@ impl Finder {
                     break;
                 }
                 if count >= max_depth {
-                    return None;
+                    return (None, false);
                 }
                 let blocks = self.tables.blocks(op.piece as usize, op.rotation);
                 let mut cells = [(0, 0); 4];
@@ -155,11 +187,11 @@ impl Finder {
                 count += 1;
             }
             if count != max_depth || !replay.is_empty_field() {
-                return None;
+                return (None, false);
             }
             ops
         };
-        Some(raw)
+        (Some(raw), false)
     }
 }
 

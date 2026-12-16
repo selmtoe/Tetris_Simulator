@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
 fn main() {
+    // the C++ original is only for the differential test / benchmark (feature cpp-ref)
+    if std::env::var_os("CARGO_FEATURE_CPP_REF").is_none() { return; }
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     // ds-pcfind -> ai-v3 -> "tetris ai"
     let root = manifest_dir.join("..").join("..");
