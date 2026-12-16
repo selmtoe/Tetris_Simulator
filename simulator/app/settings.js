@@ -59,7 +59,21 @@ if (saved) {
                 savedWeights.tspin1 === 1 && savedWeights.tspin2 === 290 && savedWeights.tspin3 === 482) {
                 compatibleSettings.aiWeights = JSON.parse(JSON.stringify(DEFAULT_AI_WEIGHTS));
             }
+            const savedLockdownMode = compatibleSettings.lockdownMode;
+            const hasSavedLockdownMode = savedLockdownMode === 'extended' || savedLockdownMode === 'infinite';
             Object.assign(gameSettings, compatibleSettings);
+            // Lock-down mode migration: profiles created before the setting
+            // existed use EPLD only when their lock delay is finite; the old
+            // / default 9999999 ms lock delay keeps today's unlimited resets.
+            // Use the profile's own lockDelay, not the freshly defaulted value.
+            if (!hasSavedLockdownMode) {
+                const lockDelayNum = Number(gameSettings.lockDelay);
+                gameSettings.lockdownMode = (Number.isFinite(lockDelayNum) && lockDelayNum >= 0 && lockDelayNum < 9999999)
+                    ? 'extended'
+                    : 'infinite';
+            }
+            if (!Number.isFinite(Number(gameSettings.lockResets))) gameSettings.lockResets = 15;
+            gameSettings.lockResets = Math.max(0, Math.round(Number(gameSettings.lockResets)));
             // Upgrade the former default; retain an intentionally shorter preview.
             if (gameSettings.maxNext === 8 || gameSettings.maxNext === 9) gameSettings.maxNext = 10;
             for (const pid of ['p1', 'p2']) {
@@ -160,11 +174,31 @@ function populateGeneralSettingsTab() {
         spawnDelay: { label: '設置時硬直時間 (ms)', min: 0, max: 2000, step: 50 },
         gravity: { label: '落下間隔時間 (ms)', min: 0, max: 9999999, step: 50 },
         lockDelay: { label: '設置猶予時間 (ms)', min: 0, max: 9999999, step: 50 },
+        lockResets: { label: '設置猶予リセット回数 (lockResets)', min: 0, max: 100, step: 1 },
         maxNext: { label: 'ネクスト表示数', min: 1, max: 10, step: 1 },
         garbageGrace: { label: 'おじゃま猶予時間 (ms)', min: 0, max: 5000, step: 100 },
         garbageRandomness: { label: '穴バラ率 (%)', min: 0, max: 100, step: 1 }
     };
+    let modeSelectEl = null;
+    const autoModeForLockDelay = value => {
+        const n = Number(value);
+        return (Number.isFinite(n) && n >= 0 && n < 9999999) ? 'extended' : 'infinite';
+    };
     Object.keys(settingDetails).forEach(key => {
+        if (key === 'lockResets') {
+            // Lock-down mode sits directly below lock delay, next to the reset limit.
+            const modeItem = document.createElement('div'); modeItem.className = 'setting-item';
+            const modeLabel = document.createElement('span'); modeLabel.textContent = 'ロックダウン方式 (lockdownMode)';
+            const modeSelect = document.createElement('select');
+            [['infinite', '無限（従来）'], ['extended', '拡張（Extended Placement / PPT）']].forEach(([value, text]) => {
+                const option = document.createElement('option'); option.value = value; option.textContent = text;
+                modeSelect.appendChild(option);
+            });
+            modeSelect.value = gameSettings.lockdownMode === 'extended' ? 'extended' : 'infinite';
+            modeSelectEl = modeSelect;
+            modeSelect.onchange = e => { gameSettings.lockdownMode = e.target.value === 'extended' ? 'extended' : 'infinite'; };
+            modeItem.append(modeLabel, modeSelect); list.appendChild(modeItem);
+        }
         const item = document.createElement('div'); item.className = 'setting-item';
         const label = document.createElement('span'); label.textContent = settingDetails[key].label;
         const input = document.createElement('input'); input.type = 'number';
@@ -176,7 +210,22 @@ function populateGeneralSettingsTab() {
             let val = parseFloat(e.target.value);
             if (!Number.isFinite(val)) return;
             if (key === 'garbageRandomness') gameSettings[key] = Math.max(0, Math.min(100, val)) / 100;
-            else gameSettings[key] = Math.max(settingDetails[key].min, Math.min(settingDetails[key].max, val));
+            else if (key === 'lockResets') gameSettings[key] = Math.max(0, Math.min(100, Math.round(val)));
+            else {
+                const oldValue = gameSettings[key];
+                const clamped = Math.max(settingDetails[key].min, Math.min(settingDetails[key].max, val));
+                gameSettings[key] = clamped;
+                // Keep the default rule: EPLD is the default only for a finite
+                // lock delay.  Do not override an explicit non-default mode.
+                if (key === 'lockDelay' && modeSelectEl) {
+                    const autoBefore = autoModeForLockDelay(oldValue);
+                    const autoAfter = autoModeForLockDelay(clamped);
+                    if (autoBefore !== autoAfter && gameSettings.lockdownMode === autoBefore) {
+                        gameSettings.lockdownMode = autoAfter;
+                        modeSelectEl.value = autoAfter;
+                    }
+                }
+            }
         };
         input.oninput = updateSetting;
         input.onchange = updateSetting;

@@ -34,7 +34,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-19');
+importScripts('./ren-ai-wasm.js?v=ren-ai-20');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -143,7 +143,7 @@ function yieldNow(fn) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-19';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-20';
         const make = () => {
             const worker = new Worker('./ren-ai-subworker.js' + qs);
             return { worker, ready: false, busy: false, dead: false };
@@ -660,6 +660,13 @@ function postOutputs(data, reset, move, job) {
             timed,
             reason: 'no-legal-placement'
         });
+        return;
+    }
+    // debug (window.RenAiDebug.waitMax with Extended lock-down): play the move as late as the lock-down rules allow
+    const wait = data.waitMax ? bridge.waitRoute(bot) : null;
+    if (wait) {
+        self.postMessage({ type: 'debug', message: `wait route: lock at ${wait.lockAtMs} ms, ${wait.route.length} inputs` });
+        self.postMessage({ type: 'move', requestId: data.requestId ?? null, mode, forecast, timed, ...move, route: wait.route, lockAtMs: wait.lockAtMs });
         return;
     }
     self.postMessage({ type: 'move', requestId: data.requestId ?? null, mode, forecast, timed, ...move });

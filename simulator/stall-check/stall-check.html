@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Stall Route Check (EPLD)</title>
+<style>
+  body { font-family: system-ui, "Segoe UI", sans-serif; margin: 16px; background: #15151f; color: #e8e8f0; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p { margin: 4px 0; color: #b8b8c8; font-size: 13px; }
+  .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+  button, input[type=file] { background: #2b2b40; color: #e8e8f0; border: 1px solid #55557a; border-radius: 4px; padding: 5px 9px; }
+  #summary { font-size: 22px; font-weight: bold; margin: 14px 0; padding: 8px 12px; background: #202033; border-radius: 6px; display: inline-block; }
+  #summary.pass { color: #66ff88; }
+  #summary.fail { color: #ff6666; }
+  #source-info { font-size: 12px; color: #a0c0ff; }
+  #error { color: #ff8888; white-space: pre-wrap; margin: 10px 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; margin-top: 8px; }
+  th, td { border: 1px solid #3c3c58; padding: 4px 6px; text-align: left; vertical-align: top; }
+  th { background: #25253a; position: sticky; top: 0; }
+  td.ok { color: #66ff88; font-weight: bold; }
+  td.ng { color: #ff6666; font-weight: bold; }
+  .muted { color: #9999aa; }
+  code { color: #ffd27f; }
+</style>
+</head>
+<body>
+<h1>Stall Route Check (Extended Placement Lock Down)</h1>
+<p>
+  Copied simulator engine (<code>../app/runtime-config.js</code>, <code>../app/player-engine.js</code>) を
+  固定フレーム (fixture の <code>frame_ms</code>、通常 16.67 ms) で進め、ルートを実行して
+  配置・スピン・HOLD 使用・ロック時刻を照合します。描画と requestAnimationFrame は使いません。
+</p>
+<div class="controls">
+  <button id="reload-btn" type="button">stall-fixtures.json を再読み込み</button>
+  <label>ローカルの fixture を選ぶ:
+    <input id="fixture-file" type="file" accept=".json,application/json">
+  </label>
+  <span id="source-info"></span>
+</div>
+<div id="summary">loading...</div>
+<div id="route-summary" class="muted"></div>
+<div id="error"></div>
+<table id="results">
+  <thead>
+    <tr>
+      <th>case</th>
+      <th>expected placement</th>
+      <th>expected lock (ms)</th>
+      <th>actual placement</th>
+      <th>actual lock (ms)</th>
+      <th>OK/NG</th>
+    </tr>
+  </thead>
+  <tbody id="results-body"></tbody>
+</table>
+<script src="../app/runtime-config.js?v=app-v42"></script>
+<script src="../app/player-engine.js?v=app-v47"></script>
+<script src="./stall-check-fixtures.js"></script>
+<script src="./stall-check.js"></script>
+</body>
+</html>

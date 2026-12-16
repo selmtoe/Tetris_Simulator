@@ -164,7 +164,7 @@ class V3WasmBridge {
         this.drawsPtr = this.exports.v3_opp_forecast_sample ? this.exports.v3_alloc(4) : 0;
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-19') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-20') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
@@ -178,6 +178,24 @@ class V3WasmBridge {
     static async fromBytes(bytes) {
         const result = await WebAssembly.instantiate(bytes, {});
         return new V3WasmBridge(result.instance);
+    }
+
+    /**
+     * The last decision delayed to its latest lock (Extended Placement Lock Down): `{ lockAtMs, route }` with
+     * `route = [{ at_ms, action }]` timed from the moment the piece is controllable, or null.
+     */
+    waitRoute(handle) {
+        if (!handle || !this.exports.v3_wait_route) return null;
+        const cap = 1024;
+        if (!this.routePtr) this.routePtr = this.exports.v3_alloc(cap * 4);
+        if (!this.routePtr) return null;
+        const n = this.exports.v3_wait_route(handle, this.routePtr, cap);
+        if (n < 0) return null;
+        const words = new Uint32Array(this.memory.buffer, this.routePtr, n + 1);
+        const names = ['L', 'R', 'CW', 'CCW', 'SOFT1', 'HOLD', 'HARD'];
+        const route = [];
+        for (let i = 0; i < n; i++) route.push({ at_ms: words[1 + i] >>> 3, action: names[words[1 + i] & 7] });
+        return { lockAtMs: words[0], route };
     }
 
     /** Fill the outgoing move object from `movePtr` (fresh views: memory can grow during a search). */

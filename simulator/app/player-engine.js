@@ -49,14 +49,16 @@ class Player {
                         const elapsedMs = Number.isFinite(requestedAtMs)
                             ? Math.max(0, performance.now() - requestedAtMs)
                             : Math.max(0, Number(gameSettings.aiThinkTime) || 0);
-                        const move = e.data.piece ? {
+                        // A timed route response may omit the old placement fields.
+                        const hasRoute = Array.isArray(e.data.route);
+                        const move = (e.data.piece || hasRoute) ? {
                             ...e.data,
                             decisionWaitMs: Math.max(0, (Number(gameSettings.aiThinkTime) || 0) - elapsedMs)
                         } : null;
                         this.aiRequestStartedAtMs.delete(this.aiRequestId);
                         this.executeAiMove(move);
                     }
-                } else if (e.data && e.data.piece && gameState === 'PLAYING' && this.isAiThinking) {
+                } else if (e.data && (e.data.piece || Array.isArray(e.data.route)) && gameState === 'PLAYING' && this.isAiThinking) {
                     // Compatibility with the former Worker message shape.
                     const requestedAtMs = this.aiRequestStartedAtMs.get(this.aiRequestId);
                     const elapsedMs = Number.isFinite(requestedAtMs)
@@ -121,6 +123,11 @@ this.nextQueue = [];
         this.pcGuide = null;
 this.holdPiece = this.initialHold;this.canHold = true;
 this.gravityTimer = gameSettings.gravity; this.lockTimer = 0;
+        // Extended Placement Lock Down bookkeeping and timed stall-route state.
+        this.lockdownResets = 0;
+        this.lockdownLowestRow = null;
+        this.route = null;
+        this.routeStartMs = 0;
 
         this.dasTimer = 0; this.arrTimer = 0; this.sdfTimer = 0;
         this.dasDirection = 0;
@@ -182,6 +189,8 @@ this.gravityTimer = gameSettings.gravity; this.lockTimer = 0;
                  this.gameOver = true;
             }
         }
+
+        this.beginPieceLockdownState();
 
         if (window.PCFinder && typeof window.PCFinder.onSpawn === 'function') {
             window.PCFinder.onSpawn(this);
@@ -259,7 +268,35 @@ case 'rotateCW':  this.rotate(1); break;
         }
     }
     
-update(dt) {
+    // A timed stall route is planned frame by frame (16.67 ms per frame). A long frame (a hidden tab gets one
+    // frame per second; a hitch) would run its lock delay out at once and fire overdue inputs together, so while
+    // a route is active a long frame runs as 16.67 ms steps on a virtual clock (route inputs read that clock).
+    update(dt) {
+        const frame = 1000 / 60;
+        if (!this.route || this.routeSubstepping) return this.updateFrame(dt);
+        const end = performance.now();
+        // the part of this frame before the route started was the thinking pause (the piece stays put at its
+        // spawn): it is not lock-down or gravity time
+        dt = Math.max(0, Math.min(dt, end - this.routeStartMs));
+        if (!(dt > frame * 1.5)) return this.updateFrame(dt);
+        const n = Math.ceil(dt / frame);
+        let done = 0;
+        this.routeSubstepping = true;
+        try {
+            for (let i = 1; i <= n && this.route; i++) {
+                this.routeClockMs = end - dt + dt * i / n;
+                this.updateFrame(dt / n);
+                done = i;
+            }
+        } finally {
+            this.routeSubstepping = false;
+            this.routeClockMs = null;
+        }
+        // the route ended part-way (the piece locked): the rest of the frame runs as usual
+        if (done < n) return this.updateFrame(dt * (n - done) / n);
+    }
+
+updateFrame(dt) {
         if (gameStartTime > 0) {
             const totalMilliseconds = performance.now() - gameStartTime;
 const minutes = Math.floor(totalMilliseconds / 60000);
@@ -293,9 +330,11 @@ if (this.dasTimer >= gameSettings.das) {
 while (!this.checkCollision(this.player.x + horizDir, this.player.y, this.getShape(this.player.pieceType, this.player.rotation))) {
                                 this.player.x += horizDir;
 successfulMoves++;
+                                // PPT counts every successful cell shifted as one move.
+                                if (this.isExtendedLockdown()) this.registerSuccessfulMoveOrRotation();
                             }
                             if (successfulMoves > 0) {
-                               this.lockTimer = 0;
+                               if (!this.isExtendedLockdown()) this.lockTimer = 0;
 this.lastMoveWasRotation = false;
                             }
                         }
@@ -336,6 +375,7 @@ if (this.checkCollision(this.player.x, this.player.y, shape)) {
                                  this.gameOver = true;
 }
                         }
+                        if (this.isExtendedLockdown()) this.beginPieceLockdownState();
                         return;
 } else {
                         this.gameOver = true;
@@ -351,16 +391,29 @@ return;
             }
 }
 
-        if (this.isAi) {
-            if (!this.isAiThinking) {
-                if (gameSettings.pieceForPieceMode && this.opponent && this.pieceCount >= this.opponent.pieceCount) {
-                    return;
-                }
-                this.requestAiMove();
-            }
-            return;
+        // Timed stall-route actions execute at the first frame whose elapsed
+        // time (measured from spawn) reaches at_ms, before this frame's
+        // gravity / grounded / lock-delay processing.
+        if (this.route) {
+            if (this.processRouteActions()) return;
+            if (this.gameOver || this.gameClear) return;
         }
 
+        if (this.isAi) {
+            if (!this.route) {
+                if (!this.isAiThinking) {
+                    if (gameSettings.pieceForPieceMode && this.opponent && this.pieceCount >= this.opponent.pieceCount) {
+                        return;
+                    }
+                    this.requestAiMove();
+                }
+                return;
+            }
+            // While a timed route is active the AI piece keeps falling and
+            // obeys lock-down normally between route steps.
+        }
+
+        if (!this.isAi) {
         if (this.activeRuleHooks.onUpdate) {
             const playerStateProxy = {
                 id: this.id,
@@ -389,37 +442,66 @@ if (this.isActionPressed('softDrop')) {
              if (gameSettings.sdf > 0) {
                 this.sdfTimer += dt;
                 if (this.sdfTimer >= gameSettings.sdf) {
-                    this.move(0, 1);
+                    this.move(0, 1, true, true);
                     this.sdfTimer -= gameSettings.sdf;
                 }
              } else { 
                 const ghostY = this.getGhostY();
                 if (this.player.y < ghostY) {
                     this.player.y = ghostY;
-                    this.lockTimer = 0;
+                    if (this.isExtendedLockdown()) {
+                        this.lastMoveWasRotation = false;
+                        this.registerPieceDescent();
+                    } else {
+                        this.lockTimer = 0;
+                    }
                 }
              }
         } else {
             this.sdfTimer = 0;
         }
-        
+        }
+
         this.isGrounded = this.checkCollision(this.player.x, this.player.y + 1, this.getShape(this.player.pieceType, this.player.rotation));
         if (this.isGrounded) {
+            if (this.isExtendedLockdown()) {
+                const maxResets = this.getLockResetsLimit();
+                // Every reset has been spent: the next grounded state locks at once.
+                if (this.lockdownResets >= maxResets) {
+                    this.lockPiece();
+                    return;
+                }
+            }
             this.lockTimer += dt;
             if (this.lockTimer >= gameSettings.lockDelay) {
                 this.lockPiece();
             }
         } else {
             this.lockTimer = 0;
-            if (!this.isActionPressed('softDrop')) {
+            const softDropHeld = !this.isAi && this.isActionPressed('softDrop');
+            if (!softDropHeld) {
                  if (gameSettings.gravity > 0) {
                     this.gravityTimer -= dt;
                     if (this.gravityTimer <= 0) {
                         this.move(0, 1, false);
                         this.gravityTimer += gameSettings.gravity;
+                        if (this.isExtendedLockdown()
+                            && this.lockdownResets >= this.getLockResetsLimit()
+                            && this.checkCollision(this.player.x, this.player.y + 1, this.getShape(this.player.pieceType, this.player.rotation))) {
+                            this.lockPiece();
+                            return;
+                        }
                     }
                  } else { 
                     this.player.y = this.getGhostY();
+                    if (this.isExtendedLockdown()) {
+                        this.registerPieceDescent();
+                        if (this.lockdownResets >= this.getLockResetsLimit()
+                            && this.checkCollision(this.player.x, this.player.y + 1, this.getShape(this.player.pieceType, this.player.rotation))) {
+                            this.lockPiece();
+                            return;
+                        }
+                    }
  }
             }
         }
@@ -549,9 +631,81 @@ if (this.isActionPressed('softDrop')) {
 }
     
     getShape(p, r) { if(!p) return []; const o=TETROMINOS[p].shape; if(r===0||p==='O')return o; const c=TETROMINOS[p].center;return o.map(b=>{let [x,y]=[b[0]-c[0],b[1]-c[1]]; for(let i=0;i<r;i++){[x,y]=[-y,x];} return [x+c[0]+(p==='O'?0.5:0),y+c[1]+(p==='O'?0.5:0)];});}
+
+    isExtendedLockdown() { return gameSettings.lockdownMode === 'extended'; }
+
+    getLockResetsLimit() {
+        const value = Number(gameSettings.lockResets);
+        return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 15;
+    }
+
+    getPieceBottomRow() {
+        if (!this.player.pieceType) return 0;
+        const shape = this.getShape(this.player.pieceType, this.player.rotation);
+        let bottom = -Infinity;
+        for (const b of shape) {
+            const row = Math.floor(this.player.y + b[1]);
+            if (row > bottom) bottom = row;
+        }
+        return Number.isFinite(bottom) ? bottom : Math.floor(this.player.y);
+    }
+
+    // Fresh piece (spawn / hold swap / forced hold spawn): fresh timer,
+    // reset counter and lowest-row record.
+    beginPieceLockdownState() {
+        if (!this.isExtendedLockdown()) return;
+        this.isGrounded = false;
+        this.lockTimer = 0;
+        this.lockdownResets = 0;
+        this.lockdownLowestRow = this.getPieceBottomRow();
+        // A fresh piece / held piece starts with a fresh gravity timer too.
+        this.gravityTimer = gameSettings.gravity;
+    }
+
+    // Returns true and clears the move/rotation counter when the piece's
+    // bottom cell reached a row lower than every row it had reached before.
+    notePieceReachedLowerRow() {
+        if (!this.player.pieceType) return false;
+        const bottom = this.getPieceBottomRow();
+        if (this.lockdownLowestRow === null || bottom > this.lockdownLowestRow) {
+            this.lockdownLowestRow = bottom;
+            this.lockdownResets = 0;
+            return true;
+        }
+        return false;
+    }
+
+    // A successful player move/rotation under EPLD. Every successful shift /
+    // rotation is one move (including each ARR cell). Only the first
+    // lockResets moves since the last lower row reset the lock timer.
+    registerSuccessfulMoveOrRotation() {
+        if (!this.player.pieceType) return;
+        if (this.notePieceReachedLowerRow()) {
+            this.lockTimer = 0;
+            return;
+        }
+        const maxResets = this.getLockResetsLimit();
+        if (this.lockdownResets < maxResets) {
+            this.lockdownResets++;
+            this.lockTimer = 0;
+        } else {
+            // The reset budget is spent: the move still happens, the timer is not reset.
+            this.lockdownResets++;
+        }
+    }
+
+    // Gravity / soft-drop descent: not a move, but reaching a lower row
+    // renews the lowest row and resets the move/rotation counter.
+    registerPieceDescent() {
+        if (!this.player.pieceType) return;
+        if (this.notePieceReachedLowerRow()) {
+            this.lockTimer = 0;
+        }
+    }
+
     checkCollision(x,y,s) { for(const b of s) { const bx=Math.floor(x+b[0]), by=Math.floor(y+b[1]); if(bx<0||bx>=BOARD_WIDTH||by>=BOARD_HEIGHT||(by>=0&&this.board[by]?.[bx])) return true; } return false; }
-    rotate(d) { if(this.gameOver||!this.player.pieceType||this.player.pieceType==='O')return; const oR=this.player.rotation, nR=(oR+d+4)%4; const oD=(this.player.pieceType==='I'?SRS_OFFSETS.I:SRS_OFFSETS.JLSTZ)[`${oR}_${nR}`]; const nS=this.getShape(this.player.pieceType,nR); for(let i=0;i<oD.length;i++){const t=oD[i];const oX=t[0],oY=-t[1]; if(!this.checkCollision(this.player.x+oX,this.player.y+oY,nS)){this.player.x+=oX;this.player.y+=oY;this.player.rotation=nR;this.lockTimer=0;this.lastMoveWasRotation=true;this.lastSrsKickIndex=i;return;}}}
-    move(dx,dy,isPlayer=true) { if(this.gameOver||!this.player.pieceType)return; const s=this.getShape(this.player.pieceType,this.player.rotation); if(!this.checkCollision(this.player.x+dx,this.player.y+dy,s)){this.player.x+=dx;this.player.y+=dy;if(isPlayer){this.lockTimer=0;this.lastMoveWasRotation=false;}}}
+    rotate(d) { if(this.gameOver||!this.player.pieceType||this.player.pieceType==='O')return; const oR=this.player.rotation, nR=(oR+d+4)%4; const oD=(this.player.pieceType==='I'?SRS_OFFSETS.I:SRS_OFFSETS.JLSTZ)[`${oR}_${nR}`]; const nS=this.getShape(this.player.pieceType,nR); for(let i=0;i<oD.length;i++){const t=oD[i];const oX=t[0],oY=-t[1]; if(!this.checkCollision(this.player.x+oX,this.player.y+oY,nS)){this.player.x+=oX;this.player.y+=oY;this.player.rotation=nR;if(this.isExtendedLockdown()){this.registerSuccessfulMoveOrRotation();}else{this.lockTimer=0;}this.lastMoveWasRotation=true;this.lastSrsKickIndex=i;return;}}}
+    move(dx,dy,isPlayer=true,isSoftDrop=false) { if(this.gameOver||!this.player.pieceType)return; const s=this.getShape(this.player.pieceType,this.player.rotation); if(!this.checkCollision(this.player.x+dx,this.player.y+dy,s)){this.player.x+=dx;this.player.y+=dy;if(this.isExtendedLockdown()){this.lastMoveWasRotation=false;if(isPlayer&&!isSoftDrop){this.registerSuccessfulMoveOrRotation();}else{this.registerPieceDescent();}}else if(isPlayer){this.lockTimer=0;this.lastMoveWasRotation=false;}}}
     getGhostY() {if(!this.player.pieceType) return this.player.y; const s=this.getShape(this.player.pieceType,this.player.rotation); let y=this.player.y; while(!this.checkCollision(this.player.x,y+1,s))y++; return y;}
     
     hardDrop() {
@@ -574,6 +728,9 @@ hold() {
         this.canHold = false;
         this.lastMoveWasRotation = false;
         this.holdActionUsed = true;
+        // The gravity countdown runs on through a hold (the piece that comes out keeps the falling rhythm; the
+        // stall-route planner assumes the same). Only the lock-down state starts fresh.
+        const gravityTimerAtHold = this.gravityTimer;
         if (this.holdPiece) {
             [this.player.pieceType, this.holdPiece] = [this.holdPiece, this.player.pieceType];
             this.player.rotation = 0;
@@ -588,6 +745,7 @@ hold() {
                      this.gameOver = true;
                 }
             }
+            if (this.isExtendedLockdown()) this.beginPieceLockdownState();
         } else {
             const originalPieceStartedAtMs = this.pieceStartedAtMs;
             this.holdPiece = this.player.pieceType;
@@ -600,6 +758,8 @@ hold() {
             this.canHold = false;
         }
 
+        this.gravityTimer = gravityTimerAtHold;
+
         if (window.PCFinder && typeof window.PCFinder.onHold === 'function') {
             window.PCFinder.onHold(this);
         }
@@ -608,6 +768,16 @@ hold() {
     lockPiece() {
         if (!this.player.pieceType) return;
         this.lastLockAtMs = performance.now();
+
+        // A lock ends any active timed stall route for this piece. Tell the AI the move was played whichever
+        // way it locked (hard drop or the lock delay running out), before the next piece is revealed.
+        if (this.route) {
+            this.route = null;
+            if (this.isAi) {
+                this.isAiThinking = false;
+                if (this.aiWorker) this.aiWorker.postMessage({ type: 'commit' });
+            }
+        }
 
         const measuredPieceMs = performance.now() - this.pieceStartedAtMs;
         if (Number.isFinite(measuredPieceMs) && measuredPieceMs >= 0) {
@@ -821,6 +991,7 @@ if (this.checkCollision(this.player.x, this.player.y, shape)) {
                          this.gameOver = true;
 }
                 }
+                if (this.isExtendedLockdown()) this.beginPieceLockdownState();
                 return;
 } else {
                 this.gameOver = true;
@@ -1227,7 +1398,10 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
             stackClearPen: Number.isFinite(gameSettings.renStackClearPen) ? gameSettings.renStackClearPen : 30,
             background: true,
             requestId,
-            weights: currentWeights
+            weights: currentWeights,
+            // debug: window.RenAiDebug = { waitMax: true } makes the REN AI place every piece as late as the
+            // Extended lock-down rules allow (timed route); only with lockdownMode 'extended'
+            waitMax: gameSettings.lockdownMode === 'extended' && !!(window.RenAiDebug && window.RenAiDebug.waitMax)
         };
         if (AI_MODEL_CATALOG[this.aiModel]?.sendsOpponent && this.opponent) {
             const nowMs = Math.max(0, performance.now() - gameStartTime);
@@ -1577,6 +1751,79 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         return null;
 
     }
+
+    // Timed stall route (worker `route: [{at_ms, action}]`). Times are
+    // measured from the moment the piece spawned; update() performs each
+    // action on the first frame whose elapsed time reaches at_ms.
+    startTimedRoute(route, meta = {}) {
+        if (!Array.isArray(route)) return false;
+        const validActions = new Set(['L', 'R', 'CW', 'CCW', 'SOFT1', 'HOLD', 'HARD']);
+        const steps = [];
+        for (let i = 0; i < route.length; i++) {
+            const step = route[i];
+            if (!step || typeof step !== 'object') continue;
+            const at = Number(step.at_ms);
+            if (!Number.isFinite(at) || at < 0) continue;
+            const action = String(step.action || '').toUpperCase();
+            if (!validActions.has(action)) continue;
+            steps.push({ at_ms: at, action, order: i });
+        }
+        steps.sort((a, b) => a.at_ms - b.at_ms || a.order - b.order);
+        // Route times count from the moment the route starts. The AI piece does not fall or move while the AI
+        // thinks, so it is still the fresh spawn the route was planned from: start its gravity and lock-down
+        // clocks here too (counting from the spawn would run every input the thinking time overtook in one frame).
+        const requestedStart = Number(meta.routeStartedAtMs);
+        const startMs = Number.isFinite(requestedStart) ? requestedStart : performance.now();
+        this.route = { steps, index: 0 };
+        this.routeStartMs = startMs;
+        if (this.isExtendedLockdown()) this.beginPieceLockdownState();
+        else { this.gravityTimer = gameSettings.gravity; this.lockTimer = 0; }
+        return true;
+    }
+
+    processRouteActions() {
+        const route = this.route;
+        if (!route) return false;
+        if (this.gameOver || this.gameClear) { this.route = null; return false; }
+        const elapsed = (this.routeClockMs ?? performance.now()) - this.routeStartMs;
+        let locked = false;
+        while (route.index < route.steps.length && elapsed + 1e-9 >= route.steps[route.index].at_ms) {
+            if (this.gameOver || this.gameClear) break;
+            if (this.isClearingLine || this.isSpawning) break;
+            const step = route.steps[route.index++];
+            const pieceCountBefore = this.pieceCount;
+            this.performRouteAction(step.action);
+            if (!this.route || this.pieceCount !== pieceCountBefore) {
+                locked = true;
+                break;
+            }
+            if (this.isExtendedLockdown()
+                && this.lockdownResets >= this.getLockResetsLimit()
+                && this.checkCollision(this.player.x, this.player.y + 1, this.getShape(this.player.pieceType, this.player.rotation))) {
+                // Exhausted reset budget: grounded right after the action -> lock now.
+                this.lockPiece();
+                locked = true;
+                break;
+            }
+        }
+        return locked;
+    }
+
+    performRouteAction(action) {
+        switch (action) {
+            case 'L': this.move(-1, 0); break;
+            case 'R': this.move(1, 0); break;
+            case 'CW': this.rotate(1); break;
+            case 'CCW': this.rotate(-1); break;
+            case 'SOFT1': this.move(0, 1, true, true); break;
+            case 'HOLD': this.hold(); break;
+            case 'HARD':
+                // lockPiece sends the commit
+                this.hardDrop();
+                break;
+        }
+    }
+
     async executeAiMove(move) {
 
 
@@ -1595,6 +1842,12 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         );
 
         if (!isCurrentExecution()) return;
+        if (Array.isArray(move.route)) {
+            // New timed route protocol: schedule actions and return; update()
+            // runs the piece with normal gravity and lock-down between steps.
+            this.startTimedRoute(move.route, move);
+            return;
+        }
         const executionPreparationStartedAtMs = performance.now();
 
         const needsHold = move.hold === true || this.player.pieceType !== move.piece;
