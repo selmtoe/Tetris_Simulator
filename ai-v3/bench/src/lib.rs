@@ -939,6 +939,13 @@ pub mod switch {
                         if v.me.ren >= 0 && self.sw.mode == Mode::Ren { self.started = true; }
                         if self.started && (v.me.ren < 0 || self.sw.mode != Mode::Ren) { self.ended = true; self.end_t.store(v.now, std::sync::atomic::Ordering::Relaxed); }
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if v3core::cfg::var("V3_SURV_PROF").is_ok() {
+                        let m0 = self.sw.mode; let t0 = std::time::Instant::now();
+                        let r = self.sw.choose(v);
+                        eprintln!("SURVPROF mode {:?} ms {:.2}", m0, t0.elapsed().as_secs_f64() * 1000.0);
+                        return r;
+                    }
                     self.sw.choose(v)
                 }
             }
@@ -946,6 +953,8 @@ pub mod switch {
             let samples: u64 = v3core::cfg::var("V3_SURV_SAMPLES").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
             let post: u32 = v3core::cfg::var("V3_SURV_POST").ok().and_then(|x| x.parse().ok()).unwrap_or(3000);
             let mut worst = 0;
+            #[cfg(not(target_arch = "wasm32"))]
+            let t_fork = std::time::Instant::now();
             for smp in 0..samples {
                 let seed = (v.me.pieces as u64) << 20 ^ (v.opp.pieces as u64) << 40 ^ smp.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5u64;
                 let truth = v3core::cfg::var("V3_SURV_TRUE").is_ok(); // debug: keep the real future pieces
@@ -991,7 +1000,13 @@ pub mod switch {
                     if t >= cap { break; }
                 }
                 let mx = if dead { 99 } else { top.load(std::sync::atomic::Ordering::Relaxed) };
-                if v3core::cfg::var("V3_SURV_DBG").is_ok() { eprintln!("SURVFORK now {} first {} smp {} dead {} top {} ren_end {:?} maxren {}", v.now, stack_first, smp, dead, mx, end_t.load(std::sync::atomic::Ordering::Relaxed), st.ps[0].max_ren); }
+                if v3core::cfg::var("V3_SURV_DBG").is_ok() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let ms = t_fork.elapsed().as_secs_f64() * 1000.0;
+                    #[cfg(target_arch = "wasm32")]
+                    let ms = 0.0;
+                    eprintln!("SURVFORK now {} first {} smp {} dead {} top {} ren_end {:?} maxren {} played_ms {} wall_ms {ms:.0}", v.now, stack_first, smp, dead, mx, end_t.load(std::sync::atomic::Ordering::Relaxed), st.ps[0].max_ren, t - v.now);
+                }
                 worst = worst.max(mx);
             }
             worst
@@ -1645,7 +1660,9 @@ pub mod switch {
             // cache of the predictor's start features (well, xf, side) so the start block below does not run
             // the opponent forecast and the 4 REN rollouts of `features_full` a second time for the same position
             let mut cached_pred: Option<(i32, Vec<f32>, Vec<f32>)> = None;
-            if self.mode == Mode::Normal && !trig {
+            // inside a survival fork (surv_off) no new stack starts: the fork only measures the REN it was forked for,
+            // and the start candidates (opponent forecast + 4 REN rollouts each move) were 90% of its time (2026-12-17)
+            if self.mode == Mode::Normal && !trig && !self.surv_off {
                 if let Some(thr) = v3core::cfg::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
                     let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     let max_inc: u32 = v3core::cfg::var("V3_CAND_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
