@@ -235,6 +235,7 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         oatt: Vec::new(),
         otl: None,
         surv_left: -1,
+        chooser: None,
         surv_off: false,
         quiet: false,
         stack,

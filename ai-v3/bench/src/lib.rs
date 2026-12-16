@@ -178,6 +178,31 @@ pub mod switch {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum Mode { Normal, Stack, Ren, Done }
 
+    /// Where the switch asks its mode chooser (AZ-PREP-TASKS P2-1/P2-2).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum ModeAt {
+        /// a Normal decision: Stack = start stacking now, Normal = keep playing normally
+        Start,
+        /// a stacking decision after the stack search: Normal = abort, Ren = fire now, Stack = stack on
+        StackStep,
+    }
+    /// Replaces the switch's rule answers at its mode decisions (learned chooser, forced alternatives for training).
+    /// Without a chooser (`Switch::chooser = None`) the switch plays exactly as before.
+    pub trait ModeChooser: Send {
+        /// `n` = the switch's decision counter; `rule` = what the rules decided.
+        fn choose_mode(&mut self, v: &View, at: ModeAt, n: u32, rule: Mode) -> Mode;
+        fn box_clone(&self) -> Box<dyn ModeChooser>;
+    }
+    /// P2-2: force given answers at given decisions (n, at) -> mode; the rules everywhere else.
+    #[derive(Clone, Default)]
+    pub struct ForcedModes(pub Vec<(u32, ModeAt, Mode)>);
+    impl ModeChooser for ForcedModes {
+        fn choose_mode(&mut self, _v: &View, at: ModeAt, n: u32, rule: Mode) -> Mode {
+            self.0.iter().find(|f| f.0 == n && f.1 == at).map_or(rule, |f| f.2)
+        }
+        fn box_clone(&self) -> Box<dyn ModeChooser> { Box::new(self.clone()) }
+    }
+
     /// Node budget for the stack search of a decision that *becomes* a stacking decision (the
     /// predictor trigger fires inside the Normal decision, so that one search cannot be stepped).
     /// The original stacker tuning used 30k nodes; the timed path keeps that bound.
@@ -612,6 +637,8 @@ pub mod switch {
         pub otl: Option<(u64, u32, Vec<Vec<(u32, u32, u32)>>)>,
         /// V3_SURV=2 game fork: stacking moves left before the forced fire (-1 = not a fork); the fork never runs the survival check itself
         pub surv_left: i32, pub quiet: bool, pub surv_off: bool,
+        /// replaces the rule answers at the mode decisions (None = the rules; see `ModeChooser`)
+        pub chooser: Option<Box<dyn ModeChooser>>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -653,7 +680,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()) }
         }
         /// V3_SURV opponent timeline: the opponent is played on from its real board, hold and preview (unknown pieces
         /// from its 7-bag, V3_SURV_SAMPLES continuations, V3_SURV_NODES per move with the opponent-forecast weights) at
@@ -1478,59 +1505,12 @@ pub mod switch {
                 let mut i = self.info.lock().unwrap();
                 i.stack_pieces += 1; self.sp += 1;
             }
-            // (the abort features read `self.stack.pdiag` / `plan` / `fire_now`, all set above)
-            {
-                let d = self.n - 1;
-                let af = self.abort_feats(v, &spec.p);
-                let model_abort = abort_model().map_or(false, |am| {
-                    let thr: f32 = v3core::cfg::var("V3_ABORT_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
-                    am.predict(&af) >= thr
-                });
-                let forced = self.abort_at.contains(&d);
-                self.info.lock().unwrap().sdec.push((d, v.now, af));
-                if forced || model_abort {
-                    let mut i = self.info.lock().unwrap();
-                    i.stack_pieces -= 1; self.sp -= 1; i.aborts += 1;
-                    drop(i);
-                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} fuel {} -> normal", self.n, spec.p.hf); }
-                    self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                    let mut none: Option<NormalSpec> = None;
-                    return self.normal_move(v, &mut none, false);
-                }
-            }
-            if self.stack.fire_now {
-                let mut i = self.info.lock().unwrap();
-                i.stack_pieces -= 1; self.sp -= 1; // this piece starts the REN instead
-                i.fuel_reached = spec.p.hf; self.fuel0 = spec.p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 13;
-                drop(i);
-                self.mode = Mode::Ren;
-                if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("PLAN FIRE n{} fuel {} pending {} incoming {}\n{:?}", self.n, spec.p.hf, me.pending, me.total_incoming(), me.board); }
-            }
-            // V3_STRICT=1: no hollow-free move that keeps the garbage-hole column lowest -> do not stack on:
-            // start the REN if one can start, else back to normal play
-            if v3core::cfg::var("V3_STRICT").map_or(false, |x| x == "1") {
-                if let Some(mv) = &m {
-                    let mut st = me.clone();
-                    v3core::game::apply_move(&mut st, mv, v.now);
-                    let wl = self.stack.w.st_well as i32;
-                    if self.stack.strict_fail {
-                        let can = ren_exec_best(v, wl).map_or(false, |b| b.0 >= 1.0);
-                        if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STRICT STOP n{} fuel {} -> {} hollow {}->{} excess {}->{} cur {:?} hold {:?} q {:?} hole {:?}
-{:?}", self.n, spec.p.hf, if can { "ren" } else { "normal" },
-                            v3core::features::hollows(&me.board), v3core::features::hollows(&st.board), v3core::features::hole_col_excess(&me.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)), v3core::features::hole_col_excess(&st.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)),
-                            me.current, me.hold, &me.queue, v3core::features::garbage_hole(&me.board, me.gmask, wl), me.board); }
-                        if can {
-                            let mut i = self.info.lock().unwrap();
-                            i.fuel_reached = spec.p.hf; self.fuel0 = spec.p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 12;
-                            drop(i);
-                            self.mode = Mode::Ren;
-                        } else {
-                            self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                            let mut none: Option<NormalSpec> = None;
-                            return self.normal_move(v, &mut none, false);
-                        }
-                    }
-                }
+            // (the abort features read `self.stack.pdiag` / `plan` / `fire_now`, all set above);
+            // the same decision code as the untimed path (`stack_tail`)
+            let p = spec.p;
+            if self.stack_tail(v, &p, &m, true) == Mode::Normal {
+                let mut none: Option<NormalSpec> = None;
+                return self.normal_move(v, &mut none, false);
             }
             if self.mode == Mode::Ren {
                 let mut none: Option<NormalSpec> = None;
@@ -1728,7 +1708,13 @@ pub mod switch {
                 let mut i = self.info.lock().unwrap(); i.t = v.now; i.f = f.to_vec();
             }
             if self.skip_at.contains(&self.n) { trig = false; }
-            if self.mode == Mode::Normal && ((self.at == Some(self.n) && skip_g.is_none()) || self.force.contains(&self.n) || trig) {
+            let rule_start = self.mode == Mode::Normal && ((self.at == Some(self.n) && skip_g.is_none()) || self.force.contains(&self.n) || trig);
+            // the mode chooser (if any) sees every Normal decision with the rule's answer (start or not)
+            let start = match self.chooser.as_mut() {
+                Some(c) if self.mode == Mode::Normal => c.choose_mode(v, ModeAt::Start, self.n, if rule_start { Mode::Stack } else { Mode::Normal }) == Mode::Stack,
+                _ => rule_start,
+            };
+            if start {
                 // the predictor already computed exactly these side features on this position: reuse them
                 let mut f = [0f32; NF];
                 match cached_pred.as_ref() {
@@ -1912,62 +1898,10 @@ pub mod switch {
                     // V3_PACE diagnostics: this search cannot be stepped, so its node count is the
                     // budget it was capped at (the timed path only; zero effect on the untimed path)
                     if timed { self.info.lock().unwrap().stack_nodes = self.stack.nodes.min(TIMED_STACK_NODES) as u32; }
-                    if plan_on {
-                        // abort features for this decision (the stacker's own diagnostics included), then the abort itself
-                        let d = self.n - 1;
-                        let af = self.abort_feats(v, &p);
-                        let model_abort = abort_model().map_or(false, |am| {
-                            let thr: f32 = v3core::cfg::var("V3_ABORT_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
-                            am.predict(&af) >= thr
-                        });
-                        let forced = self.abort_at.contains(&d);
-                        self.info.lock().unwrap().sdec.push((d, v.now, af));
-                        if forced || model_abort {
-                            let mut i = self.info.lock().unwrap();
-                            i.stack_pieces -= 1; self.sp -= 1; i.aborts += 1;
-                            drop(i);
-                            if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} fuel {} -> normal", self.n, p.hf); }
-                            self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                            return self.normal_move(v, &mut spec, timed);
-                        }
-                    }
-                    if plan_on && self.stack.fire_now {
-                        let mut i = self.info.lock().unwrap();
-                        i.stack_pieces -= 1; self.sp -= 1; // this piece starts the REN instead
-                        i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 13;
-                        drop(i);
-                        self.mode = Mode::Ren;
-                        if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("PLAN FIRE n{} fuel {} pending {} incoming {}\n{:?}", self.n, p.hf, me.pending, me.total_incoming(), me.board); }
-                    }
-                    // V3_STRICT=1: no hollow-free move that keeps the garbage-hole column lowest -> do not stack on:
-                    // start the REN if one can start, else back to normal play
-                    if v3core::cfg::var("V3_STRICT").map_or(false, |x| x == "1") {
-                        if let Some(mv) = &m {
-                            let mut st = me.clone();
-                            v3core::game::apply_move(&mut st, mv, v.now);
-                            let wl = self.stack.w.st_well as i32;
-                            // the stacker found no move whose best line ends clean within the known pieces
-                            if self.stack.strict_fail {
-                                let can = ren_exec_best(v, wl).map_or(false, |b| b.0 >= 1.0);
-                                if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STRICT STOP n{} fuel {} -> {} hollow {}->{} excess {}->{} cur {:?} hold {:?} q {:?} hole {:?}
-{:?}", self.n, p.hf, if can { "ren" } else { "normal" },
-                                    v3core::features::hollows(&me.board), v3core::features::hollows(&st.board), v3core::features::hole_col_excess(&me.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)), v3core::features::hole_col_excess(&st.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)),
-                                    me.current, me.hold, &me.queue, v3core::features::garbage_hole(&me.board, me.gmask, wl), me.board); }
-                                if can {
-                                    let mut i = self.info.lock().unwrap();
-                                    i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 12;
-                                    drop(i);
-                                    self.mode = Mode::Ren;
-                                } else {
-                                    self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                                    return self.normal_move(v, &mut spec, timed);
-                                }
-                            }
-                        }
-                    }
-                    if self.mode == Mode::Stack {
-                    // keep the normal bot's per-move seed stream in step is not needed after the branch
-                    return m;
+                    match self.stack_tail(v, &p, &m, plan_on) {
+                        Mode::Normal => return self.normal_move(v, &mut spec, timed),
+                        Mode::Ren => {}
+                        _ => return m,
                     }
                 }
             }
@@ -1975,6 +1909,84 @@ pub mod switch {
                 return self.ren_move(v, &mut spec);
             }
             self.normal_move(v, &mut spec, timed)
+        }
+
+        /// One stacking decision after the stack search (both the untimed path and the stepped/timed path call this, so
+        /// they cannot drift apart): the abort check (V3_ABORT model or `abort_at`), the plan's fire, V3_STRICT. Returns
+        /// the mode the decision ends in (Normal = hand the game to the normal bot now, Ren = this piece starts the REN,
+        /// Stack = play `m`); the mode chooser (`Switch::chooser`) sees the rule's answer and may replace it.
+        fn stack_tail(&mut self, v: &View, p: &v3core::features::Plan, m: &Option<Move>, plan_on: bool) -> Mode {
+            let me = v.me;
+                if plan_on {
+                    // abort features for this decision (the stacker's own diagnostics included), then the abort itself
+                    let d = self.n - 1;
+                    let af = self.abort_feats(v, &p);
+                    let model_abort = abort_model().map_or(false, |am| {
+                        let thr: f32 = v3core::cfg::var("V3_ABORT_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                        am.predict(&af) >= thr
+                    });
+                    let forced = self.abort_at.contains(&d);
+                    self.info.lock().unwrap().sdec.push((d, v.now, af));
+                    if forced || model_abort {
+                        let mut i = self.info.lock().unwrap();
+                        i.stack_pieces -= 1; self.sp -= 1; i.aborts += 1;
+                        drop(i);
+                        if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} fuel {} -> normal", self.n, p.hf); }
+                        self.mode = Mode::Normal; self.last_end = self.n.max(1);
+                        return self.mode_override(v, ModeAt::StackStep, Mode::Normal, p);
+                    }
+                }
+                if plan_on && self.stack.fire_now {
+                    let mut i = self.info.lock().unwrap();
+                    i.stack_pieces -= 1; self.sp -= 1; // this piece starts the REN instead
+                    i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 13;
+                    drop(i);
+                    self.mode = Mode::Ren;
+                    if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("PLAN FIRE n{} fuel {} pending {} incoming {}\n{:?}", self.n, p.hf, me.pending, me.total_incoming(), me.board); }
+                }
+                // V3_STRICT=1: no hollow-free move that keeps the garbage-hole column lowest -> do not stack on:
+                // start the REN if one can start, else back to normal play
+                if v3core::cfg::var("V3_STRICT").map_or(false, |x| x == "1") {
+                    if let Some(mv) = &m {
+                        let mut st = me.clone();
+                        v3core::game::apply_move(&mut st, mv, v.now);
+                        let wl = self.stack.w.st_well as i32;
+                        // the stacker found no move whose best line ends clean within the known pieces
+                        if self.stack.strict_fail {
+                            let can = ren_exec_best(v, wl).map_or(false, |b| b.0 >= 1.0);
+                            if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STRICT STOP n{} fuel {} -> {} hollow {}->{} excess {}->{} cur {:?} hold {:?} q {:?} hole {:?}
+{:?}", self.n, p.hf, if can { "ren" } else { "normal" },
+                                v3core::features::hollows(&me.board), v3core::features::hollows(&st.board), v3core::features::hole_col_excess(&me.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)), v3core::features::hole_col_excess(&st.board, wl, v3core::features::garbage_hole(&me.board, me.gmask, wl)),
+                                me.current, me.hold, &me.queue, v3core::features::garbage_hole(&me.board, me.gmask, wl), me.board); }
+                            if can {
+                                let mut i = self.info.lock().unwrap();
+                                i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 12;
+                                drop(i);
+                                self.mode = Mode::Ren;
+                            } else {
+                                self.mode = Mode::Normal; self.last_end = self.n.max(1);
+                                return self.mode_override(v, ModeAt::StackStep, Mode::Normal, p);
+                            }
+                        }
+                    }
+                }
+            let rule = self.mode;
+            self.mode_override(v, ModeAt::StackStep, rule, p)
+        }
+
+        /// Ask the mode chooser (if any) about a decision whose rule answer is `rule` (already applied to `self.mode`);
+        /// an override sets the mode and the bookkeeping the rule path would have done for it. Returns the final mode.
+        fn mode_override(&mut self, v: &View, at: ModeAt, rule: Mode, p: &v3core::features::Plan) -> Mode {
+            let Some(c) = self.chooser.as_mut() else { return rule };
+            let pick = c.choose_mode(v, at, self.n, rule);
+            if pick == rule { return rule; }
+            self.mode = pick;
+            match pick {
+                Mode::Normal => { self.last_end = self.n.max(1); }
+                Mode::Ren => { let mut i = self.info.lock().unwrap(); i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 14; }
+                _ => {}
+            }
+            pick
         }
 
         /// The `Mode::Ren` branch of [`Switch::choose_impl_mode`], extracted so the stepped Stack
@@ -2056,7 +2068,7 @@ pub mod switch {
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser: None }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
