@@ -1063,7 +1063,30 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
 
         return clearedCount;
     }
-    addGarbage(lines) { if (this.opponent) { this.garbageQueue.push({ lines, receivedTime: performance.now() });} }
+    addGarbage(lines) {
+        if (this.opponent) { this.garbageQueue.push({ lines, receivedTime: performance.now() }); }
+        // an attack ends a wait: the AI piece stops stalling and goes to its planned place now
+        if (lines > 0 && this.route && this.isAi) this.interruptRoute('attack');
+    }
+
+    /**
+     * Stop a timed stall route part-way and place the planned piece now: the ordinary AI execution path from
+     * the piece's current position (hold included when it was not used yet). When that place cannot be reached
+     * from here, the ordinary path asks the AI to think again.
+     */
+    interruptRoute(reason) {
+        const move = this.routeMove;
+        if (!this.route || !move) return false;
+        this.route = null;
+        this.routeMove = null;
+        this.routeInterrupts = (this.routeInterrupts || 0) + 1;
+        const { route, lockAtMs, ...plain } = move;
+        // the hold may already have happened on the route: then the current piece is the planned one
+        if (plain.hold && this.holdActionUsed) plain.hold = false;
+        if (gameSettings.debugEnabled) console.log(`[stall route] interrupted (${reason}): placing ${plain.piece} now`);
+        this.executeAiMove(plain);
+        return true;
+    }
     processGarbageQueue() { const now = performance.now(); for (let i = this.garbageQueue.length - 1; i >= 0; i--) { if (now - this.garbageQueue[i].receivedTime > gameSettings.garbageGrace) { this.pendingGarbage += this.garbageQueue[i].lines; this.garbageQueue.splice(i, 1); } } }
     
     riseGarbage() {
@@ -1775,6 +1798,7 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         const requestedStart = Number(meta.routeStartedAtMs);
         const startMs = Number.isFinite(requestedStart) ? requestedStart : performance.now();
         this.route = { steps, index: 0 };
+        this.routeMove = meta;
         this.routeStartMs = startMs;
         if (this.isExtendedLockdown()) this.beginPieceLockdownState();
         else { this.gravityTimer = gameSettings.gravity; this.lockTimer = 0; }

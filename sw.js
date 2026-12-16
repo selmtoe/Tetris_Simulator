@@ -1,10 +1,10 @@
-const CACHE_NAME = 'tetris-simulator-v75-ren-ai';
+const CACHE_NAME = 'tetris-simulator-v76-ren-ai';
 const APP_SHELL = [
   './index.html',
   './styles/simulator.css?v=app-v20',
   './simulator/app/virtual-controller.js?v=app-v21',
   './simulator/app/runtime-config.js?v=app-v42',
-  './simulator/app/player-engine.js?v=app-v47',
+  './simulator/app/player-engine.js?v=app-v48',
   './simulator/app/pc-finder.js?v=app-v5',
   './simulator/app/editor.js?v=app-v21',
   './simulator/app/settings.js?v=app-v40',
