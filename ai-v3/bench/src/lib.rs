@@ -1952,8 +1952,12 @@ pub mod switch {
                         i.stack_pieces -= 1; self.sp -= 1; i.aborts += 1;
                         drop(i);
                         if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("STACK ABORT n{} fuel {} -> normal", self.n, p.hf); }
+                        let prev_end = self.last_end;
                         self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                        return self.mode_override(v, ModeAt::StackStep, Mode::Normal, p);
+                        let r = self.mode_override(v, ModeAt::StackStep, Mode::Normal, p, m.is_some());
+                        // overridden to stack on: no abort happened
+                        if r == Mode::Stack { self.info.lock().unwrap().aborts -= 1; self.last_end = prev_end; }
+                        return r;
                     }
                 }
                 if plan_on && self.stack.fire_now {
@@ -1984,17 +1988,17 @@ pub mod switch {
                                 drop(i);
                                 self.mode = Mode::Ren;
                             } else {
+                                let prev_end = self.last_end;
                                 self.mode = Mode::Normal; self.last_end = self.n.max(1);
-                                return self.mode_override(v, ModeAt::StackStep, Mode::Normal, p);
+                                let r = self.mode_override(v, ModeAt::StackStep, Mode::Normal, p, true);
+                                if r == Mode::Stack { self.last_end = prev_end; }
+                                return r;
                             }
                         }
                     }
                 }
             let rule = self.mode;
-            let r = self.mode_override(v, ModeAt::StackStep, rule, p);
-            // never keep stacking without a stacking move (the rule fired because the stack search had none)
-            if r == Mode::Stack && m.is_none() { self.mode = rule; return rule; }
-            r
+            self.mode_override(v, ModeAt::StackStep, rule, p, m.is_some())
         }
 
         /// Ask the mode chooser (if any) about a decision whose rule answer is `rule` (already applied to `self.mode`);
@@ -2002,10 +2006,11 @@ pub mod switch {
         /// Called after `self.n` was counted for this decision, so the decision index is `self.n - 1`. The stack-piece
         /// counters follow the final answer: a stacking piece counts only when the decision stays Stack (the rule's
         /// abort / fire already took it back; V3_STRICT's stops do not count it either way).
-        fn mode_override(&mut self, v: &View, at: ModeAt, rule: Mode, p: &v3core::features::Plan) -> Mode {
+        /// `stack_ok`: a stacking move exists (else an override to Stack is refused: no move = a top-out).
+        fn mode_override(&mut self, v: &View, at: ModeAt, rule: Mode, p: &v3core::features::Plan, stack_ok: bool) -> Mode {
             let Some(c) = self.chooser.as_mut() else { return rule };
             let pick = c.choose_mode(v, at, self.n.saturating_sub(1), rule);
-            if pick == rule { return rule; }
+            if pick == rule || (pick == Mode::Stack && !stack_ok) { return rule; }
             self.mode = pick;
             {
                 let mut i = self.info.lock().unwrap();
