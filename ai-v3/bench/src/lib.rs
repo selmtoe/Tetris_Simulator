@@ -2012,6 +2012,9 @@ pub mod switch {
         let cx_on = base.w.cx_on();
         let st = stacker(&base, k);
         let rn = renner(&base);
+        // V3_NORMAL_NODES: search budget of normal play only (the stacker and the REN executor keep the spec's)
+        let mut base = base;
+        if let Some(n) = v3core::cfg::var("V3_NORMAL_NODES").ok().and_then(|x| x.parse().ok()) { base.nodes = n; }
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
