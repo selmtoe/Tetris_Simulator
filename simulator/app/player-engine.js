@@ -1200,6 +1200,7 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
             incoming: this.pendingGarbage + this.garbageQueue.reduce((total, item) => total + item.lines, 0),
             thinkTimeMs: gameSettings.aiThinkTime,
             nodeLimit: Number.isFinite(gameSettings.aiNodeLimit) ? gameSettings.aiNodeLimit : 120000,
+            stackClearPen: Number.isFinite(gameSettings.renStackClearPen) ? gameSettings.renStackClearPen : 30,
             background: true,
             requestId,
             weights: currentWeights

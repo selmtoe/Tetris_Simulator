@@ -142,7 +142,7 @@ class V3WasmBridge {
         this.drawsPtr = this.exports.v3_opp_forecast_sample ? this.exports.v3_alloc(4) : 0;
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-16') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-17') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
@@ -186,6 +186,22 @@ class V3WasmBridge {
 
     free(ptr, length) {
         if (ptr) this.exports.v3_dealloc(ptr, length);
+    }
+
+    /** Set an in-process engine setting for bots created afterwards (false when the wasm lacks the export). */
+    setSetting(key, value) {
+        if (!this.exports.v3_set_setting) return false;
+        const enc = new TextEncoder();
+        const k = enc.encode(String(key));
+        const v = enc.encode(value === null || value === undefined ? '' : String(value));
+        const kp = this.allocBytes(k);
+        const vp = v.length ? this.allocBytes(v) : 0;
+        try {
+            return this.exports.v3_set_setting(kp, k.length, vp, v.length) === 1;
+        } finally {
+            this.free(kp, k.length);
+            if (vp) this.free(vp, v.length);
+        }
     }
 
     create(nodes, seed) {

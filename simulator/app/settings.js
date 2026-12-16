@@ -76,6 +76,7 @@ if (saved) {
             }
             if (migrateFirstPortBudget) gameSettings.aiThinkTime = 50;
             if (!Number.isFinite(gameSettings.aiNodeLimit)) gameSettings.aiNodeLimit = 120000;
+            if (!Number.isFinite(gameSettings.renStackClearPen)) gameSettings.renStackClearPen = 30;
             gameSettings.aiType = 'cold-clear';
             const savedModels = compatibleSettings.aiModels || {};
             gameSettings.aiModels = {
@@ -253,6 +254,10 @@ function populateAiSettingsTab() {
         aiMoveDelay: { label: 'AIの操作入力間隔 (ms)', min: 20, max: 500, step: 1 },
         aiSdfDelay: { label: 'AI SDF (ms)', min: 0, max: 500, step: 1 }
     };
+    // debug mode only: REN AI's per-clear penalty while stacking fuel (tenths of the fuel weight; 30 = engine default)
+    if (gameSettings.debugEnabled === true) {
+        settingDetails.renStackClearPen = { label: 'REN AI 土台積み中の消去の罰 (0.1k単位、既定30)', min: 0, max: 200, step: 1 };
+    }
     
         Object.keys(settingDetails).forEach(key => {
         const item = document.createElement('div');

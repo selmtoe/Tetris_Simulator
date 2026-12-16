@@ -34,7 +34,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-16');
+importScripts('./ren-ai-wasm.js?v=ren-ai-17');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -143,7 +143,7 @@ function yieldNow(fn) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-16';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-17';
         const make = () => {
             const worker = new Worker('./ren-ai-subworker.js' + qs);
             return { worker, ready: false, busy: false, dead: false };
@@ -225,15 +225,26 @@ function dispatchOfc(job, sub, smp, skipRng, gen) {
 // --- bot lifecycle ---------------------------------------------------------
 
 /** Create (or keep) the long-lived bot. Returns true when a new bot was created. */
+// Debug-mode stacking clear penalty (V3_STACK_CLEARPEN, tenths of the fuel weight k; engine default 30).
+let botClearPen = null;
+function clearPenFor(data) {
+    const n = Math.floor(Number(data.stackClearPen));
+    return Number.isFinite(n) && n >= 0 ? Math.min(n, 200) : 30;
+}
+
 function ensureBot(data) {
     const nodes = nodesFor(data);
     const seed = seedFor(data);
-    if (bot && nodes === botNodes && seed === botSeed) return false;
+    const pen = clearPenFor(data);
+    if (bot && nodes === botNodes && seed === botSeed && pen === botClearPen) return false;
     stopBackground();
     if (bot) bridge.destroy(bot);
+    // the stacker weights are built when the bot is created
+    bridge.setSetting('V3_STACK_CLEARPEN', String(pen));
     bot = bridge.create(nodes, seed);
     botNodes = nodes;
     botSeed = seed;
+    botClearPen = pen;
     return true;
 }
 

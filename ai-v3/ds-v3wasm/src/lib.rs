@@ -789,6 +789,20 @@ pub unsafe extern "C" fn v3_dealloc(ptr: *mut u8, size: usize) {
     std::alloc::dealloc(ptr, layout);
 }
 
+/// Set one in-process setting (UTF-8 key and value) for bots created after this call, e.g. the debug-mode
+/// stacking clear penalty `V3_STACK_CLEARPEN`. An empty value clears the setting. Returns 1 on success.
+#[no_mangle]
+pub unsafe extern "C" fn v3_set_setting(key: *const u8, key_len: u32, val: *const u8, val_len: u32) -> u32 {
+    install_settings();
+    if key.is_null() || key_len == 0 { return 0; }
+    let Ok(k) = std::str::from_utf8(slice::from_raw_parts(key, key_len as usize)) else { return 0 };
+    let v = if val.is_null() || val_len == 0 { "" } else {
+        match std::str::from_utf8(slice::from_raw_parts(val, val_len as usize)) { Ok(v) => v, Err(_) => return 0 }
+    };
+    v3core::cfg::set(k, if v.is_empty() { None } else { Some(v) });
+    1
+}
+
 #[no_mangle]
 pub extern "C" fn v3_create(nodes: u32, seed: u32) -> *mut V3Bot {
     Box::into_raw(Box::new(V3Bot::new(nodes, seed)))

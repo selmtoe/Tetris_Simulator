@@ -34,7 +34,7 @@ const AI_MODEL_CATALOG = Object.freeze({
         name: 'REN AI（実験・デバッグ専用）',
         shortName: 'REN AI',
         description: '自作エンジン（ai-v3）＋学習した「REN積み込み開始」判断（予測+2以上で開始）。積み込み中は相手の火力を予想し、せり上がりを見込んで発火のタイミングを決める。負けそうになったら積み込みをやめて通常の火力AIに戻る（学習した妥協判断）。ノード数は設定の「AI DAG node 上限」に従う。デバッグモードでのみ選択可。',
-        workerUrl: './simulator/workers/ren-ai-worker.js?v=ren-ai-16',
+        workerUrl: './simulator/workers/ren-ai-worker.js?v=ren-ai-17',
         debugOnly: true,
         sendsOpponent: true
     })
@@ -149,6 +149,7 @@ let gameSettings = {
     aiSdfDelay: 50,
     aiThinkTime: 50,
     aiNodeLimit: 120000,
+    renStackClearPen: 30,
     drawMoveDelay: 30,
     aiTemplates: { meisou: true, sangaku_2: 
 true },
