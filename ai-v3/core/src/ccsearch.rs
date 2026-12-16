@@ -941,7 +941,11 @@ impl CcSearch {
             let mut k = 0;
             for (i, wv) in ws.iter().enumerate() { if r < *wv { k = i; break; } r -= wv; }
             let e = edges[k];
-            advance_p(&mut sb, &e.mv, self.plan.as_ref());
+            // the same transition `make_children` used to build this child (CancelPlan or StackPlan)
+            match self.cancel.as_ref() {
+                Some(cp) => { advance_c(&mut sb, &e.mv, cp, self.w.cx_rise); }
+                None => { advance_p(&mut sb, &e.mv, self.plan.as_ref()); }
+            }
             id = e.child;
         };
         self.ws_buf = ws;

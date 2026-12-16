@@ -393,12 +393,18 @@ pub mod switch {
         let mut ev: Vec<(u8, u32)> = Vec::new();
         if me.pending > 0 { ev.push((1, me.pending)); }
         for g in &me.incoming { ev.push((ply(g.confirm_at), g.lines)); }
-        let g = FCX.with(|c| {
+        // V3_CX_FC=1: the opponent's forecast attack (what reaches us, scaled by fc_scale as in the Stack plan) is
+        // scheduled too, so the Normal search sees it rise
+        let cx_fc = v3core::cfg::var("V3_CX_FC").map_or(false, |x| x == "1");
+        let (g, f) = FCX.with(|c| {
             let mut c = c.borrow_mut();
             let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
             let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
-            fc.forecast_gross(v, 4000)
+            let g = fc.forecast_gross(v, 4000);
+            let f = if cx_fc { fc.forecast(v, 2500) } else { Vec::new() };
+            (g, f)
         });
+        for (t, l) in f { let l = (l as f32 * pw.fc_scale).round() as u32; if l > 0 { ev.push((ply(t), l)); } }
         let mut left = v.opp.total_incoming();
         let mut opp: Vec<(u8, u32)> = Vec::new();
         for (t, l) in g { let c = l.min(left); left -= c; if l > c { opp.push((ply(t), l - c)); } }
@@ -1571,7 +1577,13 @@ pub mod switch {
         fn normal_move_raw(&mut self, v: &View, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
             if self.cx_on {
                 let cp = build_cancel_plan(v);
-                if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) { cc.cancel = Some(cp); }
+                if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+                    // rise only (no cx_* terms) and nothing scheduled: search exactly as without a plan (keeps the
+                    // tree reuse and the background pre-search)
+                    let w = &cc.w;
+                    let rise_only = w.cx_own == 0 && w.cx_reach == 0 && w.cx_wait == 0 && w.cx_ocan == 0;
+                    cc.cancel = if rise_only && cp.ev.is_empty() { None } else { Some(cp) };
+                }
             }
             if let Some(sp) = spec.take() {
                 if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
