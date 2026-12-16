@@ -602,7 +602,7 @@ pub mod switch {
         /// V3_SURV opponent timeline cache: (opponent position key, horizon end, per-sample (confirm_at, lines) events)
         pub otl: Option<(u64, u32, Vec<Vec<(u32, u32, u32)>>)>,
         /// V3_SURV=2 game fork: stacking moves left before the forced fire (-1 = not a fork); the fork never runs the survival check itself
-        pub surv_left: i32, pub surv_off: bool,
+        pub surv_left: i32, pub quiet: bool, pub surv_off: bool,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -644,7 +644,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true }
         }
         /// V3_SURV opponent timeline: the opponent is played on from its real board, hold and preview (unknown pieces
         /// from its 7-bag, V3_SURV_SAMPLES continuations, V3_SURV_NODES per move with the opponent-forecast weights) at
@@ -1570,7 +1570,7 @@ pub mod switch {
             let pm = self.mode;
             let r = self.choose_impl_mode(v, precomputed_ofc, spec, false);
             // V3_STARTLOG: one line per mode change (stack start, fire, REN end) with the state at that decision
-            if self.mode != pm && v3core::cfg::var("V3_STARTLOG").is_ok() {
+            if self.mode != pm && !self.quiet && v3core::cfg::var("V3_STARTLOG").is_ok() {
                 let (me, op) = (v.me, v.opp);
                 let h = me.board.heights();
                 let holes: i32 = (0..10).map(|x| (0..h[x]).filter(|&y| !me.board.occupied(x as i32, y as i32)).count() as i32).sum();
@@ -2029,7 +2029,7 @@ pub mod switch {
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
