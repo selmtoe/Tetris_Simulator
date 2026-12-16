@@ -64,6 +64,8 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
 }
 
 
+pub mod cands;
+
 pub mod rec {
     use std::sync::{Arc, Mutex};
     use v3core::features::{side_summary, NF};

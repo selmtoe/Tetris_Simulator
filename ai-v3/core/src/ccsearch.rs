@@ -1352,6 +1352,33 @@ impl CcSearch {
         }
         Some(sb.board)
     }
+
+    /// Like `pv_board`, with the CancelPlan rise (garbage due within the line rises into the board as solid rows)
+    /// when `cp` is given. Returns (board at the end of the line, pieces in the line, rows risen).
+    pub fn pv_line(&self, mv: &Move, cp: Option<&CancelPlan>) -> Option<(Board, u8, u8)> {
+        let k0 = self.nodes[0].kids;
+        if k0 == NONE { return None; }
+        let Kids::Known(r0) = self.kids[k0 as usize] else { return None };
+        let e = self.edge_pool[r0.start as usize..r0.start as usize + r0.len as usize]
+            .iter().find(|e| e.mv == *mv && self.edge_val(e).is_some())?;
+        let mut sb = S::from_sb(&self.root);
+        let mut rose = 0u32;
+        let mut step = |sb: &mut S, m: &Move| match cp { Some(c) => { rose += advance_c(sb, m, c, true).4 as u32; } None => { advance_p(sb, m, None); } };
+        step(&mut sb, &e.mv);
+        let mut len = 1u8;
+        let mut node = e.child;
+        loop {
+            let k = self.nodes[node as usize].kids;
+            if k == NONE { break; }
+            let Kids::Known(r) = self.kids[k as usize] else { break };
+            let es = &self.edge_pool[r.start as usize..r.start as usize + r.len as usize];
+            let Some(b) = es.iter().filter(|e| self.edge_val(e).is_some()).max_by_key(|e| self.edge_val(e).unwrap().0) else { break };
+            step(&mut sb, &b.mv);
+            len = len.saturating_add(1);
+            node = b.child;
+        }
+        Some((sb.board, len, rose.min(255) as u8))
+    }
 }
 
 /// Root-only REN look-ahead: for the top `k` candidates add `wr * expected REN attack` after the move
