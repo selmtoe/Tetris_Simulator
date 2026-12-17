@@ -36,6 +36,7 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
         if let Some(v) = rest.strip_prefix("pc=") { return Box::new(ccbridge::CcBot::with_weights(k * 1000, &format!("{{\"perfect_clear\":{v}}}"))); }
         return Box::new(ccbridge::CcBot::new(k * 1000));
     }
+    if let Some(r) = spec.strip_prefix("pool:") { return pool::make(r); }
     if let Some(r) = spec.strip_prefix("own") { return Box::new(make_own(r)); }
     if let Some(r) = spec.strip_prefix("beam") {
         let mut it = r.split('x');
@@ -68,6 +69,7 @@ pub mod cands;
 pub mod chooser;
 pub mod forecast;
 pub mod pc;
+pub mod pool;
 pub mod wait;
 
 /// Test setup shared by the cancel-plan tests: inline tuned theta (no file system / cwd needed) and the
