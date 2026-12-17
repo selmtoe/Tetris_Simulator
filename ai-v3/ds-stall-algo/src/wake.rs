@@ -651,6 +651,24 @@ pub fn lock_by(
     now_ms: u32,
     rules: &StallRules,
 ) -> Option<(u32, u32, StallRoute)> {
+    lock_by_limited(board, piece, hold, next, route, delta_ms, now_ms, rules, u32::MAX, FINISH_STATE_CAP)
+}
+
+/// `lock_by` that tries at most `max_back` frames (from `f(delta) - 1` down) and caps each finish search at `cap`
+/// states. Giving up only drops this wait (None): the limits never make a wrong plan (WAIT-THEORY 6, speed).
+#[allow(clippy::too_many_arguments)]
+pub fn lock_by_limited(
+    board: &Board,
+    piece: Piece,
+    hold: Option<Piece>,
+    next: Option<Piece>,
+    route: &StallRoute,
+    delta_ms: u32,
+    now_ms: u32,
+    rules: &StallRules,
+    max_back: u32,
+    cap: usize,
+) -> Option<(u32, u32, StallRoute)> {
     let d_p = route.lock_at_ms;
     let orig_key = (place_key(&route.placement), route.used_hold);
     if delta_ms >= d_p {
@@ -677,12 +695,13 @@ pub fn lock_by(
         Err(_) => return None,
     };
     let mut f = f_delta - 1;
+    let f_stop = f_now.max(f.saturating_sub(max_back));
     let targets = [(route.placement, route.used_hold)];
-    while f > f_now {
+    while f > f_stop {
         if let Some(now_state) = states.get(f as usize) {
             let (res, _, _) = finish_from_inner(
                 board, piece, hold, next, route, now_state, &targets, Some(k_max), rules,
-                FINISH_STATE_CAP, false,
+                cap, false,
             );
             if let Some((r, lt)) = res.get(&orig_key) {
                 if *lt <= delta_ms {

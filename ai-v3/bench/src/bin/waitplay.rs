@@ -75,4 +75,5 @@ fn main() {
     }
     println!("results (side0 wins, side1 wins, draws) {res:?}  {:.1}s", t0.elapsed().as_secs_f64());
     println!("{:?}", st.lock().unwrap());
+    println!("{}", bench::waitcand::times_report());
 }

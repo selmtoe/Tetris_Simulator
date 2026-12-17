@@ -84,6 +84,31 @@ use v3core::encode::{CandInfo, CandMode};
 use v3core::game::{Action, WaitPlan, WakeInfo};
 use v3core::movegen::place_key;
 
+/// Time spent (ns, calls, max ns) in `add_turn_waits` [0], `reachable` [1], `lock_by` [2] (speed measurement).
+pub static TIMES: [[std::sync::atomic::AtomicU64; 3]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 3];
+fn note(i: usize, t: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = t.elapsed().as_nanos() as u64;
+    TIMES[i][0].fetch_add(ns, Relaxed); TIMES[i][1].fetch_add(1, Relaxed); TIMES[i][2].fetch_max(ns, Relaxed);
+}
+/// WC_CMP: limited vs full lock_by: [same, limited gave up, different plan]
+pub static CMP: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// "name: calls, mean ms, max ms" for the three timers.
+pub fn times_report() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    ["turn_waits", "reachable", "lock_by"].iter().enumerate().map(|(i, n)| {
+        let (t, c, m) = (TIMES[i][0].load(Relaxed), TIMES[i][1].load(Relaxed), TIMES[i][2].load(Relaxed));
+        format!("{n}: {c} calls, mean {:.2} ms, max {:.1} ms", t as f64 / 1e6 / c.max(1) as f64, m as f64 / 1e6)
+    }).collect::<Vec<_>>().join(" | ") + &format!(" | limited vs full lock_by [same, gave up, other] {:?}", CMP.iter().map(|x| x.load(Relaxed)).collect::<Vec<_>>())
+}
+
+/// `lock_by` limits (measured 2026-12-17 with waitplay, WC_CMP=1): frames tried back from the deadline (5 s) and
+/// states per finish search. Giving up only drops that wait. Unlimited `lock_by` took up to 41 s per call (BeforeCap
+/// deadlines on 100+ s stall routes); with these limits mean 1.2 ms, max 0.19 s, and 659/659 calls gave the same
+/// plan as the unlimited one.
+pub const LOCK_BY_BACK: u32 = 300;
+pub const LOCK_BY_CAP: usize = 50_000;
+
 /// Wait variants are made for this many top Normal candidates.
 pub const WAIT_TOP: usize = 3;
 
@@ -108,7 +133,20 @@ pub fn make_waits(v: &View, spawn: u32, max_route: &StallRoute, mv: &Move, l_lt:
     let max_inputs = max_route.to_inputs(rules);
     let mut out: Vec<(WaitPlan, WaitKind)> = Vec::new();
     for (delta, kind) in deadlines(v, d_max, clears) {
-        let Some((tb, lt, route)) = wake::lock_by(&me.board, me.current, me.hold, next_of(me), max_route, delta - spawn, v.now - spawn, rules) else { continue };
+        let t0 = std::time::Instant::now();
+        let lb = wake::lock_by_limited(&me.board, me.current, me.hold, next_of(me), max_route, delta - spawn, v.now - spawn, rules, LOCK_BY_BACK, LOCK_BY_CAP);
+        note(2, t0);
+        if std::env::var("WC_CMP").is_ok() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let full = wake::lock_by(&me.board, me.current, me.hold, next_of(me), max_route, delta - spawn, v.now - spawn, rules);
+            let i = match (&lb, &full) { (Some(a), Some(b)) if a.0 == b.0 && a.1 == b.1 => 0, (None, None) => 0, (None, Some(_)) => 1, _ => 2 };
+            CMP[i].fetch_add(1, Relaxed);
+        }
+        if t0.elapsed().as_millis() > 1000 && std::env::var("WC_SLOW").is_ok() {
+            eprintln!("SLOW lock_by {} ms: piece {:?} hold {:?} next {:?} delta {} now {} D {} route steps {} kind {:?}\n{:?}",
+                t0.elapsed().as_millis(), me.current, me.hold, next_of(me), delta - spawn, v.now - spawn, max_route.lock_at_ms, max_route.steps.len(), kind, me.board);
+        }
+        let Some((tb, lt, route)) = lb else { continue };
         let (t_b, lt) = (spawn + tb, spawn + lt);
         if t_b <= v.now || lt <= l_lt || lt > delta || t_b > lt { continue; }
         if out.iter().any(|(p, _)| p.t_b == t_b && p.lt == lt) { continue; }
@@ -148,6 +186,11 @@ fn line_of(s: Option<&CcSearch>, mv: &Move) -> Vec<Move> { s.and_then(|s| s.pv_l
 
 /// Normal turn (`v.now` = the piece's spawn): the waits of the top `WAIT_TOP` plain Normal candidates, appended.
 pub fn add_turn_waits(v: &View, s: Option<&CcSearch>, out: &mut Vec<(Move, CandInfo)>) {
+    let t0 = std::time::Instant::now();
+    add_turn_waits_impl(v, s, out);
+    note(0, t0);
+}
+fn add_turn_waits_impl(v: &View, s: Option<&CcSearch>, out: &mut Vec<(Move, CandInfo)>) {
     let me = v.me;
     let rules = stall_rules();
     let tops: Vec<usize> = (0..out.len()).filter(|&i| out[i].1.mode == CandMode::Normal && out[i].1.plan.is_none()).take(WAIT_TOP).collect();
@@ -184,6 +227,12 @@ pub fn plan_route(me: &PlayerState, plan: &WaitPlan, rules: &StallRules) -> Opti
 /// unused) that the piece can still lock from its state on the original route at `v.now`, with its earliest
 /// absolute lock time. Keyed by (`movegen::place_key`, hold). Always contains the original placement.
 pub fn reachable(v: &View, w: &WakeInfo, rules: &StallRules) -> Vec<((u64, bool), u32)> {
+    let t0 = std::time::Instant::now();
+    let r = reachable_impl(v, w, rules);
+    note(1, t0);
+    r
+}
+fn reachable_impl(v: &View, w: &WakeInfo, rules: &StallRules) -> Vec<((u64, bool), u32)> {
     let me = v.me;
     let spawn = w.started_at;
     let Some(route) = plan_route(me, &w.plan, rules) else { return Vec::new() };
