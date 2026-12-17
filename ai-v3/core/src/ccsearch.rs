@@ -453,6 +453,9 @@ pub struct CcSearch {
     /// Root restriction: the current piece starts at this mid-board state instead of spawn
     /// (None = normal spawn-based root; cleared when the tree is re-rooted).
     pub root_state: Option<RootState>,
+    /// Root restriction for a woken waiting piece (WAIT-THEORY 8): only root moves whose (`movegen::place_key`, hold)
+    /// is listed (the set R reachable from the piece's state). None = no restriction; cleared on re-root.
+    pub root_allow: Option<Vec<(u64, bool)>>,
 }
 
 fn bag_after_push(bag: u8, p: Piece) -> u8 {
@@ -571,7 +574,7 @@ impl CcSearch {
             // a search expands at most `cap` nodes; two edges per node is a good initial arena size
             edge_pool: Vec::with_capacity(cap.min(1 << 17) * 2), spec_pool: Vec::new(),
             moves: Vec::with_capacity(160), gcache: GenCache::new(), kids_buf: Vec::with_capacity(160), order: Vec::with_capacity(160),
-            sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new(), plan: None, cancel: None, root_state: None };
+            sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new(), plan: None, cancel: None, root_state: None, root_allow: None };
         s.nodes.push(Node::new(0, 0));
         s
     }
@@ -674,6 +677,9 @@ impl CcSearch {
                 fast_gen_piece_ctx(ctx, a, true, moves);
             }
         } } }
+        if root { if let Some(allow) = self.root_allow.as_ref() {
+            moves.retain(|m| allow.contains(&(crate::movegen::place_key(&m.pl), m.hold)));
+        } }
         // Reuse the column bitboards and top height already computed by `BoardCtx` for this expanded board.
         let (col_p, h_p, parent_top) = match gc.ctx.as_ref() {
             Some(ctx) => (*ctx.cols(), ctx.heights(), ctx.top()),
@@ -1025,6 +1031,7 @@ impl CcSearch {
         self.root = new_root;
         self.w = w;
         self.root_state = None;
+        self.root_allow = None;
         true
     }
 
@@ -1186,6 +1193,7 @@ impl CcSearch {
             plan: None,
             cancel: None,
             root_state: None,
+            root_allow: None,
         };
         for j in (0..built.nodes.len()).rev() {
             if built.nodes[j].kids != NONE { built.recompute(j as u32); }
@@ -1219,6 +1227,7 @@ impl CcSearch {
             plan,
             cancel: None,
             root_state: None,
+            root_allow: None,
         }
     }
 

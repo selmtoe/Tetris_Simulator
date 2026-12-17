@@ -14,7 +14,10 @@ use crate::board::Board;
 use crate::game::{bag_left_kinds, PlayerState};
 use crate::piece::Piece;
 
-pub const ENCODE_VERSION: u32 = 3;
+/// 4 (2026-12-17, WAIT-THEORY 9): wait candidates by deadline kind with t_b / own garbage confirming by the lock /
+/// opponent's forecast send until the lock; the woken-turn block (why woken, the falling piece's state); clear-delay
+/// end and garbage already due counted as confirmed.
+pub const ENCODE_VERSION: u32 = 4;
 
 /// Board rows given to the net (rows above are empty in any live position; the spawn zone is row 20..21).
 pub const ROWS: usize = 24;
@@ -34,7 +37,7 @@ pub const PACKETS: usize = 3;
 pub const SIDE_SCALARS: usize = 7 /* current */ + 8 /* hold, incl. none */ + 5 * 7 /* queue */ + 7 /* bag left */
     + 1 /* b2b */ + 1 /* ren */ + GARBAGE_BUCKETS + 2 * PACKETS + 1 /* piece time */ + 1 /* height max */ + 1 /* hollows */
     + 11 /* hole column of the top garbage row, incl. none */ + 1 /* garbage rows standing */
-    + 1 /* ms until it can lock again (clear delay) */ + 1 /* ms since its last lock */;
+    + 1 /* ms until it can lock again (clear delay) */ + 1 /* in its clear delay */ + 1 /* ms since its last lock */;
 pub const SIDE: usize = PLANE + COLSUM + SIDE_SCALARS;
 
 /// Values the rule tools computed for this position (all optional tools default to zero).
@@ -56,9 +59,25 @@ pub struct Tools {
     pub mode: u8, pub stacked: f32,
     /// the REN well column of the current / last stack, plus one (0 = none)
     pub well1: u8,
+    /// woken-turn block (WAIT-THEORY 8, 9): all zero at a normal turn
+    pub wake: WakeFeat,
 }
 
-pub const TOOLS: usize = 2 + 2 * FC10_SECS + 1 + 4 + 2 + 3 + 1 + 11;
+/// A turn at which a waiting piece was woken: why, and the falling piece's state on its route (`stall-algo` PieceNow).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WakeFeat {
+    pub woken: bool, pub opp_locked: bool, pub opp_rose: bool, pub confirmed: bool,
+    pub x: i8, pub y: i8, pub rot: u8,
+    /// last successful input: 0 none / move, 1 rotation, 2 fifth-kick rotation
+    pub last: u8,
+    pub lock_timer_ms: f32, pub resets: u8, pub lowest: i8, pub gravity_left_frames: u16,
+    /// frames until the next input is allowed
+    pub input_wait_frames: u8,
+    pub used_hold: bool,
+}
+pub const WAKE: usize = 4 /* flags */ + 2 /* x, y */ + 4 /* rot */ + 2 /* last */ + 6 /* lock timer, resets, lowest, gravity, input wait, used hold */;
+
+pub const TOOLS: usize = 2 + 2 * FC10_SECS + 1 + 4 + 2 + 3 + 1 + 11 + WAKE;
 pub const GLOBAL: usize = 1 /* match time */ + 1 /* speed ratio */;
 pub const STATE: usize = 2 * SIDE + TOOLS + GLOBAL;
 
@@ -67,19 +86,19 @@ pub const STATE: usize = 2 * SIDE + TOOLS + GLOBAL;
 pub enum CandMode { Normal = 0, StartStack = 1, Stack = 2, Fire = 3, Ren = 4, Abort = 5 }
 pub const CAND_MODES: usize = 6;
 
-/// Waiting variants of a Normal placement (P6-3): the plain move, the same placement locked as late as the
-/// lock-down rules allow, or locked just before the next incoming garbage packet confirms.
+/// Wait candidates by deadline (WAIT-THEORY 5): the plain move, the longest stall, just before one of own garbage
+/// packets confirms, just before the opponent's clear delay ends, just before the time cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaitKind { None = 0, Max = 1, BeforeGarbage = 2 }
-pub const WAIT_KINDS: usize = 3;
+pub enum WaitKind { None = 0, Max = 1, BeforeConfirm = 2, BeforeOppClear = 3, BeforeCap = 4 }
+pub const WAIT_KINDS: usize = 5;
 
 /// What the candidate generator knows about one candidate.
 #[derive(Clone, Debug)]
 pub struct CandInfo {
     pub mode: CandMode,
     pub hold: bool,
-    /// time of the move (inputs + soft drop), lines cleared, attack sent (before cancels);
-    /// for a wait candidate `time_ms` is the lock time after ready (including the stall)
+    /// time from the decision to the lock (a plain move: inputs + soft drop; a wait: lt - now), lines cleared,
+    /// attack sent (before cancels)
     pub time_ms: u32, pub lines: u8, pub attack: u32,
     /// the board after the visible queue is placed by the candidate's line, forecast rise included
     /// (for a wait candidate the known garbage that confirms/rises until each wait lock is included)
@@ -90,14 +109,15 @@ pub struct CandInfo {
     pub dies: bool,
     /// the line's search value (rule eval, for the net to use or ignore), scaled to roughly unit range by the caller
     pub search_value: f32,
-    /// waiting marker (None = plain move), how much longer than the plain move the lock is delayed, and the
-    /// opponent's forecast gross attack (lines) locking in that extra waited window (0 for a plain move)
-    pub wait: WaitKind, pub waited_ms: u32, pub opp_wait_attack: f32,
+    /// wait deadline kind (None = plain move); ms from the decision to t_b (from then on the wait can no longer be
+    /// woken; 0 for a plain move); own garbage lines confirming by the lock (lock + clear delay if it clears; plain
+    /// moves too); the opponent's forecast gross attack (lines) locking in (now, lock]
+    pub wait: WaitKind, pub tb_ms: u32, pub confirm_by_lock: u32, pub opp_wait_attack: f32,
 }
 
 pub const CAND: usize = CAND_MODES + 1 /* hold */ + 1 /* time */ + 5 /* lines one-hot */ + 1 /* attack */
     + PLANE + COLSUM + 4 /* line len, rose, dies, search value */ + 2 /* height max, hollows */
-    + WAIT_KINDS + 2 /* waited ms, opponent forecast attack while waiting */;
+    + WAIT_KINDS + 3 /* t_b ms, own garbage confirming by the lock, opponent forecast attack until the lock */;
 
 fn plane(b: &Board, out: &mut Vec<f32>) {
     for y in 0..ROWS as i32 { for x in 0..COLS as i32 { out.push(if b.occupied(x, y) { 1.0 } else { 0.0 }); } }
@@ -141,15 +161,17 @@ fn side(p: &PlayerState, now: u32, out: &mut Vec<f32>) {
     for k in 0..7 { out.push(((bag >> k) & 1) as f32); }
     out.push(p.b2b as u8 as f32);
     out.push((p.ren + 1).clamp(0, 20) as f32 / 10.0);
+    // garbage already due (confirm_at <= now) counts as confirmed (it confirms at the next lock; WAIT-THEORY 8)
     let mut g = [0f32; GARBAGE_BUCKETS];
     g[0] = p.pending as f32;
     for inc in &p.incoming {
-        let dt = inc.confirm_at.saturating_sub(now);
+        if inc.confirm_at <= now { g[0] += inc.lines as f32; continue; }
+        let dt = inc.confirm_at - now;
         let b = if dt < 250 { 1 } else if dt < 500 { 2 } else if dt < 1000 { 3 } else { 4 };
         g[b] += inc.lines as f32;
     }
     for x in g { out.push(x / 10.0); }
-    let mut inc: Vec<_> = p.incoming.iter().collect();
+    let mut inc: Vec<_> = p.incoming.iter().filter(|g| g.confirm_at > now).collect();
     inc.sort_by_key(|g| g.confirm_at);
     for k in 0..PACKETS {
         match inc.get(k) {
@@ -162,7 +184,9 @@ fn side(p: &PlayerState, now: u32, out: &mut Vec<f32>) {
     out.push(crate::features::hollows(&p.board) as f32 / 10.0);
     onehot(Some(top_garbage_hole(p).unwrap_or(10)), 11, out);
     out.push((p.gmask & ((1u64 << 40) - 1)).count_ones() as f32 / 10.0);
-    out.push(p.ready_at.saturating_sub(now).min(2000) as f32 / 1000.0);
+    let can_lock_at = p.clear_end.unwrap_or(p.ready_at);
+    out.push(can_lock_at.saturating_sub(now).min(2000) as f32 / 1000.0);
+    out.push(p.clear_end.map_or(0.0, |c| (c > now) as u8 as f32));
     out.push(now.saturating_sub(p.last_lock).min(5000) as f32 / 1000.0);
 }
 
@@ -193,6 +217,15 @@ pub fn encode_state(me: &PlayerState, opp: &PlayerState, now: u32, t: &Tools, ou
     onehot(Some(t.mode.min(2) as usize), 3, out);
     out.push(t.stacked / 20.0);
     onehot(Some(if (1..=10).contains(&t.well1) { t.well1 as usize - 1 } else { 10 }), 11, out);
+    let w = &t.wake;
+    for b in [w.woken, w.opp_locked, w.opp_rose, w.confirmed] { out.push(b as u8 as f32); }
+    out.push(w.x as f32 / 10.0); out.push(w.y as f32 / 20.0);
+    onehot(if w.woken { Some(w.rot as usize & 3) } else { None }, 4, out);
+    onehot(if w.woken && w.last > 0 { Some(w.last.min(2) as usize - 1) } else { None }, 2, out);
+    out.push(w.lock_timer_ms / 500.0);
+    out.push(w.resets as f32 / 15.0); out.push(w.lowest as f32 / 20.0);
+    out.push(w.gravity_left_frames as f32 / 36.0); out.push(w.input_wait_frames as f32 / 3.0);
+    out.push(w.used_hold as u8 as f32);
     out.push(now as f32 / 180_000.0);
     out.push((avg_piece_ms(opp) / avg_piece_ms(me).max(1.0)).clamp(0.25, 4.0));
     debug_assert_eq!(out.len() - n0, STATE);
@@ -212,7 +245,8 @@ pub fn encode_cand(c: &CandInfo, out: &mut Vec<f32>) {
     out.push(c.after.height_max() as f32 / 20.0);
     out.push(crate::features::hollows(&c.after) as f32 / 10.0);
     onehot(Some(c.wait as usize), WAIT_KINDS, out);
-    out.push(c.waited_ms as f32 / 1000.0);
+    out.push(c.tb_ms.min(5000) as f32 / 1000.0);
+    out.push(c.confirm_by_lock as f32 / 10.0);
     out.push(c.opp_wait_attack / 10.0);
     debug_assert_eq!(out.len() - n0, CAND);
 }
@@ -252,15 +286,15 @@ mod tests {
         encode_state(&me, &opp, 1000, &Tools::default(), &mut w);
         assert_eq!(v, w);
         let c = CandInfo { mode: CandMode::Fire, hold: true, time_ms: 300, lines: 1, attack: 2, after: me.board, line_len: 6, rose: 0, dies: false, search_value: 0.5,
-                           wait: WaitKind::Max, waited_ms: 1200, opp_wait_attack: 3.0 };
+                           wait: WaitKind::Max, tb_ms: 1200, confirm_by_lock: 0, opp_wait_attack: 3.0 };
         let mut cv = Vec::new();
         encode_cand(&c, &mut cv);
         assert_eq!(cv.len(), CAND);
         assert_eq!(cv[CandMode::Fire as usize], 1.0);
-        let w0 = CAND - (WAIT_KINDS + 2);
-        assert_eq!(&cv[w0..w0 + WAIT_KINDS], &[0.0, 1.0, 0.0]);
+        let w0 = CAND - (WAIT_KINDS + 3);
+        assert_eq!(&cv[w0..w0 + WAIT_KINDS], &[0.0, 1.0, 0.0, 0.0, 0.0]);
         assert!((cv[w0 + WAIT_KINDS] - 1.2).abs() < 1e-6);
-        assert!((cv[w0 + WAIT_KINDS + 1] - 0.3).abs() < 1e-6);
+        assert!((cv[w0 + WAIT_KINDS + 2] - 0.3).abs() < 1e-6);
     }
 
     #[test]

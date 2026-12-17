@@ -46,6 +46,12 @@ fn cell_key(p: Piece, r: u8, x: i32, y: i32) -> u64 {
     (cs[0] as u64) | (cs[1] as u64) << 16 | (cs[2] as u64) << 32 | (cs[3] as u64) << 48
 }
 
+/// Identity of a placement for matching across move generators (WAIT-THEORY 6: the reachable set R): the final
+/// cells, the piece and the spin status. Two placements with the same key lock the same way.
+pub fn place_key(pl: &crate::board::Placement) -> u64 {
+    cell_key(pl.piece, pl.rot, pl.x as i32, pl.y as i32) ^ ((pl.piece as u64) << 58) ^ ((pl.spin as u64) << 62)
+}
+
 /// All placements of piece `p` (not using hold). `hold_flag` is copied into the moves.
 /// Fast version (identical output, see movegen_fast.rs and its differential test).
 pub fn gen_piece(board: &Board, p: Piece, hold_flag: bool, out: &mut Vec<Move>) {

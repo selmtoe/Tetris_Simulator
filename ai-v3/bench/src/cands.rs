@@ -72,7 +72,7 @@ fn info_from_parts(s: &CcSearch, cp: Option<&CancelPlan>, mv: &Move, val: i32, a
     let lines = { let mut b = s.root().board; b.place(mv.pl.piece, mv.pl.rot, mv.pl.x as i32, mv.pl.y as i32) as u8 };
     (*mv, CandInfo { mode, hold: mv.hold, time_ms: mv.time_ms, lines, attack: atk.max(0) as u32,
                      after, line_len, rose, dies: !alive, search_value: val as f32 / scale,
-                     wait: WaitKind::None, waited_ms: 0, opp_wait_attack: 0.0 })
+                     wait: WaitKind::None, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: 0.0 })
 }
 
 /// Root candidates of any search (Normal or Stack with its StackPlan), best value first, ties by the
@@ -112,7 +112,7 @@ pub fn normal_cands(v: &View, elapsed_slots: u8, s: &CcSearch, cp: Option<&Cance
 
 /// P6-3: waiting variants of the top `k` Normal candidates, appended after the plain ones: the same placement
 /// locked as late as the lock-down rules allow (`WaitKind::Max`) and locked just before the next incoming garbage
-/// packet confirms (`WaitKind::BeforeGarbage`). `after`/`rose` replay the same best line with the known
+/// packet confirms (`WaitKind::BeforeConfirm`). `after`/`rose` replay the same best line with the known
 /// pending/incoming garbage confirming during the delayed locks; `opp_wait_attack` is the opponent's forecast gross
 /// attack locking in the extra waited window (plain lock, wait lock].
 fn add_wait_cands(v: &View, s: &CcSearch, k: usize, out: &mut Vec<(Move, CandInfo)>) {
@@ -141,7 +141,7 @@ fn add_wait_cands(v: &View, s: &CcSearch, k: usize, out: &mut Vec<(Move, CandInf
         let opp_atk: f32 = fc.iter().filter(|&&(t, _)| t > lo && t <= hi).map(|&(_, l)| l as f32).sum();
         let info = CandInfo { mode: CandMode::Normal, hold: o.mv.hold, time_ms: o.mv.time_ms, lines: base.lines, attack: base.attack,
                               after, line_len: base.line_len, rose, dies: !alive, search_value: base.search_value,
-                              wait: o.kind, waited_ms: o.mv.time_ms.saturating_sub(base_mv.time_ms), opp_wait_attack: opp_atk };
+                              wait: o.kind, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: opp_atk };
         out.push((o.mv, info));
     }
 }
@@ -160,7 +160,7 @@ pub fn move_cand(v: &View, mv: &Move, mode: CandMode, plan: Option<&StackPlan>, 
     let (lines, atk, after, rose, alive) = advance_board(&root, mv, plan, cp);
     (*mv, CandInfo { mode, hold: mv.hold, time_ms: mv.time_ms, lines: lines.min(4) as u8, attack: atk.max(0) as u32,
                      after, line_len: 1, rose, dies: !alive, search_value,
-                     wait: WaitKind::None, waited_ms: 0, opp_wait_attack: 0.0 })
+                     wait: WaitKind::None, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: 0.0 })
 }
 
 #[cfg(test)]
@@ -344,7 +344,7 @@ mod tests {
             if info.wait == WaitKind::None { continue; }
             let base = cands.iter().find(|(bm, bi)| bi.wait == WaitKind::None && key(bm) == key(mv)).expect("plain base");
             assert!(info.time_ms >= base.1.time_ms, "wait {} < plain {}", info.time_ms, base.1.time_ms);
-            assert_eq!(info.waited_ms, info.time_ms - base.1.time_ms);
+
             assert!(info.opp_wait_attack >= 0.0);
             let base_mv = base.0;
             let opts = crate::wait::wait_options(&me, &base_mv, &routes, &rules);
@@ -353,7 +353,7 @@ mod tests {
                 if mv.hold { me.hold.or(me.queue.first().copied()) } else { None }, &o.route, &rules).unwrap();
             assert_eq!(key(&Move { pl, ..*mv }), key(mv), "route placement differs");
             assert!(t.abs_diff(info.time_ms) <= 1, "route lock {t} vs candidate {}", info.time_ms);
-            if info.wait == WaitKind::BeforeGarbage {
+            if info.wait == WaitKind::BeforeConfirm {
                 assert!(me.ready_at + info.time_ms < 1000, "before-garbage lock {} not before confirm", info.time_ms);
                 before_seen += 1;
             }
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(rose_max, 1);
         assert!(alive);
         assert_eq!(bmax.rows[0], v3core::board::FULL);
-        let tbefore = cands.iter().filter(|(_, ci)| ci.wait == WaitKind::BeforeGarbage).map(|(_, ci)| ci.time_ms).min().unwrap();
+        let tbefore = cands.iter().filter(|(_, ci)| ci.wait == WaitKind::BeforeConfirm).map(|(_, ci)| ci.time_ms).min().unwrap();
         let (bb, rose_before, _) = replay_line_waited(&me, &[base_mv], tbefore);
         assert_eq!(rose_before, 0);
         assert!(bb.rows.iter().all(|&r| r != v3core::board::FULL));

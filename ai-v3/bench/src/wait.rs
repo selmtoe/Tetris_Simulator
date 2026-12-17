@@ -133,7 +133,7 @@ pub fn wait_options(me: &PlayerState, m: &Move, routes: &[StallRoute], rules: &S
             if let Some(r) = route {
                 if r.lock_at_ms > m.time_ms && r.lock_at_ms <= target {
                     let mut w = *m; w.time_ms = r.lock_at_ms;
-                    out.push(WaitOption { kind: WaitKind::BeforeGarbage, mv: w, route: r });
+                    out.push(WaitOption { kind: WaitKind::BeforeConfirm, mv: w, route: r });
                 }
             }
         }
@@ -223,7 +223,7 @@ mod tests {
                     assert!(o.mv.time_ms >= m.time_ms);
                     match o.kind {
                         WaitKind::Max => { assert!(o.mv.time_ms > m.time_ms); max_seen += 1; }
-                        WaitKind::BeforeGarbage => {
+                        WaitKind::BeforeConfirm => {
                             assert!(me.ready_at + o.mv.time_ms < 2400, "not before confirm: {}", o.mv.time_ms);
                             assert!(o.mv.time_ms >= m.time_ms);
                             before_seen += 1;
