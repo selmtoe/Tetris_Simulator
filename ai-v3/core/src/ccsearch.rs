@@ -15,6 +15,13 @@ use crate::rules::score_lock;
 #[derive(Clone)]
 pub struct SB { pub board: Board, pub queue: Vec<Piece>, pub hold: Option<Piece>, pub b2b: bool, pub ren: i32, pub bag: u8, pub inc: u32 }
 
+/// Current-piece state for a root-restricted search: the piece is already at `(x, y, rot)` in
+/// v3core coordinates instead of at spawn (after an interrupted stall route). The root's first-ply
+/// moves are generated with [`crate::movegen::gen_piece_from`]. `already_held` = HOLD was already
+/// used for this piece (no hold alternative is generated at the root).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootState { pub x: i32, pub y: i32, pub rot: u8, pub already_held: bool }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Edge { mv: Move, rv: i32, atk: i32, child: u32 }
 
@@ -443,6 +450,9 @@ pub struct CcSearch {
     pub plan: Option<StackPlan>,
     /// Normal search: garbage schedule for the cancel-dodge terms (None = off)
     pub cancel: Option<CancelPlan>,
+    /// Root restriction: the current piece starts at this mid-board state instead of spawn
+    /// (None = normal spawn-based root; cleared when the tree is re-rooted).
+    pub root_state: Option<RootState>,
 }
 
 fn bag_after_push(bag: u8, p: Piece) -> u8 {
@@ -561,7 +571,7 @@ impl CcSearch {
             // a search expands at most `cap` nodes; two edges per node is a good initial arena size
             edge_pool: Vec::with_capacity(cap.min(1 << 17) * 2), spec_pool: Vec::new(),
             moves: Vec::with_capacity(160), gcache: GenCache::new(), kids_buf: Vec::with_capacity(160), order: Vec::with_capacity(160),
-            sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new(), plan: None, cancel: None };
+            sort_buf: Vec::new(), cur_buf: Vec::new(), next_buf: Vec::new(), ws_buf: Vec::new(), plan: None, cancel: None, root_state: None };
         s.nodes.push(Node::new(0, 0));
         s
     }
@@ -635,15 +645,22 @@ impl CcSearch {
 
     /// Children of a board whose queue[0] is the piece to play (and queue[1] known if hold empty).
     /// Appends to `out` (cleared first).
-    fn make_children(&self, sb: &S, moves: &mut Vec<Move>, gc: &mut GenCache, out: &mut Vec<Child>) {
+    fn make_children(&self, sb: &S, moves: &mut Vec<Move>, gc: &mut GenCache, out: &mut Vec<Child>, root: bool) {
         out.clear();
         if sb.qlen == 0 { return; }
         let cur = sb.q[0];
-        if crate::movegen::spawn(&sb.board, cur).is_none() { return; }
+        let root_state = if root { self.root_state } else { None };
         moves.clear();
-        moves.extend_from_slice(gc.get(&sb.board, cur));
+        if let Some(st) = root_state {
+            // The piece is already at a mid-board state: only placements reachable from there.
+            crate::movegen::gen_piece_from(&sb.board, cur, st.x, st.y, st.rot, false, moves);
+        } else {
+            if crate::movegen::spawn(&sb.board, cur).is_none() { return; }
+            moves.extend_from_slice(gc.get(&sb.board, cur));
+        }
+        let hold_allowed = root_state.map_or(true, |st| !st.already_held);
         let alt = match sb.hold { Some(h) => Some(h), None => sb.queue().get(1).copied() };
-        if let Some(a) = alt { if a != cur {
+        if hold_allowed { if let Some(a) = alt { if a != cur {
             // The hold variant of a move list equals the plain one with one more input
             // (+INPUT_MS) on every move: dedup comparisons shift by a constant, so the
             // order and the kept moves are the same. Fall back if inputs could wrap.
@@ -656,7 +673,7 @@ impl CcSearch {
                 let ctx = gc.ctx.as_ref().unwrap();
                 fast_gen_piece_ctx(ctx, a, true, moves);
             }
-        } }
+        } } }
         // Reuse the column bitboards and top height already computed by `BoardCtx` for this expanded board.
         let (col_p, h_p, parent_top) = match gc.ctx.as_ref() {
             Some(ctx) => (*ctx.cols(), ctx.heights(), ctx.top()),
@@ -814,13 +831,13 @@ impl CcSearch {
                 let mut c = *sb;
                 c.push(p);
                 c.bag = bag_after_push(sb.bag, p);
-                self.make_children(&c, &mut moves, &mut gc, &mut list);
+                self.make_children(&c, &mut moves, &mut gc, &mut list, id == 0);
                 let e = self.install(id, depth, &list, &mut order);
                 self.spec_pool.push((p, e));
             }
             Kids::Spec { start: spec_start, len: (self.spec_pool.len() as u32 - spec_start) as u8 }
         } else {
-            self.make_children(sb, &mut moves, &mut gc, &mut list);
+            self.make_children(sb, &mut moves, &mut gc, &mut list, id == 0);
             Kids::Known(self.install(id, depth, &list, &mut order))
         };
         self.moves = moves; self.gcache = gc; self.kids_buf = list; self.order = order;
@@ -1007,6 +1024,7 @@ impl CcSearch {
         self.root_s = S::from_sb(&new_root);
         self.root = new_root;
         self.w = w;
+        self.root_state = None;
         true
     }
 
@@ -1167,6 +1185,7 @@ impl CcSearch {
             ws_buf: Vec::new(),
             plan: None,
             cancel: None,
+            root_state: None,
         };
         for j in (0..built.nodes.len()).rev() {
             if built.nodes[j].kids != NONE { built.recompute(j as u32); }
@@ -1199,6 +1218,7 @@ impl CcSearch {
             ws_buf: Vec::new(),
             plan,
             cancel: None,
+            root_state: None,
         }
     }
 
@@ -1564,9 +1584,11 @@ pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label:
     pub pdiag: (u32, i32, i32),
     /// V3_VNET chooser: the search tree of the last Normal decision when `reuse` is off (`keep` holds it when reuse is
     /// on). Never used for rerooting; lets the chooser build candidates without changing the search behaviour.
-    pub last: Option<Box<CcSearch>> }
+    pub last: Option<Box<CcSearch>>,
+    /// Root restriction for [`CcStyleBot::choose_from_state`] (None = normal spawn root)
+    pub root_state: Option<RootState> }
 
-impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false, plan: None, cancel: None, fire_now: false, pdiag: (0, 0, 0), last: None } } }
+impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false, plan: None, cancel: None, fire_now: false, pdiag: (0, 0, 0), last: None, root_state: None } } }
 
 fn reuse_check() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1746,15 +1768,30 @@ impl CcStyleBot {
     /// Node count of the retained tree (0 when there is none).
     pub fn keep_node_count(&self) -> usize { self.keep.as_ref().map_or(0, |b| b.0.node_count()) }
 
+    /// Run the Normal search when the current piece is already at the mid-board `state`
+    /// (after an interrupted stall route): the root's first-ply moves are only the placements
+    /// reachable from there. Same weights, node budget and move choice as [`Bot::choose`]; the
+    /// bot's retained tree, seed and counters are left untouched.
+    pub fn choose_from_state(&self, v: &View, state: RootState) -> Option<Move> {
+        let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: false, strict_fail: false, plan: None, cancel: None, fire_now: false, pdiag: (0, 0, 0), last: None, root_state: Some(state) };
+        b.choose_inner(v)
+    }
+
     fn choose_inner(&mut self, v: &View) -> Option<Move> {
         self.seed = self.seed.wrapping_add(1);
         let mut w = self.w.clone();
         let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
         w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
-        let kept = self.keep.take().and_then(|b| { let (mut s, mv) = *b; if s.reroot(&mv, root_from_view(v), w.clone()) { Some(s) } else { None } });
+        let kept = if self.root_state.is_some() { None } else {
+            self.keep.take().and_then(|b| { let (mut s, mv) = *b; if s.reroot(&mv, root_from_view(v), w.clone()) { Some(s) } else { None } })
+        };
         if crate::cfg::var("V3_REUSE_DBG").is_ok() { eprintln!("REUSE {} kept {}", self.label, kept.as_ref().map_or(0, |s| s.node_count())); }
         let kept = if self.plan.is_some() || self.cancel.is_some() { None } else { kept };
-        let mut s = kept.unwrap_or_else(|| CcSearch::new_with_cap(root_from_view(v), w, self.seed, self.nodes.min(1 << 17)));
+        let mut s = kept.unwrap_or_else(|| {
+            let mut s = CcSearch::new_with_cap(root_from_view(v), w, self.seed, self.nodes.min(1 << 17));
+            s.root_state = self.root_state;
+            s
+        });
         s.plan = self.plan.clone();
         s.cancel = self.cancel.clone();
         if let Some(m) = &self.mlp {
@@ -1795,7 +1832,7 @@ impl CcStyleBot {
         if cands.is_empty() && !self.w.tall_ok {
             // every move was pruned by the height-22 safety margin, but the sim only ends the game when the
             // spawn area is blocked: search again with the sim's rule instead of giving up
-            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false, plan: None, cancel: self.cancel.clone(), fire_now: false, pdiag: (0, 0, 0), last: None };
+            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false, plan: None, cancel: self.cancel.clone(), fire_now: false, pdiag: (0, 0, 0), last: None, root_state: self.root_state };
             b.w.tall_ok = true;
             return b.choose(v);
         }
@@ -2384,5 +2421,63 @@ mod pv_line_tests {
             }
             assert!(checked >= 4);
         }
+    }
+}
+
+#[cfg(test)]
+mod root_state_tests {
+    use super::*;
+    use crate::movegen::gen_piece_from;
+
+    #[test]
+    fn root_state_restricts_first_ply_moves_to_the_reachable_set() {
+        let board = Board::from_strings(&["##........", "#...######", "##.#######"]);
+        let root = SB {
+            board,
+            queue: vec![Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z, Piece::I, Piece::O],
+            hold: None,
+            b2b: false,
+            ren: -1,
+            bag: 0,
+            inc: 0,
+        };
+        let state = RootState { x: 2, y: 10, rot: 2, already_held: true };
+        let mut s = CcSearch::new(root, crate::cceval::StdW::default(), 3);
+        s.root_state = Some(state);
+        for _ in 0..1000 {
+            if !s.think_once() { break; }
+        }
+        let mut allowed = Vec::new();
+        gen_piece_from(&board, Piece::T, state.x, state.y, state.rot, false, &mut allowed);
+        let cands = s.candidates();
+        assert!(!cands.is_empty());
+        for (mv, ..) in cands.iter() {
+            assert!(!mv.hold, "already-held root must not offer HOLD");
+            assert_eq!(mv.pl.piece, Piece::T);
+            assert!(allowed.iter().any(|a| a.pl == mv.pl && a.inputs == mv.inputs && a.time_ms == mv.time_ms),
+                "candidate {mv:?} is not reachable from the root state");
+        }
+    }
+
+    #[test]
+    fn root_state_search_works_with_a_blocked_spawn() {
+        // rows 19/20 block the spawn columns (3..6); a vertical I at x=0 can clear them.
+        let mut board = Board::default();
+        for y in 0..19 { board.rows[y] = 1; }
+        board.rows[19] = crate::board::FULL & !1;
+        board.rows[20] = crate::board::FULL & !1;
+        let mut me = crate::game::PlayerState::new(0, 4);
+        me.board = board;
+        me.current = Piece::I;
+        me.queue = vec![Piece::T, Piece::L, Piece::J, Piece::S];
+        me.hold = Some(Piece::Z);
+        me.seen = vec![Piece::I, Piece::T, Piece::L, Piece::J, Piece::S];
+        let opp = crate::game::PlayerState::new(1, 4);
+        let v = crate::game::View { me: &me, opp: &opp, now: 1000 };
+        let bot = CcStyleBot::new(5000);
+        let state = RootState { x: 0, y: 21, rot: 1, already_held: false };
+        assert!(board.fits(Piece::I, 1, 0, 21));
+        let mv = bot.choose_from_state(&v, state);
+        assert!(mv.is_some(), "restricted search returned no move with blocked spawn");
     }
 }

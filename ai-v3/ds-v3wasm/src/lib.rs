@@ -788,6 +788,25 @@ impl V3Bot {
         self.bot.choose(&View { me: &me, opp: &opp, now: snap.now })
     }
 
+    /// Re-decide the current piece from its actual state (a mid-board position after an
+    /// interrupted stall route). `x`, `y` and `rotation` use the simulator's piece coordinates
+    /// (the same convention as the returned move); `already_held` means HOLD was already used
+    /// for this piece, so no hold alternative is generated. Only placements reachable from the
+    /// given state are considered (the normal search with its root moves restricted). Does not
+    /// advance the decision counters or touch the retained tree.
+    pub fn rechoose(&mut self, snap: &Snapshot, x: i32, y: i32, rotation: u8, already_held: bool) -> Option<SimMove> {
+        let cur = snap.me.current?;
+        self.update_seen(&snap.me);
+        let now = effective_now(self.decisions, snap.now);
+        let (me, opp) = view_for(snap, &self.seen);
+        let rot = rotation % 4;
+        let (cx, cy) = from_sim(cur, rot, x, y);
+        let state = v3core::ccsearch::RootState { x: cx, y: cy, rot, already_held };
+        let mv = self.bot.choose_from_state(&View { me: &me, opp: &opp, now }, state)?;
+        self.last_nodes = self.nodes;
+        Some(to_sim(&mv, (mv.inputs as u32).max(1)))
+    }
+
     pub fn reset(&mut self) {
         self.bot.reset();
         self.bot.clear_bg();
@@ -946,6 +965,47 @@ pub unsafe extern "C" fn v3_node_count(bot: *const V3Bot) -> u32 {
         0
     } else {
         (*bot).last_nodes()
+    }
+}
+
+/// Like `v3_analyze`, but the snapshot's current piece is already at `(x, y, rotation)` instead of
+/// at spawn (simulator coordinates, the same convention as the returned move): only placements
+/// reachable from that state are considered. `already_held != 0` = HOLD was already used for this
+/// piece (no hold alternative). Same return codes as `v3_analyze`.
+#[no_mangle]
+pub unsafe extern "C" fn v3_rechoose(
+    bot: *mut V3Bot,
+    snapshot: *const u8,
+    snapshot_len: u32,
+    x: i32,
+    y: i32,
+    rotation: u32,
+    already_held: u32,
+    out: *mut V3Move,
+) -> u32 {
+    if bot.is_null() || out.is_null() {
+        return 2;
+    }
+    if rotation > 3 {
+        return 2;
+    }
+    let bytes = if snapshot.is_null() || snapshot_len == 0 {
+        return 2;
+    } else {
+        slice::from_raw_parts(snapshot, snapshot_len as usize)
+    };
+    let Some(snap) = decode_snapshot(bytes) else {
+        return 2;
+    };
+    let bot = &mut *bot;
+    let out = &mut *out;
+    *out = V3Move::default();
+    match bot.rechoose(&snap, x, y, rotation as u8, already_held != 0) {
+        Some(m) => {
+            fill_move(out, &m, bot.last_nodes());
+            1
+        }
+        None => 0,
     }
 }
 

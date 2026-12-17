@@ -1466,6 +1466,15 @@ pub mod switch {
             Some(mv)
         }
 
+        /// Re-decide the current piece from its actual mid-board `state` (after an interrupted
+        /// stall route): the normal search's root first-ply moves are restricted to the placements
+        /// reachable from there. The switch's mode, decision counters and background trees are
+        /// left untouched.
+        pub fn choose_from_state(&mut self, v: &View, state: v3core::ccsearch::RootState) -> Option<Move> {
+            let cc = self.normal.as_any_mut()?.downcast_mut::<v3core::ccsearch::CcStyleBot>()?;
+            cc.choose_from_state(v, state)
+        }
+
         // ------------------------------------------------------------------
         // Deterministic pace emulation: V3_PACE="bg=<N>,fg=<M>"
         //
