@@ -62,7 +62,13 @@ fn replay_line_waited(me: &PlayerState, moves: &[Move], first_lock_ms: u32) -> (
 }
 
 fn info_from_parts(s: &CcSearch, cp: Option<&CancelPlan>, mv: &Move, val: i32, atk: i32, after1: &v3core::board::Board, mode: CandMode, scale: f32) -> (Move, CandInfo) {
-    let (after, line_len, rose, alive) = s.pv_line(mv, cp).unwrap_or((*after1, 1, 0, true));
+    // V3_CAND_EQ=1 (adversarial review note 6): extend every candidate's line to the visible queue length with the
+    // rule eval's best placement per piece, so all candidate boards describe the same number of placed pieces
+    // (otherwise lower-ranked candidates have much shorter lines). Off by default.
+    let line = if v3core::cfg::var("V3_CAND_EQ").map_or(false, |x| x == "1") {
+        s.pv_line_filled(mv, cp, s.root().queue.len().min(u8::MAX as usize) as u8)
+    } else { s.pv_line(mv, cp) };
+    let (after, line_len, rose, alive) = line.unwrap_or((*after1, 1, 0, true));
     let lines = { let mut b = s.root().board; b.place(mv.pl.piece, mv.pl.rot, mv.pl.x as i32, mv.pl.y as i32) as u8 };
     (*mv, CandInfo { mode, hold: mv.hold, time_ms: mv.time_ms, lines, attack: atk.max(0) as u32,
                      after, line_len, rose, dies: !alive, search_value: val as f32 / scale,
@@ -365,5 +371,27 @@ mod tests {
         let (bb, rose_before, _) = replay_line_waited(&me, &[base_mv], tbefore);
         assert_eq!(rose_before, 0);
         assert!(bb.rows.iter().all(|&r| r != v3core::board::FULL));
+    }
+
+    #[test]
+    fn equalise_lines_to_visible_queue() {
+        let _g = crate::cfg_lock();
+        let me = PlayerState::new(11, 5);
+        let op = PlayerState::new(12, 5);
+        let v = View { me: &me, opp: &op, now: 0 };
+        let mut s = CcSearch::new(v3core::ccsearch::root_from_view(&v), StdW::default(), 3);
+        for _ in 0..3000 { s.think_once(); }
+        let saved = v3core::cfg::var("V3_CAND_EQ").ok();
+        v3core::cfg::set("V3_CAND_EQ", None);
+        let base = search_cands(&s, None, 8, 600.0, CandMode::Normal, true);
+        v3core::cfg::set("V3_CAND_EQ", Some("1"));
+        let eq = search_cands(&s, None, 8, 600.0, CandMode::Normal, true);
+        let eq2 = search_cands(&s, None, 8, 600.0, CandMode::Normal, true);
+        v3core::cfg::set("V3_CAND_EQ", saved.as_deref());
+        let target = s.root().queue.len() as u8;
+        assert_eq!(base.iter().map(|c| key(&c.0)).collect::<Vec<_>>(), eq.iter().map(|c| key(&c.0)).collect::<Vec<_>>());
+        assert!(eq.iter().all(|c| c.1.line_len == target || c.1.dies), "line lengths: {:?}", eq.iter().map(|c| c.1.line_len).collect::<Vec<_>>());
+        assert!(eq.iter().zip(&base).all(|(e, b)| e.1.line_len >= b.1.line_len));
+        assert!(eq.iter().zip(&eq2).all(|(a, b)| a.1.after == b.1.after));
     }
 }

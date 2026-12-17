@@ -1402,6 +1402,44 @@ impl CcSearch {
     /// the line never cancels garbage that already rose); with `cx_rise` the due rows rise inside the line (the
     /// tree's placements stand on the risen board), otherwise they rise at the end of the line.
     pub fn pv_line(&self, mv: &Move, cp: Option<&CancelPlan>) -> Option<(Board, u8, u8, bool)> {
+        self.pv_line_impl(mv, cp, 0)
+    }
+
+    /// [`CcSearch::pv_line`] with the line extended to `target_len` pieces: after the tree's best line ends (leaf or
+    /// unknown piece), keep placing visible pieces greedily with the rule eval (the best placement of the current piece
+    /// without hold; the held visible piece is played once the queue runs out), under the same garbage model as
+    /// `pv_line`. Stops early (with `alive = false`) when no visible piece can be placed.
+    pub fn pv_line_filled(&self, mv: &Move, cp: Option<&CancelPlan>, target_len: u8) -> Option<(Board, u8, u8, bool)> {
+        self.pv_line_impl(mv, cp, target_len)
+    }
+
+    /// Best greedy placement of `piece` on `sb` for the rule eval (no garbage rise applied by itself; the caller's
+    /// `cp`/`self.plan` advance matches the search tree's transition). Returns None when no move survives.
+    fn greedy_pick(&self, sb: &S, piece: Piece, hold_flag: bool, cp: Option<&CancelPlan>) -> Option<Move> {
+        let mut moves = Vec::with_capacity(64);
+        crate::movegen_fast::fast_gen_piece(&sb.board, piece, hold_flag, &mut moves);
+        let mut best: Option<(i32, (u8, u8, i8, i8, u8, bool), Move)> = None;
+        for m in moves.iter() {
+            if crate::rules::lock_out(&m.pl) { continue; }
+            let mut c = *sb;
+            let (lines, _attack, b2b_cont, pc, _rose, alive) = match cp {
+                None => { let r = advance_p(&mut c, m, self.plan.as_ref()); (r.0, r.1, r.2, r.3, r.4, r.5) }
+                Some(cp) => { let r = advance_c(&mut c, m, cp, self.w.cx_rise); (r.0, r.1, r.2, r.3, r.4, r.5) }
+            };
+            if !alive { continue; }
+            let hmax = c.board.height_max();
+            let (col, h) = board_cols_heights(&c.board, hmax);
+            let ticks = m.inputs as i32 + 2 * m.soft_rows as i32;
+            let rv = reward(&self.w, lines, m.pl.spin, pc, b2b_cont, c.ren, ticks, m.pl.piece, hmax);
+            let sv = static_value_cols(&self.w, &c.board, &h, &col, c.b2b, 0, None, None);
+            let score = sv + rv;
+            let key = (m.pl.piece as u8, m.pl.rot, m.pl.x, m.pl.y, m.pl.spin as u8, m.hold);
+            if best.as_ref().map_or(true, |b| score > b.0 || (score == b.0 && key < b.1)) { best = Some((score, key, *m)); }
+        }
+        best.map(|b| b.2)
+    }
+
+    fn pv_line_impl(&self, mv: &Move, cp: Option<&CancelPlan>, fill_to: u8) -> Option<(Board, u8, u8, bool)> {
         let k0 = self.nodes[0].kids;
         if k0 == NONE { return None; }
         let Kids::Known(r0) = self.kids[k0 as usize] else { return None };
@@ -1441,6 +1479,25 @@ impl CcSearch {
             step(&mut sb, &b.mv);
             len = len.saturating_add(1);
             node = b.child;
+        }
+        while len < fill_to {
+            if sb.qlen > 0 {
+                let cur = sb.q[0];
+                let Some(m) = self.greedy_pick(&sb, cur, false, cp) else { alive = false; break };
+                step(&mut sb, &m);
+            } else if let Some(h) = sb.hold {
+                // the queue is empty: an unknown next piece is drawn and immediately held, so the visible held piece is played
+                let mut c = sb;
+                c.push(Piece::I); // placeholder for the unknown draw (never placed)
+                let Some(m) = self.greedy_pick(&c, h, true, cp) else { alive = false; break };
+                step(&mut c, &m);
+                c.hold = None; // do not play the placeholder as a visible piece
+                sb = c;
+            } else {
+                alive = false;
+                break;
+            }
+            len = len.saturating_add(1);
         }
         let mut board = sb.board;
         if late > 0 { alive &= board.shift_up_solid(late as usize); rose += late; }
@@ -2291,6 +2348,34 @@ mod pv_line_tests {
                 if !alive { continue; }
                 // a real board: no full rows, and the cells add up (4 per piece, 10 per risen solid row, minus clears)
                 // (the risen garbage stands in as solid rows at the bottom)
+                assert!((rose as usize..40).all(|y| b.rows[y] != crate::board::FULL), "full row left: seed {seed} rise {rise}");
+                let added = cells(&me.board) + 4 * len as u32 + 10 * rose as u32;
+                assert!(added >= cells(&b) && (added - cells(&b)) % 10 == 0, "cells: seed {seed} rise {rise} {added} {}", cells(&b));
+                assert!(rose <= 6);
+                checked += 1;
+            }
+            assert!(checked >= 4);
+        }
+    }
+
+    #[test]
+    fn filled_line_reaches_visible_queue() {
+        for (seed, rise) in [(7u64, true), (8, false)] {
+            let me = PlayerState::new(seed, 5);
+            let op = PlayerState::new(seed + 100, 5);
+            let v = View { me: &me, opp: &op, now: 0 };
+            let mut w = crate::cceval::StdW::default();
+            w.cx_rise = rise;
+            let mut s = CcSearch::new(root_from_view(&v), w, 3);
+            let cp = CancelPlan { ev: vec![(1, 4), (3, 2)], opp: vec![], clear_slots: 2, vuln_slots: 4 };
+            s.cancel = Some(cp.clone());
+            for _ in 0..5000 { s.think_once(); }
+            let target = s.root().queue.len() as u8;
+            let mut checked = 0;
+            for (mv, ..) in s.candidates().iter().take(12) {
+                let (b, len, rose, alive) = s.pv_line_filled(mv, Some(&cp), target).unwrap();
+                if !alive { continue; }
+                assert_eq!(len, target, "seed {seed} rise {rise}");
                 assert!((rose as usize..40).all(|y| b.rows[y] != crate::board::FULL), "full row left: seed {seed} rise {rise}");
                 let added = cells(&me.board) + 4 * len as u32 + 10 * rose as u32;
                 assert!(added >= cells(&b) && (added - cells(&b)) % 10 == 0, "cells: seed {seed} rise {rise} {added} {}", cells(&b));
