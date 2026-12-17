@@ -642,11 +642,12 @@ pub fn view_for(snap: &Snapshot, seen: &[Piece]) -> (PlayerState, PlayerState) {
 
 /// The opponent's history for the 7-bag position: the worker sees only its window, but every drawn piece before
 /// the current one was placed or is in hold, so the window starts at draw index `pieces + hold`. Only the length mod
-/// 7 and the window's own pieces are ever read (the current bag's leftover), so the earlier part is padding.
+/// 7, the length and the window's own pieces are ever read, so the earlier part is padding.
 pub fn opp_seen(o: &SnapPlayer) -> Vec<Piece> {
     let w = initial_seen(o);
     let i0 = o.pieces as usize + o.hold.is_some() as usize;
-    let mut s = vec![Piece::I; i0 % 7];
+    // padded to the real draw count, so its length compares with ours (the survival fork's shared future)
+    let mut s = vec![Piece::I; i0];
     s.extend_from_slice(&w);
     s
 }
@@ -1506,7 +1507,7 @@ mod history_tests {
         o.pieces = 9;
         o.hold = Some(p('T'));
         let s = opp_seen(&o);
-        assert_eq!(s.len() % 7, (10 + 8) % 7);
+        assert_eq!(s.len(), 10 + 8);
         // the last (len % 7) entries are the start of the current bag = real window pieces
         let k = s.len() % 7;
         assert_eq!(chars(&s[s.len() - k..]), "TLIJ");
