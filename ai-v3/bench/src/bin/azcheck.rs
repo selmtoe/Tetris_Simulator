@@ -2,6 +2,7 @@
 //!   azcheck layout                      -> the encoder layout as JSON (train/az_model.py reads it)
 //!   azcheck check <net.az> <io>         -> Rust net vs the PyTorch outputs in <io> (max abs difference)
 //!   azcheck speed <net.az> [cands=64]   -> ms per position (state + cands candidates)
+//!   azcheck rand <out.az> [seed]        -> a random-weights net (smoke tests for V3_VNET)
 use v3core::encode::*;
 use v3core::vnet::{Scratch, VNet};
 
@@ -45,6 +46,12 @@ fn main() {
             for _ in 0..reps { acc += net.eval(&st, &ca, &mut s)[0].logit; }
             println!("{:.3} ms per position ({k} candidates) [{acc}]", t0.elapsed().as_secs_f64() * 1000.0 / reps as f64);
         }
-        _ => eprintln!("usage: azcheck layout | check <net.az> <io> | speed <net.az> [cands]"),
+        Some("rand") => {
+            let seed: u32 = a.get(3).and_then(|x| x.parse().ok()).unwrap_or(1);
+            let b = bench::chooser::random_weights_bytes(seed);
+            std::fs::write(&a[2], &b).unwrap();
+            println!("wrote {} bytes (random weights, seed {seed}) to {}", b.len(), a[2]);
+        }
+        _ => eprintln!("usage: azcheck layout | check <net.az> <io> | speed <net.az> [cands] | rand <out.az> [seed]"),
     }
 }

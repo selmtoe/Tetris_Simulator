@@ -450,6 +450,23 @@ fn bag_after_push(bag: u8, p: Piece) -> u8 {
     full & !(1 << p as u8)
 }
 
+/// One move from a root position with a garbage schedule (candidate boards): returns (lines, attack,
+/// board after, garbage rows risen, alive). `plan` = StackPlan (same model as the stack search); otherwise
+/// `cp` = CancelPlan (its due rows rise inside the move). Without a schedule no garbage rises.
+pub fn advance_board(root: &SB, mv: &Move, plan: Option<&StackPlan>, cp: Option<&CancelPlan>) -> (u32, u32, Board, u8, bool) {
+    let mut sb = S::from_sb(root);
+    if let Some(pl) = plan {
+        let r = advance_p(&mut sb, mv, Some(pl));
+        return (r.0, r.1, sb.board, r.4, r.5);
+    }
+    if let Some(c) = cp {
+        let r = advance_c(&mut sb, mv, c, true);
+        return (r.0, r.1, sb.board, r.4, r.5);
+    }
+    let r = advance_s(&mut sb, mv);
+    (r.0, r.1, sb.board, 0, true)
+}
+
 /// Apply a move to a search board. Returns (lines, attack, b2b_bonus, pc).
 pub fn advance(sb: &mut SB, mv: &Move) -> (u32, u32, bool, bool) {
     let cur = sb.queue.remove(0);
@@ -1370,9 +1387,14 @@ impl CcSearch {
             .iter().find(|e| e.mv == *mv && self.edge_val(e).is_some())?;
         let mut sb = S::from_sb(&self.root);
         let in_tree = self.w.cx_rise;
+        // without a CancelPlan a StackPlan search (V3_PLAN) already rises inside the line
+        let plan = if cp.is_none() { self.plan.as_ref() } else { None };
         let (mut rose, mut late, mut alive) = (0u32, 0u32, true);
         let mut step = |sb: &mut S, m: &Move| match cp {
-            None => { advance_p(sb, m, None); }
+            None => {
+                let r = advance_p(sb, m, plan);
+                rose += r.4 as u32; alive &= r.5;
+            }
             Some(c) => {
                 if in_tree {
                     let r = advance_c(sb, m, c, true); rose += r.4 as u32; alive &= r.5;
@@ -1460,9 +1482,12 @@ pub struct CcStyleBot { pub nodes: usize, pub w: StdW, pub seed: u64, pub label:
     /// choose (None = off; the search then runs exactly as without the mode)
     pub cancel: Option<CancelPlan>,
     /// V3_PLAN diagnostics of the last decision: (moves that survive, root stop value, best move value)
-    pub pdiag: (u32, i32, i32) }
+    pub pdiag: (u32, i32, i32),
+    /// V3_VNET chooser: the search tree of the last Normal decision when `reuse` is off (`keep` holds it when reuse is
+    /// on). Never used for rerooting; lets the chooser build candidates without changing the search behaviour.
+    pub last: Option<Box<CcSearch>> }
 
-impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false, plan: None, cancel: None, fire_now: false, pdiag: (0, 0, 0) } } }
+impl CcStyleBot { pub fn new(nodes: usize) -> CcStyleBot { CcStyleBot { nodes, w: StdW::default(), seed: 7, label: format!("own{}k", nodes / 1000), mlp: None, nn_scale: 100.0, keep: None, reuse: reuse_on(), strict_fail: false, plan: None, cancel: None, fire_now: false, pdiag: (0, 0, 0), last: None } } }
 
 fn reuse_check() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1664,6 +1689,7 @@ impl CcStyleBot {
 
     fn finish_search(&mut self, v: &View, s: CcSearch) -> Option<Move> {
         self.fire_now = false;
+        self.last = None;
         let mut cands = s.candidates();
         if self.plan.as_ref().map_or(false, |p| p.fire) {
             // fire when stopping here is worth at least the best move (dead moves are gone already)
@@ -1680,11 +1706,17 @@ impl CcStyleBot {
         self.strict_fail = false;
         let strict = self.w.st_floor && crate::cfg::var("V3_STRICT").map_or(false, |x| x == "1");
         let pvs: Vec<(Move, Board)> = if strict { cands.iter().map(|c| (c.0, s.pv_board(&c.0).unwrap_or(c.4))).collect() } else { Vec::new() };
-        self.keep = if self.reuse { cands.first().map(|c| Box::new((s, c.0))) } else { None };
+        if self.reuse {
+            self.keep = cands.first().map(|c| Box::new((s, c.0)));
+        } else {
+            self.keep = None;
+            // V3_VNET chooser: keep the tree for the candidate list (no effect when V3_VNET is not set)
+            if !cands.is_empty() && crate::cfg::var("V3_VNET").is_ok() { self.last = Some(Box::new(s)); }
+        }
         if cands.is_empty() && !self.w.tall_ok {
             // every move was pruned by the height-22 safety margin, but the sim only ends the game when the
             // spawn area is blocked: search again with the sim's rule instead of giving up
-            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false, plan: None, cancel: self.cancel.clone(), fire_now: false, pdiag: (0, 0, 0) };
+            let mut b = CcStyleBot { nodes: self.nodes, w: self.w.clone(), seed: self.seed, label: self.label.clone(), mlp: self.mlp.clone(), nn_scale: self.nn_scale, keep: None, reuse: self.reuse, strict_fail: false, plan: None, cancel: self.cancel.clone(), fire_now: false, pdiag: (0, 0, 0), last: None };
             b.w.tall_ok = true;
             return b.choose(v);
         }

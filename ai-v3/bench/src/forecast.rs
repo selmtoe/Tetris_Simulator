@@ -358,6 +358,7 @@ mod tests {
 
     #[test]
     fn deterministic_same_input_same_output() {
+        let _g = crate::cfg_lock();
         let (me, op) = midgame();
         let v = View { me: &me, opp: &op, now: 5000 };
         let a = forecast(&v, 4, 12345);
@@ -377,6 +378,7 @@ mod tests {
 
     #[test]
     fn real_hidden_bag_is_not_read() {
+        let _g = crate::cfg_lock();
         let (me, mut op) = midgame();
         let v0 = View { me: &me, opp: &op, now: 5000 };
         let a = forecast(&v0, 4, 777);
@@ -391,6 +393,7 @@ mod tests {
 
     #[test]
     fn sample_stats_and_tools_fill() {
+        let _g = crate::cfg_lock();
         let (me, op) = midgame();
         let v = View { me: &me, opp: &op, now: 5000 };
         let one = forecast(&v, 1, 99);
@@ -413,6 +416,7 @@ mod tests {
 
     #[test]
     fn empty_board_zero_forecast_like() {
+        let _g = crate::cfg_lock();
         let me = PlayerState::new(1, 5);
         let op = PlayerState::new(2, 5);
         let v = View { me: &me, opp: &op, now: 0 };
@@ -426,6 +430,7 @@ mod tests {
 
     #[test]
     fn ren_fuel_gives_positive_opp_burst() {
+        let _g = crate::cfg_lock();
         let mut me = PlayerState::new(1, 5);
         let mut op = PlayerState::new(2, 5);
         // 6 fuel rows: side columns filled, columns 3..6 (the 4-wide well) open.
@@ -448,6 +453,7 @@ mod tests {
 
     #[test]
     fn native_timing() {
+        let _g = crate::cfg_lock();
         let (me, op) = midgame();
         let v = View { me: &me, opp: &op, now: 5000 };
         let _ = forecast(&v, 4, 1); // warm up

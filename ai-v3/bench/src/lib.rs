@@ -65,12 +65,20 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
 
 
 pub mod cands;
+pub mod chooser;
 pub mod forecast;
 pub mod pc;
 pub mod wait;
 
 /// Test setup shared by the cancel-plan tests: inline tuned theta (no file system / cwd needed) and the
 /// default forecast off (garbage schedule = our pending + incoming).
+/// Tests that change the process-wide settings hold this lock (cargo runs tests in parallel threads).
+#[cfg(test)]
+pub(crate) fn cfg_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 pub(crate) fn test_theta() {
     use std::sync::Once;
@@ -142,6 +150,7 @@ pub fn start_for(seed: u64) -> Option<v3core::board::Board> {
 pub mod switch {
     use std::sync::{Arc, Mutex};
     use v3core::ccsearch::{CcSearch, CcStyleBot, NormalSpec, StackPlan, StackSpec};
+    use v3core::encode::{CandInfo, CandMode};
     use v3core::features::{features_full, plan_floor, side_summary, NF};
     use v3core::game::{Bot, View};
     use v3core::movegen::Move;
@@ -203,12 +212,23 @@ pub mod switch {
         /// a stacking decision after the stack search: Normal = abort, Ren = fire now, Stack = stack on
         StackStep,
     }
+    /// One candidate for the chooser: a move and what its generator knows about it (`CandInfo::mode` says whether
+    /// it is a Normal move or a mode candidate from another generator: start stacking / stack / fire / abort).
+    pub type Cand = (Move, v3core::encode::CandInfo);
     /// Replaces the switch's rule answers at its mode decisions (learned chooser, forced alternatives for training).
     /// Without a chooser (`Switch::chooser = None`) the switch plays exactly as before.
     pub trait ModeChooser: Send {
         /// `n` = this decision's index (0-based: the switch's decision counter before this decision, the same
         /// numbering as `Switch::force` / `abort_at`); `rule` = what the rules decided.
         fn choose_mode(&mut self, v: &View, at: ModeAt, n: u32, rule: Mode) -> Mode;
+        /// Whether the switch should build `Switch::candidates` (Normal + mode candidates) and offer it to
+        /// `choose_candidate` at every decision. The default (false) keeps the rule path exact (rule-only and
+        /// forced-mode choosers).
+        fn wants_candidates(&self) -> bool { false }
+        /// Pick a candidate index from the full list at decision `n`. `rule` = index of the rule (production)
+        /// choice in `cands` (the first candidate: the production move of the decision's mode).
+        /// None = keep the rules (the switch then plays exactly the production path).
+        fn choose_candidate(&mut self, _v: &View, _n: u32, _cands: &[Cand], _rule: usize) -> Option<usize> { None }
         fn box_clone(&self) -> Box<dyn ModeChooser>;
     }
     /// P2-2: force given answers at given decisions (n, at) -> mode; the rules everywhere else.
@@ -217,6 +237,18 @@ pub mod switch {
     impl ModeChooser for ForcedModes {
         fn choose_mode(&mut self, _v: &View, at: ModeAt, n: u32, rule: Mode) -> Mode {
             self.0.iter().find(|f| f.0 == n && f.1 == at).map_or(rule, |f| f.2)
+        }
+        fn wants_candidates(&self) -> bool { false }
+        fn box_clone(&self) -> Box<dyn ModeChooser> { Box::new(self.clone()) }
+    }
+    /// P2-3: pick candidate `i` from `Switch::candidates` at given decisions n; the rules everywhere else.
+    #[derive(Clone, Default)]
+    pub struct ForcedCandidates(pub Vec<(u32, usize)>);
+    impl ModeChooser for ForcedCandidates {
+        fn choose_mode(&mut self, _v: &View, _at: ModeAt, _n: u32, rule: Mode) -> Mode { rule }
+        fn wants_candidates(&self) -> bool { true }
+        fn choose_candidate(&mut self, _v: &View, n: u32, _cands: &[Cand], _rule: usize) -> Option<usize> {
+            self.0.iter().find(|f| f.0 == n).map(|f| f.1)
         }
         fn box_clone(&self) -> Box<dyn ModeChooser> { Box::new(self.clone()) }
     }
@@ -1163,6 +1195,239 @@ pub mod switch {
             m
         }
 
+        /// P2-3: the candidate list at this decision: Normal moves (the production Normal search tree, its top
+        /// move first) followed by the mode candidates the Switch can take here, in this fixed order:
+        /// Normal mode -> StartStack; Stack mode -> Stack (keep stacking), Fire, Abort; Ren mode -> Ren.
+        /// All moves come from searches the Switch already runs (reusing `bg_next` / `bg_stack` when present);
+        /// ties are broken by the placement key. Does not mutate the switch (repeated calls give the same list).
+        pub fn candidates(&mut self, v: &View) -> Vec<(Move, CandInfo)> {
+            let k = crate::cands::CAND_K;
+            let scale = crate::cands::CAND_SCALE;
+            let mut out = self.cand_normal_list(v);
+            let normal_top = out.first().map(|c| (c.0, c.1.clone()));
+            match self.mode {
+                Mode::Normal => {
+                    let well = self.cand_start_well(v);
+                    if let Some((s, _plan)) = self.cand_stack_search(v, well) {
+                        out.extend(crate::cands::search_cands(&s, None, k, scale, CandMode::StartStack, false));
+                    }
+                }
+                Mode::Stack => {
+                    let mut well = self.stack.w.st_well as i32;
+                    if !(0..=6).contains(&well) { well = self.cand_start_well(v); }
+                    let stack = self.cand_stack_search(v, well);
+                    let plan_for = stack.as_ref().and_then(|(_, p)| p.clone());
+                    if let Some((s, _)) = stack.as_ref() {
+                        out.extend(crate::cands::search_cands(s, None, k, scale, CandMode::Stack, false));
+                    }
+                    if let Some((mv, val)) = self.cand_ren_move(v, well) {
+                        let c = stack.as_ref()
+                            .and_then(|(s, _)| crate::cands::cand_for_move(s, None, &mv, CandMode::Fire, scale))
+                            .unwrap_or_else(|| crate::cands::move_cand(v, &mv, CandMode::Fire, plan_for.as_ref(), None, val));
+                        out.push(c);
+                    }
+                    if let Some((mv, mut info)) = normal_top.clone() {
+                        info.mode = CandMode::Abort;
+                        out.push((mv, info));
+                    }
+                }
+                Mode::Ren => {
+                    let mut well = self.stack.w.st_well as i32;
+                    if !(0..=6).contains(&well) { well = self.cand_start_well(v); }
+                    if let Some((mv, val)) = self.cand_ren_move(v, well) {
+                        let plan = if v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1") { Some(build_plan(v, well)) } else { None };
+                        out.push(crate::cands::move_cand(v, &mv, CandMode::Ren, plan.as_ref(), None, val));
+                    }
+                }
+                Mode::Done => {}
+            }
+            out
+        }
+
+        /// Well a stack start would choose now (the same rule as the start block).
+        fn cand_start_well(&self, v: &View) -> i32 {
+            match v3core::cfg::var("V3_WELL").ok().and_then(|x| x.parse::<i8>().ok()) {
+                Some(w) => w as i32,
+                None => self.pick_well(v.me) as i32,
+            }
+        }
+
+        /// Normal candidates from a clone of the Normal bot (production search setup and move selection),
+        /// reusing `bg_next` when it specializes on this position. The production move is placed first.
+        fn cand_normal_list(&mut self, v: &View) -> Vec<(Move, CandInfo)> {
+            let mut cc = match self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+                Some(b) => b.clone(),
+                None => return Vec::new(),
+            };
+            // the same garbage schedule `set_normal_cancel` installs before the production search
+            if self.cx_on {
+                let cp = build_cancel_plan(v);
+                let w = &cc.w;
+                let rise_only = w.cx_own == 0 && w.cx_reach == 0 && w.cx_wait == 0 && w.cx_ocan == 0;
+                cc.cancel = if rise_only && cp.ev.is_empty() { None } else { Some(cp) };
+            }
+            cc.reuse = true; // retain the finished tree for the candidate list (does not change the search)
+            let cp_info = cc.cancel.clone();
+            let bg = self.bg_next.clone();
+            let (m_prod, tree) = {
+                let (spec, hit) = cc.spec_begin_with_bg(v, bg);
+                let m = if hit { cc.spec_finish_now(v, spec) } else { cc.spec_finish(v, spec) };
+                (m, cc.keep.take().map(|b| b.0))
+            };
+            let k = crate::cands::CAND_K;
+            let scale = crate::cands::CAND_SCALE;
+            let mut out = match tree.as_ref() {
+                Some(s) => crate::cands::normal_cands(v, 0, s, cp_info.as_ref(), k, scale),
+                None => Vec::new(),
+            };
+            if let Some(m) = m_prod {
+                if let Some(pos) = out.iter().position(|c| c.0 == m) {
+                    let c = out.remove(pos);
+                    out.insert(0, c);
+                } else if let Some(s) = tree.as_ref() {
+                    if let Some(c) = crate::cands::cand_for_move(s, cp_info.as_ref(), &m, CandMode::Normal, scale) {
+                        out.insert(0, c);
+                    }
+                }
+                if out.first().map_or(true, |c| c.0 != m) {
+                    out.insert(0, crate::cands::move_cand(v, &m, CandMode::Normal, None, cp_info.as_ref(), 0.0));
+                }
+            }
+            out
+        }
+
+        /// A stacker search at this position with the given well: reuse a matching `bg_stack` tree,
+        /// otherwise run the stacker search the decision would run. Returns the tree and its StackPlan.
+        fn cand_stack_search(&self, v: &View, well: i32) -> Option<(CcSearch, Option<StackPlan>)> {
+            let me = v.me;
+            let plan_on = v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1");
+            let plan = if plan_on { Some(build_plan(v, well)) } else { None };
+            let g0 = v3core::features::well_floor(&me.board, well);
+            let h0 = v3core::features::side_holes_from(&me.board, well, g0);
+            let hc = v3core::features::garbage_hole(&me.board, me.gmask, well).map_or(-1, |x| x as i8);
+            let mut w = self.stack.w.clone();
+            w.st_well = well as i8;
+            let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
+            w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
+            w.st_h0 = h0; w.st_hc = hc; w.st_g0 = g0;
+            let next_seed = self.stack.seed.wrapping_add(1);
+            if let Some(bg) = self.bg_stack.as_ref() {
+                let shape_ok = bg.well == well && bg.w.st_h0 == h0 && bg.w.st_hc == hc && bg.w.st_g0 == g0;
+                let plan_ok = matches!(&plan, Some(p) if plan_compatible(&bg.plan, p)) && self.stack.mlp.is_none();
+                if shape_ok && plan_ok {
+                    let mut s = bg.s.clone();
+                    let bg_plan = bg.plan.clone();
+                    if s.specialize_new_piece(v3core::ccsearch::root_from_view(v), w.clone(), Some(bg_plan)) && s.node_count() > 1 {
+                        s.plan = plan.clone();
+                        return Some((s, plan));
+                    }
+                }
+            }
+            let mut s = CcSearch::new_with_cap(v3core::ccsearch::root_from_view(v), w, next_seed, self.stack.nodes.min(1 << 17));
+            s.plan = plan.clone();
+            if let Some(m) = &self.stack.mlp {
+                let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                s.nn = Some(v3core::ccsearch::NnCtx { mlp: m.clone(), scale: self.stack.nn_scale, opp, root_pending: me.pending });
+            }
+            let mut fails = 0;
+            while s.node_count() < self.stack.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+            Some((s, plan))
+        }
+
+        /// The REN executor's move at this position (same choice `ren_move` would make): its expected REN
+        /// length and move. Falls back to the renner search when the executor has no clearing placement.
+        fn cand_ren_move(&self, v: &View, well: i32) -> Option<(Move, f32)> {
+            let rexec = v3core::cfg::var("V3_REXEC").map_or(true, |x| x != "0");
+            if rexec {
+                if let Some((val, m)) = ren_exec_best(v, well) { return Some((m, val)); }
+            }
+            let mut rn = self.renner.clone();
+            rn.choose(v).map(|m| (m, 1.0))
+        }
+
+        /// Update the stacker's root shape terms / plan for the current position (bookkeeping after a
+        /// candidate mode choice, mirroring the Stack branch).
+        fn stack_shape_reset(&mut self, v: &View, well: i32) {
+            let g0 = v3core::features::well_floor(&v.me.board, well);
+            let h0 = v3core::features::side_holes_from(&v.me.board, well, g0);
+            let hc = v3core::features::garbage_hole(&v.me.board, v.me.gmask, well).map_or(-1, |x| x as i8);
+            self.stack.w.st_h0 = h0; self.stack.w.st_hc = hc; self.stack.w.st_g0 = g0;
+            self.stack.plan = if v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1") { Some(build_plan(v, well)) } else { None };
+            self.stack.keep = None;
+        }
+
+        /// P2-3: play a chosen candidate and apply its mode transition / bookkeeping.
+        fn apply_candidate(&mut self, v: &View, mv: Move, cmode: CandMode) -> Option<Move> {
+            let old = self.mode;
+            match cmode {
+                CandMode::Normal => {
+                    if old == Mode::Stack {
+                        self.mode = Mode::Normal;
+                        self.last_end = (self.n + 1).max(1);
+                    } else {
+                        self.mode = Mode::Normal;
+                    }
+                }
+                CandMode::StartStack => {
+                    self.mode = Mode::Stack; self.sp = 0;
+                    {
+                        let mut i = self.info.lock().unwrap();
+                        i.starts += 1; i.stack_pieces += 1;
+                        if let Some((b1, b2, bal)) = i.flat_save.take() {
+                            self.stack.w.bumpiness = b1; self.stack.w.bumpiness_sq = b2; self.stack.w.st_balance = bal;
+                        }
+                    }
+                    let well = self.cand_start_well(v);
+                    self.stack.w.st_well = well as i8;
+                    self.max_h = self.max_h0;
+                    if !(2..=4).contains(&well) {
+                        let edge_cap: i32 = v3core::cfg::var("V3_MAXH_EDGE").ok().and_then(|x| x.parse().ok()).unwrap_or(18);
+                        self.max_h = self.max_h.min(edge_cap);
+                    }
+                    self.sp = 1;
+                    self.stack.seed = self.stack.seed.wrapping_add(1);
+                    self.stack_shape_reset(v, well);
+                }
+                CandMode::Stack => {
+                    if old != Mode::Stack { self.mode = Mode::Stack; self.sp = 0; }
+                    let mut well = self.stack.w.st_well as i32;
+                    if !(0..=6).contains(&well) { well = self.cand_start_well(v); self.stack.w.st_well = well as i8; }
+                    self.sp += 1;
+                    self.info.lock().unwrap().stack_pieces += 1;
+                    self.stack.seed = self.stack.seed.wrapping_add(1);
+                    self.stack_shape_reset(v, well);
+                }
+                CandMode::Fire => {
+                    if old == Mode::Stack {
+                        let mut well = self.stack.w.st_well as i32;
+                        if !(0..=6).contains(&well) { well = self.cand_start_well(v); }
+                        let p = plan_floor(&v.me.board, 4, Some(well));
+                        let mut i = self.info.lock().unwrap();
+                        i.stack_pieces = i.stack_pieces.saturating_sub(1);
+                        self.sp = self.sp.saturating_sub(1);
+                        i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 13;
+                    }
+                    self.mode = Mode::Ren;
+                    if v.me.ren >= 0 { self.ren_started = true; }
+                    self.ren_wait = self.ren_wait.saturating_add(1);
+                }
+                CandMode::Abort => {
+                    if old == Mode::Stack {
+                        self.info.lock().unwrap().aborts += 1;
+                        self.last_end = (self.n + 1).max(1);
+                    }
+                    self.mode = Mode::Normal;
+                }
+                CandMode::Ren => {
+                    self.mode = Mode::Ren;
+                    if v.me.ren >= 0 { self.ren_started = true; }
+                    self.ren_wait = self.ren_wait.saturating_add(1);
+                }
+            }
+            self.n += 1;
+            Some(mv)
+        }
+
         // ------------------------------------------------------------------
         // Deterministic pace emulation: V3_PACE="bg=<N>,fg=<M>"
         //
@@ -1609,6 +1874,7 @@ pub mod switch {
             if self.mode == Mode::Normal && !self.surv_off && v3core::cfg::var("V3_NFORK").map_or(false, |x| x == "1") { return self.nfork_pick(v, m); }
             m
         }
+
         /// The Normal search's garbage schedule for this decision (cancel-dodge / rise mode only). Set before a
         /// speculative search begins too, so the stepped (browser) search runs on the same schedule.
         fn set_normal_cancel(&mut self, v: &View) {
@@ -1653,6 +1919,17 @@ pub mod switch {
         }
 
         fn choose_impl_mode(&mut self, v: &View, precomputed_ofc: Option<f32>, mut spec: Option<NormalSpec>, timed: bool) -> Option<Move> {
+            // P2-3: a chooser that wants candidate indices picks from the full candidate list at this decision
+            if self.chooser.as_ref().map_or(false, |c| c.wants_candidates()) {
+                let pick = {
+                    let cands = self.candidates(v);
+                    match self.chooser.as_mut().and_then(|c| c.choose_candidate(v, self.n, &cands, 0)) {
+                        Some(i) => cands.get(i).map(|c| (c.0, c.1.mode)),
+                        None => None,
+                    }
+                };
+                if let Some((mv, cmode)) = pick { return self.apply_candidate(v, mv, cmode); }
+            }
             let me = v.me;
             // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision
             let skip_g: Option<u32> = v3core::cfg::var("V3_ATSKIP").ok().and_then(|x| x.parse().ok());
@@ -2149,9 +2426,14 @@ pub mod switch {
         let mut base = base;
         if let Some(n) = v3core::cfg::var("V3_NORMAL_NODES").ok().and_then(|x| x.parse().ok()) { base.nodes = n; }
         let info = Arc::new(Mutex::new(BranchInfo::default()));
+        // V3_VNET: install the net chooser (unset -> no chooser, the switch plays exactly as before)
+        let chooser: Option<Box<dyn ModeChooser>> = match v3core::cfg::var("V3_VNET") {
+            Ok(p) if !p.trim().is_empty() => Some(Box::new(crate::chooser::VNetChooser::from_env())),
+            _ => None,
+        };
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser: None }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
