@@ -118,6 +118,7 @@ fn player_state(p: &SnapPlayer, seen: &[Piece]) -> PlayerState {
     ps.pieces = p.pieces;
     ps.ready_at = 0;
     ps.last_pieces_ms = if p.avg_piece_ms > 0 { vec![p.avg_piece_ms] } else { Vec::new() };
+    ps.last_base_ms = ps.last_pieces_ms.clone();
     ps.seen = seen.to_vec();
     ps
 }

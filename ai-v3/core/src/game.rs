@@ -87,7 +87,10 @@ pub struct PlayerState {
     pub cleared: u32,
     pub attack_total: u32,
     pub prev_ren: i32, pub max_ren: i32, pub tspins: u32, pub tetrises: u32, pub ren_hist: [u32; 16],
-    pub last_pieces_ms: Vec<u32>, // time per piece (recent)
+    pub last_pieces_ms: Vec<u32>, // time per piece (recent): operation time + line clear delay when it cleared
+    /// operation time per piece (recent, same pieces as `last_pieces_ms`): the move's fastest input time from spawn,
+    /// no clear delay and no waiting (WAIT-THEORY 4.3)
+    pub last_base_ms: Vec<u32>,
     pub seen: Vec<Piece>,    // every piece drawn so far, in order (public information)
     pub gmask: u64,          // bit y = board row y is a garbage row that rose (kept through line clears)
     /// measurement only: own attack lines spent cancelling own confirmed (pending) / unconfirmed (incoming) garbage
@@ -115,7 +118,7 @@ impl PlayerState {
         seen.extend_from_slice(&queue);
         PlayerState { board: Board::default(), current, queue, hold: None, b2b: false, ren: -1, pending: 0,
                       incoming: Vec::new(), ready_at: 0, last_lock: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0, prev_ren: -1, max_ren: -1, tspins: 0, tetrises: 0, ren_hist: [0; 16],
-                      last_pieces_ms: Vec::new(), seen, gmask: 0, cx_pend: 0, cx_inc: 0, clear_end: None, bag }
+                      last_pieces_ms: Vec::new(), last_base_ms: Vec::new(), seen, gmask: 0, cx_pend: 0, cx_inc: 0, clear_end: None, bag }
     }
     pub fn total_incoming(&self) -> u32 { self.pending + self.incoming.iter().map(|g| g.lines).sum::<u32>() }
     fn confirm(&mut self, t: u32) {
@@ -268,6 +271,8 @@ pub fn apply_move_at(st: &mut PlayerState, mv: &Move, t_lock: u32, base_time_ms:
     st.prev_ren = st.ren;
     st.last_pieces_ms.push(base_time_ms + if lines > 0 { game_rules().line_clear_ms } else { 0 });
     if st.last_pieces_ms.len() > 8 { st.last_pieces_ms.remove(0); }
+    st.last_base_ms.push(base_time_ms);
+    if st.last_base_ms.len() > 8 { st.last_base_ms.remove(0); }
     st.advance_piece();
     (info, t_lock)
 }

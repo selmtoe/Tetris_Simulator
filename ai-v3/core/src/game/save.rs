@@ -9,7 +9,7 @@ use crate::piece::{Spin, ALL_PIECES};
 
 const MAGIC: &[u8; 4] = b"V3MS";
 /// 3 (2026-12-17): planned locks carry base_time_ms; waiting players (WAIT-THEORY 7)
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 
 struct W(Vec<u8>);
 impl W {
@@ -73,7 +73,7 @@ fn put_player(w: &mut W, p: &PlayerState) {
     w.u32(p.pieces); w.u32(p.sent); w.u32(p.received); w.u32(p.cleared); w.u32(p.attack_total);
     w.i32(p.prev_ren); w.i32(p.max_ren); w.u32(p.tspins); w.u32(p.tetrises);
     for &x in p.ren_hist.iter() { w.u32(x); }
-    w.u32s(&p.last_pieces_ms); w.pieces(&p.seen); w.u64(p.gmask); w.u32(p.cx_pend); w.u32(p.cx_inc);
+    w.u32s(&p.last_pieces_ms); w.u32s(&p.last_base_ms); w.pieces(&p.seen); w.u64(p.gmask); w.u32(p.cx_pend); w.u32(p.cx_inc);
     w.u64(p.bag.rng.0); w.pieces(&p.bag.buf); w.pieces(&p.bag.pre);
 }
 
@@ -89,10 +89,10 @@ fn get_player(r: &mut R) -> Result<PlayerState, String> {
     let pieces = r.u32()?; let sent = r.u32()?; let received = r.u32()?; let cleared = r.u32()?; let attack_total = r.u32()?;
     let prev_ren = r.i32()?; let max_ren = r.i32()?; let tspins = r.u32()?; let tetrises = r.u32()?;
     let mut ren_hist = [0u32; 16]; for x in ren_hist.iter_mut() { *x = r.u32()?; }
-    let last_pieces_ms = r.u32s()?; let seen = r.pieces()?; let gmask = r.u64()?; let cx_pend = r.u32()?; let cx_inc = r.u32()?;
+    let last_pieces_ms = r.u32s()?; let last_base_ms = r.u32s()?; let seen = r.pieces()?; let gmask = r.u64()?; let cx_pend = r.u32()?; let cx_inc = r.u32()?;
     let bag = Bag { rng: Rng(r.u64()?), buf: r.pieces()?, pre: r.pieces()? };
     Ok(PlayerState { board, current, queue, hold, b2b, ren, pending, incoming, ready_at, last_lock, alive, pieces, sent, received,
-                     cleared, attack_total, prev_ren, max_ren, tspins, tetrises, ren_hist, last_pieces_ms, seen, gmask, cx_pend, cx_inc, clear_end: None, bag })
+                     cleared, attack_total, prev_ren, max_ren, tspins, tetrises, ren_hist, last_pieces_ms, last_base_ms, seen, gmask, cx_pend, cx_inc, clear_end: None, bag })
 }
 
 impl MatchState {

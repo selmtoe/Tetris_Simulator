@@ -138,12 +138,10 @@ fn colsum(b: &Board, out: &mut Vec<f32>) {
 
 fn onehot(i: Option<usize>, n: usize, out: &mut Vec<f32>) { for k in 0..n { out.push(if Some(k) == i { 1.0 } else { 0.0 }); } }
 
-/// Average time per piece without the line-clear delay (so a running REN does not look like slow play).
+/// Average operation time per piece (no line-clear delay, so a running REN does not look like slow play).
 fn avg_piece_ms(p: &PlayerState) -> f32 {
-    if p.last_pieces_ms.is_empty() { return 250.0; }
-    let lc = crate::rules::rules().line_clear_ms;
-    let s: u32 = p.last_pieces_ms.iter().map(|&x| if x >= lc + 50 { x - lc } else { x }.max(50)).sum();
-    s as f32 / p.last_pieces_ms.len() as f32
+    if p.last_base_ms.is_empty() { return 250.0; }
+    p.last_base_ms.iter().map(|&x| x.max(50)).sum::<u32>() as f32 / p.last_base_ms.len() as f32
 }
 
 /// Hole column of the highest risen garbage row still on the board (None = no garbage row).

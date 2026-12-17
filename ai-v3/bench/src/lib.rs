@@ -453,7 +453,9 @@ pub mod switch {
     pub fn build_plan(v: &View, well: i32) -> v3core::ccsearch::StackPlan {
         let pw = plan_w();
         let me = v.me;
-        let slot = if me.last_pieces_ms.is_empty() { 250.0 } else { (me.last_pieces_ms.iter().sum::<u32>() as f32 / me.last_pieces_ms.len() as f32).clamp(150.0, 400.0) };
+        // one slot = our operation time per piece; clears are added by clear_slots (WAIT-THEORY 4.3: the old slot had
+        // the clear delay in it too, so a clearing piece counted it twice)
+        let slot = if me.last_base_ms.is_empty() { 250.0 } else { (me.last_base_ms.iter().sum::<u32>() as f32 / me.last_base_ms.len() as f32).clamp(150.0, 400.0) };
         let ply = |t: u32| (((t.saturating_sub(v.now)) as f32 / slot).ceil() as i32).clamp(1, 60) as u8;
         let mut ev: Vec<(u8, u32)> = Vec::new();
         if me.pending > 0 { ev.push((1, me.pending)); }
@@ -495,7 +497,9 @@ pub mod switch {
         let pw = plan_w();
         let me = v.me;
         let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
-        let slot = avg(me).clamp(150.0, 400.0);
+        // slot: operation time only, clear_slots adds the clears (as in build_plan); vuln_slots keeps the opponent's
+        // real time per piece (its next lock comes after its clear delay)
+        let slot = if me.last_base_ms.is_empty() { 250.0 } else { (me.last_base_ms.iter().sum::<u32>() as f32 / me.last_base_ms.len() as f32).clamp(150.0, 400.0) };
         let ply = |t: u32| (((t.saturating_sub(v.now)) as f32 / slot).ceil() as i32).clamp(1, 60) as u8;
         let merge = |mut ev: Vec<(u8, u32)>| {
             ev.sort();
@@ -857,11 +861,10 @@ pub mod switch {
                     tt += m.time_ms + if lines > 0 { v3core::rules::rules().line_clear_ms } else { 0 };
                     if tt > until + 2000 { break; }
                 }
-                // speed: the opponent's observed piece times (a clearing move's 750 ms clear delay taken off) against the
-                // mean rule input time of the simulated moves
-                let obs = &o.last_pieces_ms;
+                // speed: the opponent's observed operation times against the mean rule input time of the simulated moves
+                let obs = &o.last_base_ms;
                 let scale = if obs.len() >= 3 && !mv.is_empty() {
-                    let ob: f32 = obs.iter().map(|&x| if x >= 800 { x - v3core::rules::rules().line_clear_ms } else { x }.max(50)).sum::<u32>() as f32 / obs.len() as f32;
+                    let ob: f32 = obs.iter().map(|&x| x.max(50)).sum::<u32>() as f32 / obs.len() as f32;
                     let sim: f32 = mv.iter().map(|m| m.0).sum::<u32>().max(1) as f32 / mv.len() as f32;
                     (ob / sim).clamp(0.3, 5.0)
                 } else { 1.0 };
@@ -894,7 +897,8 @@ pub mod switch {
             let wfloor = v3core::features::well_floor(&me.board, well);
             let side_spawn: i32 = (3..=6).filter(|&c| c < well || c >= well + 4).map(|c| hs[c as usize] + extra_h).max().unwrap_or(0);
             let level = |k: i32| -> f32 { (side_spawn - k).max(wfloor + 1) as f32 };
-            let piece_ms = if me.last_pieces_ms.is_empty() { 250 } else { me.last_pieces_ms.iter().sum::<u32>() / me.last_pieces_ms.len() as u32 };
+            // every REN piece clears: operation time + clear delay (the old real-time average already had the delay in it)
+            let piece_ms = if me.last_base_ms.is_empty() { 250 } else { me.last_base_ms.iter().sum::<u32>() / me.last_base_ms.len() as u32 };
             let until = v.now + delay_ms + fuel.max(0) as u32 * (piece_ms + v3core::rules::rules().line_clear_ms) + 500;
             let tl = self.opp_timeline(v, until);
             if v3core::cfg::var("V3_SURV_DBG").is_ok() { eprintln!("SURVTL now {} fuel {} delay {} top {} pend {} inc {:?} opp_ms {:?} tl {:?}", v.now, fuel, delay_ms, me.board.height_max(), me.pending, me.incoming.iter().map(|g| (g.confirm_at, g.lines)).collect::<Vec<_>>(), v.opp.last_pieces_ms, tl); }
@@ -2558,11 +2562,11 @@ mod cancel_plan_tests {
     fn cancel_plan_shift_and_candidate_view() {
         crate::test_theta();
         let mut me = PlayerState::new(1, 5);
-        me.last_pieces_ms = vec![200];
+        me.last_pieces_ms = vec![200]; me.last_base_ms = vec![200];
         me.pending = 2;
         me.incoming = vec![Incoming { lines: 1, confirm_at: 400 }, Incoming { lines: 3, confirm_at: 1000 }];
         let mut op = PlayerState::new(2, 5);
-        op.last_pieces_ms = vec![200];
+        op.last_pieces_ms = vec![200]; op.last_base_ms = vec![200];
         let v = View { me: &me, opp: &op, now: 0 };
 
         let cp = build_cancel_plan(&v);
