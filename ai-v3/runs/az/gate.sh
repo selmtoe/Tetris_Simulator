@@ -7,6 +7,10 @@
 #   weights  VNet weights file (default: $V3_VNET); without one the candidate runs with the rule chooser only
 # env: THREADS (default: nproc), SEED (seed0 override), OUT_DIR, GATE_ME / GATE_OPP (bot spec overrides),
 #      V3_VNET_LAMBDA / V3_VNET_EPS (passed through to the chooser)
+# Pass rule (decided 2026-12-17): fewer losses than production (draws do not count against it; the chooser's score
+# is P(win) - 3 P(loss), a draw is 0). Also look at the draw rate and REN starts per game, so a net that dodges
+# into draws or stops starting REN is caught. Run it again with GATE_OPP=pool:openren and GATE_OPP=pool:pc
+# (evaluation-only opponents; PC opponents are never in the training mix).
 #
 # The simulator/production environment is sourced from runs/long1/env.sh. The candidate is the switch built from
 # $ME (with V3_VNET), the production opponent is $OPP (the same ownK spec with pc=0). Results are parsed from
@@ -21,7 +25,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 ORIG_PWD="$PWD"
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 

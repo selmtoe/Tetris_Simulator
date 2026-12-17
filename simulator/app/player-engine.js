@@ -761,9 +761,8 @@ hold() {
         this.canHold = false;
         this.lastMoveWasRotation = false;
         this.holdActionUsed = true;
-        // The gravity countdown runs on through a hold (the piece that comes out keeps the falling rhythm; the
-        // stall-route planner assumes the same). Only the lock-down state starts fresh.
-        const gravityTimerAtHold = this.gravityTimer;
+        // The piece that comes out of HOLD starts with a fresh gravity countdown, like a spawn (measured in
+        // Puyo Puyo Tetris 2, ai-v3/runs/p64; the stall-route planner assumes the same).
         if (this.holdPiece) {
             [this.player.pieceType, this.holdPiece] = [this.holdPiece, this.player.pieceType];
             this.player.rotation = 0;
@@ -791,7 +790,7 @@ hold() {
             this.canHold = false;
         }
 
-        this.gravityTimer = gravityTimerAtHold;
+        this.gravityTimer = gameSettings.gravity;
 
         if (window.PCFinder && typeof window.PCFinder.onHold === 'function') {
             window.PCFinder.onHold(this);
@@ -847,8 +846,12 @@ hold() {
         this.specialMoveText = [];
         let moveText = '';
 
+        // Lock out (PPT2, measured in ai-v3/runs/p64): a piece that locks with every cell at row 21 or above (board
+        // rows 0..19 here, the AI's y >= 20) ends the game, like the AI's rules::lock_out.
+        const lockedOut = shape.every(b => Math.floor(this.player.y + b[1]) <= BOARD_HEIGHT - 21);
         for (const b of shape) { const bx = Math.floor(this.player.x + b[0]), by = Math.floor(this.player.y + b[1]);
 if (by >= 0) this.board[by][bx] = this.player.pieceType; }
+        if (lockedOut) { this.gameOver = true; return; }
         
         if (gameState === 'PLAYING') {
             logCurrentGameState(this);
@@ -1127,7 +1130,7 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         this.executeAiMove(plain, { rechooseFromState: true });
         return true;
     }
-    processGarbageQueue() { const now = performance.now(); for (let i = this.garbageQueue.length - 1; i >= 0; i--) { if (now - this.garbageQueue[i].receivedTime > gameSettings.garbageGrace) { this.pendingGarbage += this.garbageQueue[i].lines; this.garbageQueue.splice(i, 1); } } }
+    processGarbageQueue() { const now = performance.now(); for (let i = this.garbageQueue.length - 1; i >= 0; i--) { if (now - this.garbageQueue[i].receivedTime >= gameSettings.garbageGrace) { this.pendingGarbage += this.garbageQueue[i].lines; this.garbageQueue.splice(i, 1); } } }
     
     riseGarbage() {
         if (this.pendingGarbage <= 0) return;
@@ -1138,11 +1141,11 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         // starts in a fresh random column.
         this.lastGarbageHoleX = Math.floor(Math.random() * BOARD_WIDTH);
         
-        for (let i = 0; i < this.pendingGarbage; i++) {
-            if (this.board[0].some(cell => cell !== null)) {
-                this.gameOver = true;
-                return;
-            }
+        // All pending rows rise at once (PPT2 raised 35 rows in one lock, ai-v3/runs/p64). Blocks pushed out of the
+        // top of the 40-row board end the game after the rise, like the AI's Board::rise.
+        const pushedOut = this.pendingGarbage >= BOARD_HEIGHT
+            || this.board.slice(0, this.pendingGarbage).some(row => row.some(cell => cell !== null));
+        for (let i = 0; i < Math.min(this.pendingGarbage, BOARD_HEIGHT); i++) {
             if (Math.random() < gameSettings.garbageRandomness) {
                 this.lastGarbageHoleX = Math.floor(Math.random() * BOARD_WIDTH);
             }
@@ -1154,6 +1157,7 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
             garbageRose = true;
         }
         this.pendingGarbage = 0;
+        if (pushedOut) { this.gameOver = true; return; }
 
         // Garbage changes every placement in the retained Cold Clear DAG.
         // A route still in flight re-chooses from the current piece state on the new board;

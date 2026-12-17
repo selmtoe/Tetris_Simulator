@@ -2,7 +2,9 @@
 //!
 //! Our side is the production Switch (`make_switch(me, 600, 99, None, V3_MAXH)`); the opponent is drawn per game
 //! from a deterministic mix: itself (another production Switch), the production opponent spec (env `OPP`, default
-//! matching runs/long1/env.sh) and an attack-heavy own spec. Each game has a deterministic seed and:
+//! matching runs/long1/env.sh), an attack-heavy own spec and an opening-REN opponent (`pool:openren`, 10 %: real
+//! opponents start REN early; no PC opponent in training, the opponent model assumes the opponent never PCs).
+//! Each game has a deterministic seed and:
 //! - at most one forced decision: ForcedModes forces "start stacking" at one random Switch decision index
 //!   (`--force-min/--force-max`, inclusive); positions before the forced decision get no outcome label;
 //! - an opening REN ban window (`--ban-min-ms/--ban-max-ms`, randomized per game from the seed): during the window
@@ -28,12 +30,13 @@ const DEFAULT_ME: &str = "own30#theta=runs/tune5/theta_snap_0850.json;ren=20";
 const DEFAULT_OPP: &str = "own30#theta=runs/tune5/theta_snap_0850.json;ren=20;pc=0";
 /// Attack-heavy own spec: more nodes, no REN-root bonus, no perfect-clear term (pure attack play).
 const DEFAULT_ATTACK: &str = "own60#theta=runs/tune5/theta_snap_0850.json;ren=0;pc=0";
-const MIX_SELF: u32 = 40;
-const MIX_PROD: u32 = 30;
+const MIX_SELF: u32 = 35;
+const MIX_PROD: u32 = 25;
 const MIX_ATTACK: u32 = 30;
+const MIX_OPENREN: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mix { SelfPlay, ProdOpp, Attack }
+enum Mix { SelfPlay, ProdOpp, Attack, OpenRen }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GameSetup { seed: u64, mix: Mix, ban_until: u32, forced_n: Option<u32> }
@@ -41,8 +44,9 @@ struct GameSetup { seed: u64, mix: Mix, ban_until: u32, forced_n: Option<u32> }
 fn setup_for(g: usize, seed0: u64, ban_min_ms: u32, ban_max_ms: u32, force_min: u32, force_max: u32) -> GameSetup {
     let seed = seed0.wrapping_add(g as u64);
     let mut rng = Rng::new(seed ^ 0xA2D0_0001_0001_A2D0);
-    let roll = rng.below(MIX_SELF + MIX_PROD + MIX_ATTACK);
-    let mix = if roll < MIX_SELF { Mix::SelfPlay } else if roll < MIX_SELF + MIX_PROD { Mix::ProdOpp } else { Mix::Attack };
+    let roll = rng.below(MIX_SELF + MIX_PROD + MIX_ATTACK + MIX_OPENREN);
+    let mix = if roll < MIX_SELF { Mix::SelfPlay } else if roll < MIX_SELF + MIX_PROD { Mix::ProdOpp }
+        else if roll < MIX_SELF + MIX_PROD + MIX_ATTACK { Mix::Attack } else { Mix::OpenRen };
     let ban_until = if ban_max_ms > ban_min_ms {
         ban_min_ms + rng.below(ban_max_ms - ban_min_ms + 1)
     } else { ban_max_ms };
@@ -174,7 +178,7 @@ fn main() {
     std::fs::create_dir_all(&a.out_dir).expect("out_dir");
     let max_h: i32 = v3core::cfg::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let stats = Arc::new(Mutex::new((0u32, 0u32, 0u32, 0u64, 0u64, [0u32; 3])));
+    let stats = Arc::new(Mutex::new((0u32, 0u32, 0u32, 0u64, 0u64, [0u32; 4])));
     let t0 = std::time::Instant::now();
     let mut hs = Vec::new();
     for _ in 0..a.threads {
@@ -204,6 +208,7 @@ fn main() {
                 }
                 Mix::ProdOpp => bench::make_bot(&a.opp_prod),
                 Mix::Attack => bench::make_bot(&a.opp_attack),
+                Mix::OpenRen => bench::make_bot("pool:openren"),
             };
             let recs = Arc::new(Mutex::new(Vec::<Record>::new()));
             let actor = ActorBot { sw, k_cands: a.cands, search_scale: a.cand_scale, out: recs.clone() };
@@ -233,7 +238,7 @@ fn main() {
                 let mut s = stats.lock().unwrap();
                 match r.winner { Some(0) => s.0 += 1, Some(_) => s.1 += 1, None => s.2 += 1 }
                 s.3 += n_rec as u64; s.4 += n_valid as u64;
-                s.5[match setup.mix { Mix::SelfPlay => 0, Mix::ProdOpp => 1, Mix::Attack => 2 }] += 1;
+                s.5[match setup.mix { Mix::SelfPlay => 0, Mix::ProdOpp => 1, Mix::Attack => 2, Mix::OpenRen => 3 }] += 1;
             }
             eprintln!("g{g} seed{} mix{:?} ban{} forced{} winner={:?} t={} recs={} valid={}",
                       setup.seed, setup.mix, setup.ban_until, forced.map_or("-".into(), |(n, t)| format!("{n}@{t}")),
@@ -242,8 +247,8 @@ fn main() {
     }
     for h in hs { h.join().unwrap(); }
     let s = stats.lock().unwrap();
-    println!("games {} W {} L {} D {} records {} valid {} mix self/prod/attack {}/{}/{} elapsed {:.1}s",
-             s.0 + s.1 + s.2, s.0, s.1, s.2, s.3, s.4, s.5[0], s.5[1], s.5[2], t0.elapsed().as_secs_f64());
+    println!("games {} W {} L {} D {} records {} valid {} mix self/prod/attack/openren {}/{}/{}/{} elapsed {:.1}s",
+             s.0 + s.1 + s.2, s.0, s.1, s.2, s.3, s.4, s.5[0], s.5[1], s.5[2], s.5[3], t0.elapsed().as_secs_f64());
 }
 
 #[cfg(test)]
@@ -257,13 +262,13 @@ mod tests {
         let b = setup_for(7, 100, 0, 20_000, 4, 30);
         assert_eq!(a, b);
         assert_eq!(a.seed, 107);
-        let mut seen = [false; 3];
+        let mut seen = [false; 4];
         for g in 0..100 {
             let s = setup_for(g, 100, 0, 20_000, 4, 30);
             assert!(s.ban_until <= 20_000);
             let n = s.forced_n.unwrap();
             assert!((4..=30).contains(&n));
-            seen[match s.mix { Mix::SelfPlay => 0, Mix::ProdOpp => 1, Mix::Attack => 2 }] = true;
+            seen[match s.mix { Mix::SelfPlay => 0, Mix::ProdOpp => 1, Mix::Attack => 2, Mix::OpenRen => 3 }] = true;
         }
         assert!(seen.iter().all(|&x| x));
     }

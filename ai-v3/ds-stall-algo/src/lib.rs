@@ -48,7 +48,8 @@ impl Default for StallRules {
         StallRules {
             lock_ms: 500,
             max_resets: 15,
-            gravity_ms: 1000,
+            // Puyo Puyo Tetris 2 VS: 36-37 frames per row, constant through a match (runs/p64, 2026-12-17).
+            gravity_ms: 600,
             soft_ms: 50,
             input_ms: 50,
             frame_ms: 16.67,
@@ -441,7 +442,8 @@ pub fn simulate<R: RouteRef + ?Sized, RB: Borrow<StallRules>>(
                     sim.lock_timer = 0.0;
                     sim.resets = 0;
                     sim.lowest = bottom_row(alt, 0, ny);
-                    // Gravity timer is engine-wide state and is not reset by HOLD/spawn.
+                    // HOLD gives the new piece a fresh gravity timer (measured in PPT2, runs/p64).
+                    sim.gravity_rem = sim.gravity_frames;
                     can_hold = false;
                     used_hold = true;
                 }
@@ -1873,12 +1875,10 @@ pub fn stall_routes<RB: Borrow<StallRules>>(
     if let (Some(altp), Some(cur)) = (alt, cur_max.as_ref()) {
         if altp != piece && cur.hold_best.is_some() {
             let (h_frame, h_state) = cur.hold_best.unwrap();
-            // The held piece inherits the engine-wide gravity countdown at the HOLD frame.
-            let h_seed_rem: u16 = if is_air(h_state) {
-                1
-            } else {
-                unpack_g(h_state).grem
-            };
+            // The held piece starts with a fresh gravity countdown (0 = fresh), like a spawn: measured in
+            // Puyo Puyo Tetris 2 (runs/p64, 2026-12-17), the piece that comes out of HOLD first falls a full
+            // gravity interval after the HOLD.
+            let h_seed_rem: u16 = 0;
             if let Some(alt_max) = search_max(board, altp, rules, der.input_frames as u8, h_seed_rem) {
                 if let Some(alt_min) = search_min(board, altp, rules, true) {
                     // Old piece prefix: all actions leading to h_state (all happen before h_frame).
