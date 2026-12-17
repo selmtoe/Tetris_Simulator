@@ -99,6 +99,11 @@ struct Args {
     agree: bool,
     shard_games: usize,
     allow_bare_env: bool,
+    normal_skip_n: u32,
+    max_pc_per_game: usize,
+    normal_t_min: u32,
+    normal_t_max: u32,
+    overwrite: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -133,6 +138,11 @@ fn parse_args() -> Result<Args, String> {
         agree: false,
         shard_games: 50,
         allow_bare_env: false,
+        normal_skip_n: 6,
+        max_pc_per_game: 1,
+        normal_t_min: 5_000,
+        normal_t_max: 150_000,
+        overwrite: false,
     };
     let num = |v: &str, key: &str| -> Result<u64, String> {
         v.parse::<u64>().map_err(|_| format!("{key}: bad number {v:?}"))
@@ -148,6 +158,11 @@ fn parse_args() -> Result<Args, String> {
             }
             "--allow-bare-env" => {
                 a.allow_bare_env = true;
+                i += 1;
+                continue;
+            }
+            "--overwrite" => {
+                a.overwrite = true;
                 i += 1;
                 continue;
             }
@@ -169,6 +184,10 @@ fn parse_args() -> Result<Args, String> {
             "--lambda" => a.lambda = v.parse().map_err(|_| format!("--lambda: bad value {v:?}"))?,
             "--tau" => a.tau = v.parse().map_err(|_| format!("--tau: bad value {v:?}"))?,
             "--shard-games" => a.shard_games = num(v, key)? as usize,
+            "--normal-skip-n" => a.normal_skip_n = num(v, key)? as u32,
+            "--max-pc-per-game" => a.max_pc_per_game = num(v, key)? as usize,
+            "--normal-t-min" => a.normal_t_min = num(v, key)? as u32,
+            "--normal-t-max" => a.normal_t_max = num(v, key)? as u32,
             _ => return Err(format!("unknown option {key}")),
         }
         i += 2;
@@ -190,6 +209,12 @@ fn parse_args() -> Result<Args, String> {
     }
     if !a.lambda.is_finite() {
         return Err("--lambda must be finite".into());
+    }
+    if a.normal_t_max < a.normal_t_min {
+        return Err(format!(
+            "--normal-t-max ({}) must be >= --normal-t-min ({})",
+            a.normal_t_max, a.normal_t_min
+        ));
     }
     Ok(a)
 }
@@ -213,6 +238,77 @@ fn check_env(a: &Args) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Uniform integer in `[lo, hi]` from a game RNG (u64 span so full u32 ranges are safe).
+fn rand_range(rng: &mut Rng, lo: u32, hi: u32) -> u32 {
+    if hi <= lo {
+        return lo;
+    }
+    let span = (hi as u64 - lo as u64) + 1;
+    lo + (rng.next_u64() % span) as u32
+}
+
+/// Deterministic per-game sampling plan (NormalStart time strata, StackStep height targets, PC bonus).
+struct GameSamplePlan {
+    normal_targets: Vec<u32>,
+    stack_rng: Rng,
+    next_sp_target: u32,
+}
+
+impl GameSamplePlan {
+    fn new(seed: u64, normal_limit: usize, t_min: u32, t_max: u32) -> GameSamplePlan {
+        let mut rng = Rng::new(seed ^ 0x5A39_0001_5A39_0001);
+        let t_max = t_max.max(t_min);
+        let base = t_min.saturating_add(30_000).min(t_max).max(t_min);
+        let mut normal_targets: Vec<u32> = Vec::with_capacity(normal_limit);
+        if normal_limit > 0 {
+            // Slot 0: early time, so even short 20-35 s games produce a NormalStart sample.
+            normal_targets.push(rand_range(&mut rng, t_min, base));
+            let m = normal_limit - 1;
+            if m > 0 {
+                let lo = base as u64;
+                let hi = t_max as u64;
+                let width = hi.saturating_sub(lo);
+                for i in 0..m {
+                    let a = lo + (width * i as u64) / m as u64;
+                    let b = if i + 1 == m {
+                        hi
+                    } else {
+                        let e = lo + (width * (i + 1) as u64) / m as u64;
+                        e.saturating_sub(1).max(a)
+                    };
+                    normal_targets.push(rand_range(&mut rng, a as u32, b as u32));
+                }
+            }
+            normal_targets.sort_unstable();
+        }
+        let mut stack_rng = Rng::new(rng.next_u64());
+        let next_sp_target = 2 + stack_rng.below(5);
+        GameSamplePlan { normal_targets, stack_rng, next_sp_target }
+    }
+    fn draw_stack_target(&mut self) -> u32 {
+        2 + self.stack_rng.below(5)
+    }
+}
+
+/// Push the NormalStart skip window `dec .. dec + normal_skip_n` (deduplicated) into `skip_at`. Only the
+/// Normal branch of a NormalStart fork gets the window; StartStack and Pc keep the production trigger behavior.
+fn push_normal_skip_window(
+    skip_at: &mut Vec<u32>,
+    kind: Kind,
+    mode: CandMode,
+    dec: u32,
+    normal_skip_n: u32,
+) {
+    if kind != Kind::NormalStart || mode != CandMode::Normal {
+        return;
+    }
+    for d in dec..dec.saturating_add(normal_skip_n) {
+        if !skip_at.contains(&d) {
+            skip_at.push(d);
+        }
+    }
 }
 
 fn mix64(mut z: u64) -> u64 {
@@ -297,17 +393,20 @@ struct ForceHit {
     exact: AtomicU64,
     fallback: AtomicU64,
     miss: AtomicU64,
+    pc_follow_hits: AtomicU64,
 }
 
 /// One-shot candidate override: picks the sampled representative `(move, mode)` at exact decision `dec`, and keeps
-/// production rules everywhere else (`choose_candidate` returns `None` for n != dec). `V3_VNET` is never installed on
-/// the forked switch, so no net chooser overrides the rules during the rollout.
+/// production rules everywhere else (`choose_candidate` returns `None` for n != dec). For a multi-piece Pc fork it
+/// also follows the remaining `pc_pieces - 1` perfect-clear moves at the next decisions (within 8 decisions of `dec`).
+/// `V3_VNET` is never installed on the forked switch, so no net chooser overrides the rules during the rollout.
 struct ForceCand {
     dec: u32,
     mv: Move,
     mode: CandMode,
     cand_idx: usize,
     hit: Arc<ForceHit>,
+    pc_follow_left: Arc<AtomicU64>,
 }
 impl ModeChooser for ForceCand {
     fn choose_mode(&mut self, _v: &View, _at: ModeAt, _n: u32, rule: Mode) -> Mode {
@@ -318,6 +417,9 @@ impl ModeChooser for ForceCand {
     }
     fn wants_candidates_at(&self, n: u32) -> bool {
         n == self.dec
+            || (n > self.dec
+                && n <= self.dec.saturating_add(8)
+                && self.pc_follow_left.load(Ordering::Relaxed) > 0)
     }
     fn force_candidate(&self, n: u32) -> Option<(Move, CandMode)> {
         if n == self.dec {
@@ -337,6 +439,18 @@ impl ModeChooser for ForceCand {
         _rule: usize,
     ) -> Option<usize> {
         if n != self.dec {
+            if n > self.dec && self.pc_follow_left.load(Ordering::Relaxed) > 0 {
+                let pc = cands
+                    .iter()
+                    .position(|c| c.1.mode == CandMode::Pc && c.1.plan.is_none());
+                if let Some(i) = pc {
+                    self.pc_follow_left.fetch_sub(1, Ordering::Relaxed);
+                    self.hit.pc_follow_hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(i);
+                }
+                // PC completed / interrupted by garbage or a mode change: production rules take over cleanly.
+                self.pc_follow_left.store(0, Ordering::Relaxed);
+            }
             return None;
         }
         self.hit.calls.fetch_add(1, Ordering::Relaxed);
@@ -381,6 +495,7 @@ impl ModeChooser for ForceCand {
             mode: self.mode,
             cand_idx: self.cand_idx,
             hit: self.hit.clone(),
+            pc_follow_left: self.pc_follow_left.clone(),
         })
     }
 }
@@ -391,6 +506,8 @@ struct ForkOpt {
     ci: usize,
     mv: Move,
     mode: CandMode,
+    /// Number of pieces in the Pc plan (0 for non-Pc forks).
+    pc_pieces: usize,
 }
 
 struct SampleBase {
@@ -400,6 +517,7 @@ struct SampleBase {
     kind: Kind,
     dec: u32,
     t: u32,
+    sp: u32,
     cands: Vec<(Move, CandInfo)>,
     opts: Vec<ForkOpt>,
     state: Vec<f32>,
@@ -415,7 +533,7 @@ fn first_mode(cands: &[(Move, CandInfo)], m: CandMode) -> Option<usize> {
 
 /// Build the exact candidate list (`sw.candidates(&v)`), tools and state at the paused pre state, and pick the
 /// representative candidate index of every forked option.
-fn build_sample(pre: &Pre, game: usize, seed: u64, side: usize, kind: Kind, t_dec: u32, dec: u32) -> Option<SampleBase> {
+fn build_sample(pre: &Pre, game: usize, seed: u64, side: usize, kind: Kind, t_dec: u32, dec: u32, sp: u32) -> Option<SampleBase> {
     let v = View {
         me: &pre.1.ps[side],
         opp: &pre.1.ps[1 - side],
@@ -423,25 +541,28 @@ fn build_sample(pre: &Pre, game: usize, seed: u64, side: usize, kind: Kind, t_de
     };
     let mut probe = clone_bots(&pre.0);
     let sw = sw_of(&mut probe[side]);
-    let cands = sw.candidates(&v);
+    let mut cands = sw.candidates(&v);
+    // Defensive: modefork records must never contain wait candidates (regardless of V3_VNET_WAIT).
+    cands.retain(|c| c.1.plan.is_none());
     let mut opts: Vec<ForkOpt> = Vec::new();
     match kind {
         Kind::NormalStart => {
             let normal = first_mode(&cands, CandMode::Normal)?;
             let start = first_mode(&cands, CandMode::StartStack)?;
-            opts.push(ForkOpt { name: "normal", ci: normal, mv: cands[normal].0, mode: CandMode::Normal });
-            opts.push(ForkOpt { name: "start_stack", ci: start, mv: cands[start].0, mode: CandMode::StartStack });
+            opts.push(ForkOpt { name: "normal", ci: normal, mv: cands[normal].0, mode: CandMode::Normal, pc_pieces: 0 });
+            opts.push(ForkOpt { name: "start_stack", ci: start, mv: cands[start].0, mode: CandMode::StartStack, pc_pieces: 0 });
             if let Some(pc) = first_mode(&cands, CandMode::Pc) {
-                opts.push(ForkOpt { name: "pc", ci: pc, mv: cands[pc].0, mode: CandMode::Pc });
+                let pieces = bench::pc::plan_now(v.me, v.now).map_or(0, |pl| pl.pieces);
+                opts.push(ForkOpt { name: "pc", ci: pc, mv: cands[pc].0, mode: CandMode::Pc, pc_pieces: pieces });
             }
         }
         Kind::StackStep => {
             let stack = first_mode(&cands, CandMode::Stack)?;
             let fire = first_mode(&cands, CandMode::Fire)?;
             let abort = first_mode(&cands, CandMode::Abort)?;
-            opts.push(ForkOpt { name: "stack", ci: stack, mv: cands[stack].0, mode: CandMode::Stack });
-            opts.push(ForkOpt { name: "fire", ci: fire, mv: cands[fire].0, mode: CandMode::Fire });
-            opts.push(ForkOpt { name: "abort", ci: abort, mv: cands[abort].0, mode: CandMode::Abort });
+            opts.push(ForkOpt { name: "stack", ci: stack, mv: cands[stack].0, mode: CandMode::Stack, pc_pieces: 0 });
+            opts.push(ForkOpt { name: "fire", ci: fire, mv: cands[fire].0, mode: CandMode::Fire, pc_pieces: 0 });
+            opts.push(ForkOpt { name: "abort", ci: abort, mv: cands[abort].0, mode: CandMode::Abort, pc_pieces: 0 });
         }
     }
     let tools = sw.encode_tools(&v, Default::default());
@@ -457,6 +578,7 @@ fn build_sample(pre: &Pre, game: usize, seed: u64, side: usize, kind: Kind, t_de
         kind,
         dec,
         t: t_dec,
+        sp,
         cands,
         opts,
         state,
@@ -517,7 +639,7 @@ fn target_arrays(
     (policy, cand_wdl)
 }
 
-/// Evaluates one rollout branch. Returns (WDL y, reached horizon alive = leaf).
+/// Evaluates one rollout branch. Returns (WDL y, reached horizon alive = leaf, pc follow hits).
 fn rollout_one(
     pre: &Pre,
     sb: &SampleBase,
@@ -528,7 +650,7 @@ fn rollout_one(
     net: &Option<Arc<VNet>>,
     scratch: &mut Scratch,
     stats: &SharedStats,
-) -> ([f32; 3], bool) {
+) -> ([f32; 3], bool, u64) {
     let mut bots = clone_bots(&pre.0);
     let mut st = pre.1.clone();
     st.tl = None;
@@ -536,6 +658,11 @@ fn rollout_one(
     cap_bot_nodes(&mut bots[0], a.rollout_nodes);
     cap_bot_nodes(&mut bots[1], a.rollout_nodes);
     let hit = Arc::new(ForceHit::default());
+    let pc_follow_left = Arc::new(AtomicU64::new(if opt.mode == CandMode::Pc {
+        opt.pc_pieces.saturating_sub(1) as u64
+    } else {
+        0
+    }));
     {
         let sw = sw_of(&mut bots[sb.side]);
         sw.chooser = Some(Box::new(ForceCand {
@@ -544,10 +671,9 @@ fn rollout_one(
             mode: opt.mode,
             cand_idx: opt.ci,
             hit: hit.clone(),
+            pc_follow_left: pc_follow_left.clone(),
         }));
-        if sb.kind == Kind::NormalStart && opt.mode == CandMode::Normal && !sw.skip_at.contains(&sb.dec) {
-            sw.skip_at.push(sb.dec);
-        }
+        push_normal_skip_window(&mut sw.skip_at, sb.kind, opt.mode, sb.dec, a.normal_skip_n);
     }
     let rcfg = MatchConfig {
         preview: base_cfg.preview,
@@ -561,6 +687,7 @@ fn rollout_one(
     let exact = hit.exact.load(Ordering::Relaxed);
     let fallback = hit.fallback.load(Ordering::Relaxed);
     let miss = hit.miss.load(Ordering::Relaxed);
+    let follow_hits = hit.pc_follow_hits.load(Ordering::Relaxed);
     if calls == 0 {
         stats.forced_miss.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -568,11 +695,14 @@ fn rollout_one(
         stats.forced_fallback.fetch_add(fallback, Ordering::Relaxed);
         stats.forced_miss.fetch_add(miss, Ordering::Relaxed);
     }
+    if follow_hits > 0 {
+        stats.pc_follow_hits.fetch_add(follow_hits, Ordering::Relaxed);
+    }
     if r.winner == Some(sb.side) {
-        return ([1.0, 0.0, 0.0], false);
+        return ([1.0, 0.0, 0.0], false, follow_hits);
     }
     if r.winner == Some(1 - sb.side) {
-        return ([0.0, 0.0, 1.0], false);
+        return ([0.0, 0.0, 1.0], false, follow_hits);
     }
     // Neither player died before t + horizon_ms: leaf evaluation V(s_T) on the terminal View.
     let leaf_now = r.time_ms;
@@ -586,9 +716,9 @@ fn rollout_one(
         let mut leaf_state = Vec::with_capacity(STATE);
         encode_state(leaf_view.me, leaf_view.opp, leaf_now, &leaf_tools, &mut leaf_state);
         let so = net.eval_state(&leaf_state, scratch);
-        (wdl_probs(&so.v_wdl), true)
+        (wdl_probs(&so.v_wdl), true, follow_hits)
     } else {
-        ([0.0, 1.0, 0.0], true)
+        ([0.0, 1.0, 0.0], true, follow_hits)
     }
 }
 
@@ -599,7 +729,9 @@ struct PosStat {
     t: u32,
     side: usize,
     kind: Kind,
+    sp: u32,
     has_pc: bool,
+    pc_follow_hits: u64,
     leaf: u64,
     futures: u64,
     elapsed: f64,
@@ -632,6 +764,7 @@ fn evaluate_sample(
     let mut scores_by_pass: Vec<Vec<f32>> = Vec::new();
     let mut leaf_total = 0u64;
     let mut futures_total = 0u64;
+    let mut pc_follow_total = 0u64;
     let t0 = std::time::Instant::now();
     for pass in 0..passes {
         let pb = pass_base(CHANCE_BASE, pass);
@@ -640,7 +773,8 @@ fn evaluate_sample(
         for f in 0..k {
             let cs = chance_seed(pb, sb.seed, sb.dec, f);
             for opt in &sb.opts {
-                let (y, leaf) = rollout_one(pre, sb, opt, cs, base_cfg, a, net, scratch, stats);
+                let (y, leaf, follow) = rollout_one(pre, sb, opt, cs, base_cfg, a, net, scratch, stats);
+                pc_follow_total += follow;
                 let s = &mut sum_y[opt.ci];
                 s[0] += y[0] as f64;
                 s[1] += y[1] as f64;
@@ -710,7 +844,9 @@ fn evaluate_sample(
             t: sb.t,
             side: sb.side,
             kind: sb.kind,
+            sp: sb.sp,
             has_pc: sb.has_pc,
+            pc_follow_hits: pc_follow_total,
             leaf: leaf_total,
             futures: futures_total,
             elapsed,
@@ -729,6 +865,16 @@ struct SharedStats {
     forced_exact: AtomicU64,
     forced_fallback: AtomicU64,
     forced_miss: AtomicU64,
+    pc_positions: AtomicU64,
+    pc_follow_hits: AtomicU64,
+}
+
+/// Shard file path: `shard{:04}_s{:08x}_g{:06}-{:06}.azd` (existing naming: `first`/`last` are inclusive games).
+fn shard_path(out_dir: &Path, shard: usize, seed0: u64, first: usize, last: usize) -> PathBuf {
+    out_dir.join(format!(
+        "shard{:04}_s{:08x}_g{:06}-{:06}.azd",
+        shard, seed0, first, last
+    ))
 }
 
 struct ShardSink {
@@ -769,15 +915,24 @@ impl ShardSink {
             for (_g, v) in map {
                 all.extend(v);
             }
-            let path = self.out_dir.join(format!(
-                "shard{:04}_s{:08x}_g{:06}-{:06}.azd",
-                shard,
-                self.seed0,
-                first,
-                last.saturating_sub(1)
-            ));
-            azdata::write_file(&path, &all)
-                .map_err(|e| format!("write {}: {e}", path.display()))?;
+            let path = shard_path(&self.out_dir, shard, self.seed0, first, last.saturating_sub(1));
+            // Atomic shard write: bytes to <path>.tmp, remove old <path> (Windows rename requirement), rename.
+            let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+            let bytes = azdata::encode_file(&all);
+            if let Err(e) = std::fs::write(&tmp, &bytes) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("write {}: {e}", tmp.display()));
+            }
+            if path.exists() {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("remove old {}: {e}", path.display()));
+                }
+            }
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("rename {}: {e}", path.display()));
+            }
             self.files.push(path);
         }
         Ok(())
@@ -859,16 +1014,26 @@ fn run_game(
     } else {
         a.max_per_game / 2
     };
+    let max_pc_limit = if a.kinds == Kinds::Stack || a.max_per_game == 0 {
+        0
+    } else {
+        a.max_pc_per_game
+    };
+    let sample_cap = a.max_per_game.saturating_add(max_pc_limit);
+    let mut plan = GameSamplePlan::new(seed, normal_limit, a.normal_t_min, a.normal_t_max);
 
     let mut normal_count = 0usize;
     let mut stack_count = 0usize;
+    let mut pc_count = 0usize;
     let mut total = 0usize;
     let mut last_normal: Option<u32> = None;
     let mut last_stack_sp: Option<u32> = None;
+    let mut last_pc_dec: Option<u32> = None;
+    let mut prev_sp: u32 = 0;
     let mut evals: Vec<GameEval> = Vec::new();
     let mut finished: Option<MatchResult> = None;
 
-    if a.max_per_game == 0 || (normal_limit == 0 && stack_limit == 0) {
+    if a.max_per_game == 0 || (normal_limit == 0 && stack_limit == 0 && max_pc_limit == 0) {
         finished = Some(match_run(&mut bots, &cfg, &mut st, None).expect("match ends"));
     } else {
         // Pause before the very first decision (time 0), then step decision by decision, reusing the same prefix.
@@ -892,47 +1057,88 @@ fn run_game(
                 None
             };
             if let Some(t_dec) = our_pending_t {
-                if t_dec == t_min && total < a.max_per_game {
+                if t_dec == t_min {
                     let (mode, n_dec, sp) = {
                         let s = sw_of(&mut bots[side]);
                         (s.mode, s.n, s.sp)
                     };
-                    let mut kind_opt: Option<Kind> = None;
-                    if mode == Mode::Normal
-                        && normal_count < normal_limit
-                        && t_dec >= 5000
-                        && last_normal.map_or(true, |d| n_dec >= d + 12)
-                    {
-                        kind_opt = Some(Kind::NormalStart);
-                    } else if mode == Mode::Stack
-                        && sp >= 2
-                        && stack_count < stack_limit
-                        && last_stack_sp.map_or(true, |s| sp >= s + 3)
-                    {
-                        kind_opt = Some(Kind::StackStep);
+                    // Entering a fresh stack (or a new stack after an old one ended) draws a new height target.
+                    if sp <= 1 || sp < prev_sp {
+                        plan.next_sp_target = plan.draw_stack_target();
                     }
-                    if let Some(kind) = kind_opt {
-                        let mut pre: Pre = (clone_bots(&bots), st.clone());
-                        pre.1.tl = None;
-                        if let Some(sb) = build_sample(&pre, g, seed, side, kind, t_dec, n_dec) {
-                            let ev = evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats);
-                            match kind {
-                                Kind::NormalStart => {
-                                    normal_count += 1;
-                                    last_normal = Some(n_dec);
-                                }
-                                Kind::StackStep => {
-                                    stack_count += 1;
-                                    last_stack_sp = Some(sp);
-                                }
+                    prev_sp = sp;
+                    if total < sample_cap {
+                        let mut kind_opt: Option<Kind> = None;
+                        let mut pc_bonus = false;
+                        let mut regular_stack_hit = false;
+                        // Opportunistic Pc bonus sample (does not consume normal_limit).
+                        if a.kinds != Kinds::Stack
+                            && pc_count < max_pc_limit
+                            && mode == Mode::Normal
+                            && last_pc_dec.map_or(true, |d| n_dec >= d + 6)
+                            && bench::pc::plan_now(&st.ps[side], t_dec).is_some()
+                        {
+                            kind_opt = Some(Kind::NormalStart);
+                            pc_bonus = true;
+                        }
+                        if kind_opt.is_none()
+                            && mode == Mode::Normal
+                            && normal_count < normal_limit
+                            && normal_count < plan.normal_targets.len()
+                            && t_dec >= plan.normal_targets[normal_count]
+                            && last_normal.map_or(true, |d| n_dec >= d + 12)
+                        {
+                            kind_opt = Some(Kind::NormalStart);
+                        }
+                        if kind_opt.is_none() && mode == Mode::Stack && stack_count < stack_limit && sp >= 2 {
+                            let regular = sp >= plan.next_sp_target
+                                && last_stack_sp.map_or(true, |s| sp >= s + 3);
+                            let high_danger = sp >= 4
+                                && (st.ps[side].board.height_max() >= 12
+                                    || st.ps[side].pending + st.ps[side].total_incoming() >= 4)
+                                && last_stack_sp.map_or(true, |s| sp >= s + 2);
+                            if regular || high_danger {
+                                kind_opt = Some(Kind::StackStep);
+                                regular_stack_hit = regular;
                             }
-                            total += 1;
-                            evals.push(ev);
+                        }
+                        if let Some(kind) = kind_opt {
+                            let mut pre: Pre = (clone_bots(&bots), st.clone());
+                            pre.1.tl = None;
+                            if let Some(sb) = build_sample(&pre, g, seed, side, kind, t_dec, n_dec, sp) {
+                                let ev = evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats);
+                                match kind {
+                                    Kind::NormalStart => {
+                                        if pc_bonus {
+                                            pc_count += 1;
+                                            last_pc_dec = Some(n_dec);
+                                            last_normal = Some(n_dec);
+                                        } else {
+                                            normal_count += 1;
+                                            last_normal = Some(n_dec);
+                                        }
+                                    }
+                                    Kind::StackStep => {
+                                        stack_count += 1;
+                                        last_stack_sp = Some(sp);
+                                        if regular_stack_hit {
+                                            plan.next_sp_target = sp
+                                                .saturating_add(3)
+                                                .saturating_add(plan.stack_rng.below(3));
+                                        }
+                                    }
+                                }
+                                total += 1;
+                                evals.push(ev);
+                            }
                         }
                     }
                 }
             }
-            if total >= a.max_per_game || (normal_count >= normal_limit && stack_count >= stack_limit) {
+            if normal_count >= normal_limit
+                && stack_count >= stack_limit
+                && pc_count >= max_pc_limit
+            {
                 finished = Some(match_run(&mut bots, &cfg, &mut st, None).expect("match ends"));
                 break;
             }
@@ -975,6 +1181,9 @@ fn run_game(
         stats.positions.fetch_add(1, Ordering::Relaxed);
         stats.leaf.fetch_add(ev.stat.leaf, Ordering::Relaxed);
         stats.futures.fetch_add(ev.stat.futures, Ordering::Relaxed);
+        if ev.stat.has_pc {
+            stats.pc_positions.fetch_add(1, Ordering::Relaxed);
+        }
     }
     stats.records.fetch_add(records.len() as u64, Ordering::Relaxed);
     {
@@ -1000,7 +1209,27 @@ struct RunStats {
     forced_exact: u64,
     forced_fallback: u64,
     forced_miss: u64,
+    pc_positions: u64,
+    pc_follow_hits: u64,
+    shards_skipped: usize,
+    skipped_games: usize,
+    normal_t_median_s: f64,
+    stack_sp_median: f64,
+    stack_sp_max: u32,
     shard_files: Vec<PathBuf>,
+}
+
+fn median_u32(v: &mut [u32]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_unstable();
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2] as f64
+    } else {
+        (v[n / 2 - 1] as f64 + v[n / 2] as f64) / 2.0
+    }
 }
 
 fn run(a: &Args) -> Result<RunStats, String> {
@@ -1026,17 +1255,37 @@ fn run(a: &Args) -> Result<RunStats, String> {
         a.games,
         a.seed0,
     )));
+    // Resume: before spawning workers, skip shards that already exist (unless --overwrite).
+    let shard_games = a.shard_games.max(1);
+    let n_shards = if a.games == 0 { 0 } else { (a.games + shard_games - 1) / shard_games };
+    let mut skipped = vec![false; n_shards];
+    let mut shards_skipped = 0usize;
+    let mut skipped_games = 0usize;
+    if !a.overwrite {
+        for shard in 0..n_shards {
+            let first = shard.saturating_mul(shard_games);
+            let last_excl = ((shard + 1).saturating_mul(shard_games)).min(a.games);
+            let path = shard_path(&a.out_dir, shard, a.seed0, first, last_excl.saturating_sub(1));
+            if path.exists() {
+                skipped[shard] = true;
+                shards_skipped += 1;
+                skipped_games += last_excl.saturating_sub(first);
+            }
+        }
+    }
+    let skipped = Arc::new(skipped);
     let next = Arc::new(AtomicUsize::new(0));
     let wall0 = std::time::Instant::now();
     let mut hs = Vec::new();
     for _ in 0..a.threads {
-        let (a, net, stats, poslog, sink, next) = (
+        let (a, net, stats, poslog, sink, next, skipped) = (
             a.clone(),
             net.clone(),
             stats.clone(),
             poslog.clone(),
             sink.clone(),
             next.clone(),
+            skipped.clone(),
         );
         hs.push(std::thread::spawn(move || -> Result<(), String> {
             let mut scratch = Scratch::default();
@@ -1044,6 +1293,13 @@ fn run(a: &Args) -> Result<RunStats, String> {
                 let g = next.fetch_add(1, Ordering::SeqCst);
                 if g >= a.games {
                     break;
+                }
+                if skipped
+                    .get(g / a.shard_games.max(1))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
                 }
                 run_game(g, &a, &net, &stats, &poslog, &sink, &mut scratch)?;
             }
@@ -1077,8 +1333,23 @@ fn run(a: &Args) -> Result<RunStats, String> {
     let forced_exact = stats.forced_exact.load(Ordering::Relaxed);
     let forced_fallback = stats.forced_fallback.load(Ordering::Relaxed);
     let forced_miss = stats.forced_miss.load(Ordering::Relaxed);
+    let pc_positions = stats.pc_positions.load(Ordering::Relaxed);
+    let pc_follow_hits = stats.pc_follow_hits.load(Ordering::Relaxed);
     let mut log = poslog.lock().unwrap().clone();
     log.sort_by_key(|p| (p.game, p.dec, p.t, p.side));
+    let mut normal_ts: Vec<u32> = log
+        .iter()
+        .filter(|p| p.kind == Kind::NormalStart)
+        .map(|p| p.t)
+        .collect();
+    let mut stack_sps: Vec<u32> = log
+        .iter()
+        .filter(|p| p.kind == Kind::StackStep)
+        .map(|p| p.sp)
+        .collect();
+    let normal_t_median_s = median_u32(&mut normal_ts) / 1000.0;
+    let stack_sp_median = median_u32(&mut stack_sps);
+    let stack_sp_max = stack_sps.iter().copied().max().unwrap_or(0);
     let total_elapsed: f64 = log.iter().map(|p| p.elapsed).sum();
     let core_s_per_pos = if positions > 0 {
         total_elapsed / positions as f64
@@ -1096,7 +1367,7 @@ fn run(a: &Args) -> Result<RunStats, String> {
         0.0
     };
     println!(
-        "modefork games={} positions={} records={} leaf_eval={}/{} ({:.1}%) wall_s={:.3} core_s_per_pos={:.4} core_s_per_pos_pass={:.4} forced_exact={} forced_fallback={} forced_miss={}",
+        "modefork games={} positions={} records={} leaf_eval={}/{} ({:.1}%) wall_s={:.3} core_s_per_pos={:.4} core_s_per_pos_pass={:.4} forced_exact={} forced_fallback={} forced_miss={} pc_positions={} pc_follow_hits={} shards_skipped={} skipped_games={} normal_t_median_s={:.2} stack_sp_median={:.2} stack_sp_max={}",
         a.games,
         positions,
         records,
@@ -1109,6 +1380,13 @@ fn run(a: &Args) -> Result<RunStats, String> {
         forced_exact,
         forced_fallback,
         forced_miss,
+        pc_positions,
+        pc_follow_hits,
+        shards_skipped,
+        skipped_games,
+        normal_t_median_s,
+        stack_sp_median,
+        stack_sp_max,
     );
     if a.agree {
         print_agree(&log, a);
@@ -1125,6 +1403,13 @@ fn run(a: &Args) -> Result<RunStats, String> {
         forced_exact,
         forced_fallback,
         forced_miss,
+        pc_positions,
+        pc_follow_hits,
+        shards_skipped,
+        skipped_games,
+        normal_t_median_s,
+        stack_sp_median,
+        stack_sp_max,
         shard_files: files,
     })
 }
@@ -1355,6 +1640,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use v3core::game::PlayerState;
     use v3core::movegen::gen_moves;
     use v3core::piece::Piece;
 
@@ -1367,6 +1653,41 @@ mod tests {
             None
         }
     }
+
+    /// Simple fast legal-move bot for PC continuation tests (keeps the opponent alive without search).
+    struct FirstMoveBot;
+    impl Bot for FirstMoveBot {
+        fn name(&self) -> String {
+            "first".into()
+        }
+        fn choose(&mut self, v: &View) -> Option<Move> {
+            let mut ms = Vec::new();
+            gen_moves(
+                &v.me.board,
+                v.me.current,
+                v.me.hold,
+                v.me.queue.first().copied(),
+                true,
+                &mut ms,
+            );
+            ms.into_iter().min_by_key(|m| (m.time_ms, m.inputs))
+        }
+        fn box_clone(&self) -> Box<dyn Bot> {
+            Box::new(FirstMoveBot)
+        }
+    }
+
+    /// Tests that mutate `v3core::cfg` globals must run one at a time.
+    static CFG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const TEST_CFG_KEYS: &[&str] = &[
+        "V3_FC_THETA", "V3_THETA", "V3_PLAN", "V3_PLANW", "V3_PRED", "V3_PRED_THR",
+        "V3_PRED_THR_RE", "V3_PRED_THR_LATE", "V3_REUSE", "V3_TIMECAP", "V3_MAXH", "V3_VNET",
+        "V3_VNET_WAIT", "V3_VNET_SCOPE", "V3_SURV", "V3_TRIG", "V3_FIRE", "V3_STARTS",
+        "V3_PC", "V3_NFORK", "V3_ABORT", "V3_SVETO", "V3_CAND_STACK_NODES", "V3_CAND_STACK_K",
+        "V3_CAND_ABORT_NODES", "V3_RETRIG", "V3_REXEC", "V3_REND", "V3_PC_NODES", "V3_PC_LINES",
+        "V3_PC_DBG",
+    ];
 
     fn global_stream(st: &MatchState, k0: usize, n: usize) -> Vec<Piece> {
         let lead = if st.ps[0].seen.len() >= st.ps[1].seen.len() { 0 } else { 1 };
@@ -1540,8 +1861,230 @@ mod tests {
         (fmt, enc, st, ca, naux, 0, nrec)
     }
 
+    fn prepare_test_cfg() -> Vec<(String, Option<String>)> {
+        let saved = save_cfg(TEST_CFG_KEYS);
+        for k in TEST_CFG_KEYS {
+            v3core::cfg::set(k, None);
+        }
+        v3core::cfg::set(
+            "V3_FC_THETA",
+            Some(include_str!("../../../runs/tune5/theta_snap_0850.json").trim()),
+        );
+        saved
+    }
+
+    #[test]
+    fn stratified_sampling_covers_midgame_and_varied_sp() {
+        let mut slot0 = Vec::new();
+        let mut slot1 = Vec::new();
+        let mut stack_targets = Vec::new();
+        for seed in 0..50u64 {
+            let plan = GameSamplePlan::new(seed, 2, 5_000, 150_000);
+            assert_eq!(plan.normal_targets.len(), 2);
+            let t0 = plan.normal_targets[0];
+            let t1 = plan.normal_targets[1];
+            assert!(t0 >= 5_000 && t0 <= 35_000, "seed {seed}: slot0 {t0}");
+            assert!(t1 >= 35_000 && t1 <= 150_000, "seed {seed}: slot1 {t1}");
+            assert!(t0 <= t1, "targets must be sorted: seed {seed} {t0} > {t1}");
+            slot0.push(t0);
+            slot1.push(t1);
+            let sp = plan.next_sp_target;
+            assert!((2..=6).contains(&sp), "seed {seed}: initial stack target {sp}");
+            stack_targets.push(sp);
+        }
+        // Slot 0 stays in the early window; slot 1 covers the mid/late game with mean > 60 s.
+        assert!(slot0.iter().all(|&t| (5_000..=35_000).contains(&t)));
+        let mean1 = slot1.iter().map(|&t| t as f64).sum::<f64>() / slot1.len() as f64;
+        assert!(mean1 > 60_000.0, "slot1 mean {mean1} ms is not midgame");
+        assert!(slot1.iter().all(|&t| (35_000..=150_000).contains(&t)));
+        assert!(*slot1.iter().min().unwrap() < 60_000 && *slot1.iter().max().unwrap() > 130_000,
+            "slot1 does not span [35s,150s]: min {} max {}",
+            slot1.iter().min().unwrap(), slot1.iter().max().unwrap());
+        // Initial stack targets vary across 2..=6 instead of always 2.
+        assert!(stack_targets.iter().all(|&s| (2..=6).contains(&s)));
+        assert!(stack_targets.iter().any(|&s| s != 2), "stack targets are constant 2");
+        let distinct: std::collections::BTreeSet<u32> = stack_targets.iter().copied().collect();
+        assert!(distinct.len() >= 4, "stack targets cover too few values: {distinct:?}");
+    }
+
+    #[test]
+    fn normal_skip_n_populates_skip_at_window() {
+        let mut skip = Vec::new();
+        push_normal_skip_window(&mut skip, Kind::NormalStart, CandMode::Normal, 10, 6);
+        assert_eq!(skip, vec![10, 11, 12, 13, 14, 15]);
+        // Idempotent / deduplicated.
+        push_normal_skip_window(&mut skip, Kind::NormalStart, CandMode::Normal, 10, 6);
+        assert_eq!(skip, vec![10, 11, 12, 13, 14, 15]);
+        let mut overlap = vec![12u32];
+        push_normal_skip_window(&mut overlap, Kind::NormalStart, CandMode::Normal, 10, 6);
+        assert_eq!(overlap, vec![12, 10, 11, 13, 14, 15]);
+        // n = 1 is the old one-decision behavior; n = 0 pushes nothing.
+        let mut one = Vec::new();
+        push_normal_skip_window(&mut one, Kind::NormalStart, CandMode::Normal, 7, 1);
+        assert_eq!(one, vec![7]);
+        let mut zero = Vec::new();
+        push_normal_skip_window(&mut zero, Kind::NormalStart, CandMode::Normal, 7, 0);
+        assert!(zero.is_empty());
+        // StartStack and Pc branches must not touch the skip window.
+        for mode in [CandMode::StartStack, CandMode::Pc] {
+            let mut s = Vec::new();
+            push_normal_skip_window(&mut s, Kind::NormalStart, mode, 10, 6);
+            assert!(s.is_empty(), "{mode:?} must not push skip_at");
+        }
+        // StackStep never uses the Normal skip window.
+        let mut st = Vec::new();
+        push_normal_skip_window(&mut st, Kind::StackStep, CandMode::Normal, 10, 6);
+        assert!(st.is_empty());
+    }
+
+    #[test]
+    fn force_cand_continues_multi_piece_pc() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        let (mut sw, _info) = make_switch("own1", 600, 99, None, 20);
+        sw.chooser = None;
+        let mut bots: [Box<dyn Bot>; 2] = [Box::new(sw), Box::new(FirstMoveBot)];
+        let cfg = MatchConfig {
+            preview: 5,
+            time_cap_ms: 20_000,
+            seed: 0x1234_5678,
+            start: None,
+            reseed: None,
+        };
+        let mut st = match_start(&mut bots, &cfg);
+        // 2-row board with a 4-column gap on the left; O, O fills it and clears both rows.
+        let mut me = PlayerState::new(424242, 5);
+        me.board.rows[0] = 0b1111110000;
+        me.board.rows[1] = 0b1111110000;
+        me.current = Piece::O;
+        me.queue = vec![Piece::O, Piece::T, Piece::I, Piece::L, Piece::J];
+        me.hold = None;
+        st.ps[0] = me;
+        let pl = bench::pc::plan_now(&st.ps[0], 0).expect("2-piece PC plan exists");
+        assert_eq!(pl.pieces, 2, "expected a 2-piece PC");
+        let hit = Arc::new(ForceHit::default());
+        let follow_left = Arc::new(AtomicU64::new(pl.pieces.saturating_sub(1) as u64));
+        {
+            let sw = sw_of(&mut bots[0]);
+            sw.chooser = Some(Box::new(ForceCand {
+                dec: 0,
+                mv: pl.first,
+                mode: CandMode::Pc,
+                cand_idx: 0,
+                hit: hit.clone(),
+                pc_follow_left: follow_left.clone(),
+            }));
+        }
+        // Step decision by decision until the board empties (before the third piece is planned).
+        let mut pause = 0u32;
+        let mut completed = false;
+        for _ in 0..1000 {
+            if match_run(&mut bots, &cfg, &mut st, Some(pause)).is_some() {
+                break;
+            }
+            if st.ps[0].pieces >= 2 && st.ps[0].board.height_max() == 0 {
+                completed = true;
+                break;
+            }
+            let pend = pending_players(&st);
+            if pend.is_empty() {
+                let _ = match_run(&mut bots, &cfg, &mut st, None);
+                break;
+            }
+            let t_min = pend.iter().map(|p| p.1).min().unwrap_or(0);
+            pause = t_min.saturating_add(1);
+        }
+        let follow_hits = hit.pc_follow_hits.load(Ordering::Relaxed);
+        assert!(follow_hits >= 1, "ForceCand followed 0 PC continuations (pieces {} height {})",
+            st.ps[0].pieces, st.ps[0].board.height_max());
+        assert!(completed, "PC did not complete: pieces {} height {} follow_hits {}",
+            st.ps[0].pieces, st.ps[0].board.height_max(), follow_hits);
+        assert_eq!(st.ps[0].board.height_max(), 0, "board not empty after PC");
+        assert_eq!(st.ps[0].pieces, 2, "expected exactly two pieces for the PC");
+        restore_cfg(&saved);
+    }
+
+    #[test]
+    fn atomic_shard_resume_and_overwrite() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        v3core::cfg::set("V3_TIMECAP", Some("3000"));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/modefork_tests")
+            .join(format!("shard_resume_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |out: PathBuf, overwrite: bool| Args {
+            games: 2,
+            threads: 1,
+            seed0: 7,
+            out_dir: out,
+            me: "own1".into(),
+            opp: DEFAULT_OPP.into(),
+            vnet: None,
+            k: 1,
+            horizon_ms: 500,
+            rollout_nodes: 100,
+            max_per_game: 1,
+            kinds: Kinds::Both,
+            lambda: 3.0,
+            tau: 0.15,
+            agree: false,
+            shard_games: 1,
+            allow_bare_env: true,
+            normal_skip_n: 6,
+            max_pc_per_game: 0,
+            normal_t_min: 0,
+            normal_t_max: 0,
+            overwrite,
+        };
+        let r1 = run(&mk(root.clone(), false)).expect("first shard run");
+        assert_eq!(r1.shards_skipped, 0);
+        let mut shards: Vec<PathBuf> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        // No leftover .tmp files.
+        assert!(
+            shards.iter().all(|p| !p.to_string_lossy().ends_with(".tmp")),
+            "leftover .tmp shard: {shards:?}"
+        );
+        shards.retain(|p| p.extension().map_or(false, |x| x == "azd"));
+        shards.sort();
+        assert_eq!(shards.len(), 2, "expected 2 shards, got {shards:?}");
+        let orig0 = std::fs::read(&shards[0]).unwrap();
+        let orig1 = std::fs::read(&shards[1]).unwrap();
+        assert!(!orig0.is_empty() && !orig1.is_empty());
+        // Sentinel into shard 0; remove shard 1 so the next run has exactly one skipped shard.
+        let sentinel = b"MODE_FORK_SENTINEL_DO_NOT_TOUCH".to_vec();
+        std::fs::write(&shards[0], &sentinel).unwrap();
+        std::fs::remove_file(&shards[1]).unwrap();
+        // Re-run without --overwrite: shard 0 untouched/skipped, shard 1 regenerated.
+        let r2 = run(&mk(root.clone(), false)).expect("resume shard run");
+        assert_eq!(r2.shards_skipped, 1, "existing shard 0 must be skipped");
+        assert_eq!(r2.skipped_games, 1);
+        assert_eq!(std::fs::read(&shards[0]).unwrap(), sentinel, "shard 0 was modified on resume");
+        assert_eq!(std::fs::read(&shards[1]).unwrap(), orig1, "regenerated shard 1 differs");
+        assert!(std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| !e.path().to_string_lossy().ends_with(".tmp")));
+        // Re-run with --overwrite: both shards rewritten deterministically to the original bytes.
+        let r3 = run(&mk(root.clone(), true)).expect("overwrite shard run");
+        assert_eq!(r3.shards_skipped, 0, "--overwrite must not skip");
+        assert_eq!(std::fs::read(&shards[0]).unwrap(), orig0, "shard 0 not rewritten deterministically");
+        assert_eq!(std::fs::read(&shards[1]).unwrap(), orig1, "shard 1 not rewritten deterministically");
+        assert!(std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| !e.path().to_string_lossy().ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&root);
+        restore_cfg(&saved);
+    }
+
     #[test]
     fn smoke_fork_with_random_vnet_writes_valid_azd_v2() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [
             "V3_FC_THETA", "V3_THETA", "V3_PLAN", "V3_PLANW", "V3_PRED", "V3_PRED_THR",
             "V3_PRED_THR_RE", "V3_PRED_THR_LATE", "V3_REUSE", "V3_TIMECAP", "V3_MAXH", "V3_VNET",
@@ -1586,6 +2129,11 @@ mod tests {
             agree: true,
             shard_games: 50,
             allow_bare_env: true,
+            normal_skip_n: 6,
+            max_pc_per_game: 1,
+            normal_t_min: 5_000,
+            normal_t_max: 150_000,
+            overwrite: false,
         };
         let ra = run(&mk(dir_a.clone())).expect("smoke run a");
         assert!(ra.positions > 0, "no positions sampled");
@@ -1617,7 +2165,22 @@ mod tests {
                 let flags = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap());
                 assert!(flags & FLAG_LABEL_VALID != 0, "record missing FLAG_LABEL_VALID");
                 assert!(flags & FLAG_HAS_CAND_WDL != 0, "record missing FLAG_HAS_CAND_WDL");
-                off += 28 + 4 * N_AUX + 4 * STATE + 4 * n_cands * CAND;
+                off += 28 + 4 * N_AUX + 4 * STATE;
+                // Defensive wait stripping: every encoded candidate must have WaitKind::None.
+                let cand_start = off;
+                let wait_off = CAND - (v3core::encode::WAIT_KINDS + 3);
+                for ci in 0..n_cands {
+                    let base = cand_start + ci * CAND * 4 + wait_off * 4;
+                    let wait: Vec<f32> = (0..v3core::encode::WAIT_KINDS)
+                        .map(|k| f32::from_le_bytes(b[base + 4 * k..base + 4 * k + 4].try_into().unwrap()))
+                        .collect();
+                    assert_eq!(
+                        wait,
+                        vec![1.0, 0.0, 0.0, 0.0, 0.0],
+                        "candidate {ci} leaked a wait candidate: {wait:?}"
+                    );
+                }
+                off += 4 * n_cands * CAND;
                 let pol_start = off;
                 let policy: Vec<f32> = (0..n_cands)
                     .map(|i| f32::from_le_bytes(b[off + 4 * i..off + 4 * i + 4].try_into().unwrap()))
