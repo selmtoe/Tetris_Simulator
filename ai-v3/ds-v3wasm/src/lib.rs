@@ -231,9 +231,11 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         bench::switch::BranchInfo::default(),
     ));
     let cx_on = base.w.cx_on();
+    let cx_terms = base.w.cx_own != 0 || base.w.cx_reach != 0 || base.w.cx_wait != 0 || base.w.cx_ocan != 0;
     bench::switch::Switch {
         normal: Box::new(base),
         cx_on,
+        cx_terms,
         oatt: Vec::new(),
         otl: None,
         surv_left: -1,
@@ -730,7 +732,9 @@ impl V3Bot {
     pub fn new(nodes: u32, seed: u32) -> V3Bot {
         install_settings();
         let nodes = nodes.clamp(100, 2_000_000);
-        let mut bot = make_switch_from_spec(SPEC, nodes as usize);
+        // V3_ME_EXTRA: weight overrides appended to our spec (e.g. ";cxrise=1"), for experiments and tests
+        let spec = match v3core::cfg::var("V3_ME_EXTRA") { Ok(x) => format!("{SPEC}{x}"), Err(_) => SPEC.to_string() };
+        let mut bot = make_switch_from_spec(&spec, nodes as usize);
         bot.seed_game(seed as u64);
         V3Bot {
             bot,

@@ -636,6 +636,8 @@ pub mod switch {
         pub bg_next: Option<CcSearch>, pub bg_stack: Option<BgStack>, pub last_stack_seed_plan: Option<BgStackSeed>,
         /// cancel-dodge mode of the Normal bot (its StdW cx_* weights set): build a CancelPlan every Normal decision
         pub cx_on: bool,
+        /// the cancel-dodge value terms (cx_own / cx_reach / cx_wait / cx_ocan) are on (not rise only)
+        pub cx_terms: bool,
         /// (time, opponent attack_total) of recent decisions: the opponent's attack rate for V3_SURV
         pub oatt: Vec<(u32, u32)>,
         /// V3_SURV opponent timeline cache: (opponent position key, horizon end, per-sample (confirm_at, lines) events)
@@ -685,7 +687,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()) }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()) }
         }
         /// V3_SURV opponent timeline: the opponent is played on from its real board, hold and preview (unknown pieces
         /// from its 7-bag, V3_SURV_SAMPLES continuations, V3_SURV_NODES per move with the opponent-forecast weights) at
@@ -1087,7 +1089,7 @@ pub mod switch {
             if self.mode != Mode::Normal { return false; }
             if pred_model().is_none() { return false; }
             // cancel-dodge mode: the Normal search needs this decision's garbage schedule (built in normal_move)
-            if self.cx_on { return false; }
+            if self.cx_on && !self.cx_rise_only() { return false; }
             // a rule trigger (V3_TRIG) or the ridge model (V3_TMODEL) may start stacking on a
             // different schedule and would make the precomputed forecast ambiguous
             if v3core::cfg::var("V3_TRIG").is_ok() || tmodel().is_some() { return false; }
@@ -1108,6 +1110,7 @@ pub mod switch {
         /// Prepare the Normal search without mutating the switch (that is `choose_with_ofc`'s job).
         pub fn spec_normal_begin(&mut self, v: &View) -> Option<NormalSpec> {
             if !self.can_speculate_normal(v) { return None; }
+            self.set_normal_cancel(v);
             let cc = self.normal.as_any_mut()?.downcast_mut::<CcStyleBot>()?;
             Some(cc.spec_begin(v))
         }
@@ -1550,6 +1553,7 @@ pub mod switch {
             let bg = self.bg_next.take();
             self.bg_stack = None;
             self.last_stack_seed_plan = None;
+            self.set_normal_cancel(v);
             let cc = self.normal.as_any_mut()?.downcast_mut::<CcStyleBot>()?;
             let (spec, hit) = cc.spec_begin_with_bg(v, bg);
             self.info.lock().unwrap().bg_hit_last = hit;
@@ -1578,17 +1582,25 @@ pub mod switch {
             if self.mode == Mode::Normal && !self.surv_off && v3core::cfg::var("V3_NFORK").map_or(false, |x| x == "1") { return self.nfork_pick(v, m); }
             m
         }
-        fn normal_move_raw(&mut self, v: &View, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
-            if self.cx_on {
-                let cp = build_cancel_plan(v);
-                if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
-                    // rise only (no cx_* terms) and nothing scheduled: search exactly as without a plan (keeps the
-                    // tree reuse and the background pre-search)
-                    let w = &cc.w;
-                    let rise_only = w.cx_own == 0 && w.cx_reach == 0 && w.cx_wait == 0 && w.cx_ocan == 0;
-                    cc.cancel = if rise_only && cp.ev.is_empty() { None } else { Some(cp) };
-                }
+        /// The Normal search's garbage schedule for this decision (cancel-dodge / rise mode only). Set before a
+        /// speculative search begins too, so the stepped (browser) search runs on the same schedule.
+        fn set_normal_cancel(&mut self, v: &View) {
+            if !self.cx_on { return; }
+            let cp = build_cancel_plan(v);
+            if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+                // rise only (no cx_* terms) and nothing scheduled: search exactly as without a plan (keeps the
+                // tree reuse and the background pre-search)
+                let w = &cc.w;
+                let rise_only = w.cx_own == 0 && w.cx_reach == 0 && w.cx_wait == 0 && w.cx_ocan == 0;
+                cc.cancel = if rise_only && cp.ev.is_empty() { None } else { Some(cp) };
             }
+        }
+
+        /// Rise-only mode (cx_rise without the cx_* value terms): the browser may speculate (adversarial review 2 #7).
+        fn cx_rise_only(&self) -> bool { self.cx_on && !self.cx_terms }
+
+        fn normal_move_raw(&mut self, v: &View, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
+            self.set_normal_cancel(v);
             if let Some(sp) = spec.take() {
                 if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
                     return if timed { cc.spec_finish_now(v, sp) } else { cc.spec_finish(v, sp) };
@@ -2103,6 +2115,7 @@ pub mod switch {
     pub fn make_switch(me: &str, k: i32, target: i32, at: Option<u32>, max_h: i32) -> (Switch, Arc<Mutex<BranchInfo>>) {
         let base = crate::make_own(me.strip_prefix("own").expect("me must be ownK..."));
         let cx_on = base.w.cx_on();
+        let cx_terms = base.w.cx_own != 0 || base.w.cx_reach != 0 || base.w.cx_wait != 0 || base.w.cx_ocan != 0;
         let st = stacker(&base, k);
         let rn = renner(&base);
         // V3_NORMAL_NODES: search budget of normal play only (the stacker and the REN executor keep the spec's)
@@ -2111,7 +2124,7 @@ pub mod switch {
         let info = Arc::new(Mutex::new(BranchInfo::default()));
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser: None }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser: None }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
