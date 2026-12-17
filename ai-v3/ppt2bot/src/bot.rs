@@ -44,6 +44,10 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("V3_PLAN", "1"),
     ("V3_PLANW", "fc_scale=0.501;knee=12;cap=20;w_overcap=-76;hcx_unk=-2;step_risk=-1;fire_hcx=-1599;fire_unk=-92;fire_hollow=-1014;fire_danger=-25;vuln_ms=860;min_hf=4"),
     ("V3_ABORT_THR", "0.4"),
+    // REN survival check (V3_SURV=2), as the simulator since 2026-12-17 (A3: these three lines were missing here)
+    ("V3_SURV", "2"),
+    ("V3_SURV_LEAD", "500"),
+    ("V3_SURV_ME_NODES", "5000"),
 ];
 
 pub fn install_settings() {
@@ -55,6 +59,8 @@ pub fn install_settings() {
     }
     v3core::cfg::set("V3_PRED", Some(&format!("inline:{PRED_TXT}")));
     v3core::cfg::set("V3_OSIM_SPEC", Some(&format!("2#theta={}", THETA_JSON.trim())));
+    // the survival fork's opponent (its default spec names a theta file path)
+    v3core::cfg::set("V3_SURV_SPEC", Some(&format!("2#theta={};pc=0", THETA_JSON.trim())));
     v3core::cfg::set("V3_FC_THETA", Some(THETA_JSON.trim()));
     v3core::cfg::set("V3_ABORT", Some(&format!("inline:{ABORT_TXT}")));
 }
@@ -308,4 +314,26 @@ pub fn to_sim(mv: &Move) -> (char, u8, u8, i32, i32, u8) {
     let xo = match (p, r) { (Piece::I, 0) | (Piece::I, 3) => -1, (Piece::I, 1) | (Piece::I, 2) => -2, _ => 0 };
     let yo = match (p, r) { (Piece::I, 2) | (Piece::I, 3) => -1, _ => 0 };
     (p.to_char(), mv.hold as u8, r, mv.pl.x as i32 + xo, 39 - mv.pl.y as i32 + yo, mv.pl.spin as u8)
+}
+
+#[cfg(test)]
+mod settings_tests {
+    /// The simulator's settings (ds-v3wasm SETTINGS) and these are the same list (A3, 2026-12-17: the survival
+    /// check's lines were missing here).
+    #[test]
+    fn same_settings_as_the_simulator() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../ds-v3wasm/src/lib.rs"));
+        let body = &src[src.find("pub const SETTINGS").unwrap()..];
+        let body = &body[..body.find("];").unwrap()];
+        let mut sim: Vec<(String, String)> = Vec::new();
+        for line in body.lines() {
+            let l = line.trim();
+            if !l.starts_with("(\"V3_") { continue; }
+            let parts: Vec<&str> = l.split('"').collect();
+            sim.push((parts[1].to_string(), parts[3].to_string()));
+        }
+        let mut ours: Vec<(String, String)> = super::SETTINGS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        sim.sort(); ours.sort();
+        assert_eq!(ours, sim);
+    }
 }
