@@ -1,0 +1,4 @@
+AGREEMENT positions=50 same_best=30 (60.0%)
+AGREEMENT kind=normal positions=25 same_best=22 (88.0%)
+AGREEMENT kind=stack positions=25 same_best=8 (32.0%)
+AGREEMENT ties pass0=7 pass1=9 (of 50 positions)
