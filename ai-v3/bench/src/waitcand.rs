@@ -251,6 +251,22 @@ fn reachable_impl(v: &View, w: &WakeInfo, rules: &StallRules) -> Vec<((u64, bool
     out
 }
 
+/// The woken-turn input block (`encode::WakeFeat`): why the piece was woken and its state on the original route.
+pub fn wake_feat(v: &View, w: &WakeInfo, rules: &StallRules) -> v3core::encode::WakeFeat {
+    let me = v.me;
+    let mut f = v3core::encode::WakeFeat { woken: true, opp_locked: w.opp_locked, opp_rose: w.opp_rose, confirmed: w.confirmed > 0, ..Default::default() };
+    let Some(route) = plan_route(me, &w.plan, rules) else { return f };
+    let Ok(Some(n)) = wake::state_at(&me.board, me.current, me.hold, next_of(me), &route, v.now - w.started_at, rules) else { return f };
+    let dt = rules.frame_ms.max(0.001);
+    let input_frames = ((rules.input_ms as f64 / dt) - 1e-9).ceil().max(1.0) as u32;
+    f.x = n.x as i8; f.y = n.y as i8; f.rot = n.rot; f.last = n.last;
+    f.lock_timer_ms = n.lock_timer as f32; f.resets = n.resets.min(255) as u8; f.lowest = n.lowest as i8;
+    f.gravity_left_frames = n.gravity_rem.min(u16::MAX as u32) as u16;
+    f.input_wait_frames = n.last_input_frame.map_or(0, |l| (l + input_frames).saturating_sub(n.frame + 1)).min(255) as u8;
+    f.used_hold = n.used_hold;
+    f
+}
+
 /// Woken turn, step 1: restrict `out` (candidates made with the searches' roots restricted to R) to R and set each
 /// one's time to its earliest lock from now. Candidates whose placement is not in R are dropped.
 pub fn restrict_to_r(v: &View, r: &[((u64, bool), u32)], out: &mut Vec<(Move, CandInfo)>) {

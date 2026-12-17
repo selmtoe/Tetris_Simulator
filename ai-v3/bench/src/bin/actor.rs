@@ -20,10 +20,10 @@
 use bench::switch::{make_switch, ForcedModes, Mode, ModeAt, ModeChooser, Switch};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use v3core::azdata::{self, Record, CHOSEN_NONE, FLAG_BEFORE_FORCE, FLAG_LABEL_VALID, FLAG_OPENING_BAN, N_AUX};
+use v3core::azdata::{self, Record, CHOSEN_NONE, FLAG_BEFORE_FORCE, FLAG_FORCED, FLAG_LABEL_VALID, FLAG_OPENING_BAN, FLAG_WAKE, N_AUX};
 use v3core::ccsearch::CcStyleBot;
 use v3core::encode::{encode_cand, encode_state, CandInfo, Tools, CAND, STATE};
-use v3core::game::{match_run, match_start, Bot, MatchConfig, Rng, View};
+use v3core::game::{match_run, match_start, Action, Bot, MatchConfig, Rng, View, WakeInfo};
 use v3core::movegen::Move;
 
 const DEFAULT_ME: &str = "own30#theta=runs/tune5/theta_snap_0850.json;ren=20";
@@ -39,7 +39,10 @@ const MIX_OPENREN: u32 = 10;
 enum Mix { SelfPlay, ProdOpp, Attack, OpenRen }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GameSetup { seed: u64, mix: Mix, ban_until: u32, forced_n: Option<u32> }
+struct GameSetup { seed: u64, mix: Mix, ban_until: u32, forced_n: Option<u32>,
+    /// the forced alternative of this game is a wait (WAIT-THEORY 9: a random wait candidate at decision forced_n and
+    /// random answers at its wakes) instead of a stack start
+    force_wait: bool }
 
 fn setup_for(g: usize, seed0: u64, ban_min_ms: u32, ban_max_ms: u32, force_min: u32, force_max: u32) -> GameSetup {
     let seed = seed0.wrapping_add(g as u64);
@@ -53,7 +56,8 @@ fn setup_for(g: usize, seed0: u64, ban_min_ms: u32, ban_max_ms: u32, force_min: 
     let forced_n = if force_max >= force_min {
         Some(force_min + rng.below(force_max - force_min + 1))
     } else { None };
-    GameSetup { seed, mix, ban_until, forced_n }
+    let force_wait = rng.below(2) == 1;
+    GameSetup { seed, mix, ban_until, forced_n, force_wait }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -89,24 +93,49 @@ struct ActorBot {
     k_cands: usize,
     search_scale: f32,
     out: Arc<Mutex<Vec<Record>>>,
+    /// forced wait at this decision index (None = this game forces a stack start, or nothing)
+    wait_n: Option<u32>,
+    ban_until: u32,
+    rng: Rng,
+    /// inside the forced wait: the wakes answer at random
+    forced_waiting: bool,
+    log: Arc<Mutex<ChooserLog>>,
 }
 impl ActorBot {
-    fn record(&mut self, v: &View, dec: u32, state: Vec<f32>, mv: Move) {
+    fn tools(&self, wake: v3core::encode::WakeFeat) -> Tools {
+        let mode = match self.sw.mode { Mode::Normal => 0, Mode::Stack => 1, Mode::Ren => 2, Mode::Done => 0 };
+        let stacked = self.sw.info.lock().unwrap().stack_pieces as f32;
+        let w = self.sw.stack.w.st_well;
+        let well1 = if (0..10).contains(&w) { (w + 1) as u8 } else { 0 };
+        Tools { mode, stacked, well1, wake, ..Default::default() }
+    }
+    fn state(&self, v: &View, wake: v3core::encode::WakeFeat) -> Vec<f32> {
+        let mut s = Vec::with_capacity(STATE);
+        encode_state(v.me, v.opp, v.now, &self.tools(wake), &mut s);
+        s
+    }
+    /// Normal candidates of the decision just made (the retained search tree) with their waits.
+    fn cand_list(&mut self, v: &View) -> Vec<(Move, CandInfo)> {
         let mut list: Vec<(Move, CandInfo)> = {
-            let Some(cc) = self.sw.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) else { return };
-            let Some(kp) = cc.keep.as_ref() else { return };
+            let Some(cc) = self.sw.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) else { return Vec::new() };
+            let Some(kp) = cc.keep.as_ref() else { return Vec::new() };
             let cp = cc.cancel.clone();
-            bench::cands::normal_cands(v, 0, &kp.0, cp.as_ref(), self.k_cands, self.search_scale)
+            let mut l = bench::cands::normal_cands(v, 0, &kp.0, cp.as_ref(), self.k_cands, self.search_scale);
+            bench::waitcand::add_turn_waits(v, Some(&kp.0), &mut l);
+            l
         };
         add_mode_candidates(v, &self.sw, &mut list);
+        list
+    }
+    fn push(&mut self, v: &View, dec: u32, state: Vec<f32>, list: &[(Move, CandInfo)], chosen: u32, flags: u32) {
         if list.is_empty() { return; }
-        let chosen = list.iter().position(|c| c.0 == mv).map_or(CHOSEN_NONE, |i| i as u32);
         let mut cands = Vec::with_capacity(list.len() * CAND);
         let mut sv = Vec::with_capacity(list.len());
-        for (_, ci) in &list { encode_cand(ci, &mut cands); sv.push(ci.search_value); }
+        // V0: no policy target for waits (WAIT-THEORY 9); the plain candidates share it by search value
+        for (_, ci) in list { encode_cand(ci, &mut cands); sv.push(if ci.plan.is_some() { f32::NEG_INFINITY } else { ci.search_value }); }
         let policy = azdata::policy_target(&sv);
         self.out.lock().unwrap().push(Record {
-            n_cands: list.len() as u32, chosen, flags: 0, t_ms: v.now, decision: dec, result: 0,
+            n_cands: list.len() as u32, chosen, flags, t_ms: v.now, decision: dec, result: 0,
             aux: [0.0; N_AUX], state, cands, policy,
         });
     }
@@ -116,23 +145,49 @@ impl Bot for ActorBot {
     fn reset(&mut self) { self.sw.reset(); }
     fn seed_game(&mut self, s: u64) { self.sw.seed_game(s); }
     fn choose(&mut self, v: &View) -> Option<Move> {
+        match self.choose_action(v)? { Action::Lock { mv, .. } => Some(mv), Action::Wait(p) => Some(p.mv) }
+    }
+    fn choose_action(&mut self, v: &View) -> Option<Action> {
         let dec = self.sw.n;
         let before = self.sw.mode;
-        let state = if dec % 8 == 0 && before == Mode::Normal {
-            let mode = match before { Mode::Normal => 0, Mode::Stack => 1, Mode::Ren => 2, Mode::Done => 0 };
-            let stacked = self.sw.info.lock().unwrap().stack_pieces as f32;
-            let w = self.sw.stack.w.st_well;
-            let well1 = if (0..10).contains(&w) { (w + 1) as u8 } else { 0 };
-            let t = Tools { mode, stacked, well1, ..Default::default() };
-            let mut s = Vec::with_capacity(STATE);
-            encode_state(v.me, v.opp, v.now, &t, &mut s);
-            Some(s)
-        } else { None };
+        let force_now = self.wait_n == Some(dec) && before == Mode::Normal && v.now >= self.ban_until;
+        let state = if (dec % 8 == 0 || force_now) && before == Mode::Normal { Some(self.state(v, Default::default())) } else { None };
         let m = self.sw.choose(v);
-        if let (Some(state), Some(mv)) = (state, m) {
-            if self.sw.mode == Mode::Normal { self.record(v, dec, state, mv); }
+        if std::env::var("AZ_DBG").is_ok() { eprintln!("turn now {} dec {} mode {:?} -> {:?}", v.now, dec, self.sw.mode, m.map(|m| (m.pl.piece, m.time_ms))); }
+        let m = m?;
+        let plain = Action::Lock { mv: m, lt: v.now + m.time_ms, base_time_ms: m.time_ms };
+        let Some(state) = state else { return Some(plain) };
+        if self.sw.mode != Mode::Normal { return Some(plain); }
+        let list = self.cand_list(v);
+        if force_now {
+            let waits: Vec<usize> = (0..list.len()).filter(|&i| list[i].1.plan.is_some()).collect();
+            if !waits.is_empty() {
+                let i = waits[self.rng.below(waits.len() as u32) as usize];
+                self.log.lock().unwrap().forced = Some((dec, v.now));
+                self.forced_waiting = true;
+                self.push(v, dec, state, &list, i as u32, FLAG_FORCED);
+                let a = self.sw.play_wake_candidate(v, &list[i]);
+                if std::env::var("AZ_DBG").is_ok() { eprintln!("forced at {} -> {}", v.now, match &a { Action::Lock { lt, .. } => format!("lock at {lt}"), Action::Wait(p) => format!("wait t_b {} lt {}", p.t_b, p.lt) }); }
+                return Some(a);
+            }
         }
-        m
+        let chosen = list.iter().position(|c| c.0 == m && c.1.plan.is_none()).map_or(CHOSEN_NONE, |i| i as u32);
+        self.push(v, dec, state, &list, chosen, 0);
+        Some(plain)
+    }
+    fn on_wake(&mut self, v: &View, w: &WakeInfo) -> Action {
+        let cands = self.sw.wake_candidates(v, w);
+        if std::env::var("AZ_DBG").is_ok() { eprintln!("wake now {} plan lt {} cands {} forced {}", v.now, w.plan.lt, cands.len(), self.forced_waiting); }
+        if cands.is_empty() { return Action::Wait(w.plan.clone()); }
+        let i = if self.forced_waiting { self.rng.below(cands.len() as u32) as usize } else { 0 };
+        let feat = bench::waitcand::wake_feat(v, w, &bench::waitcand::stall_rules());
+        let state = self.state(v, feat);
+        let dec = self.sw.n;
+        self.push(v, dec, state, &cands, i as u32, FLAG_WAKE | if self.forced_waiting { FLAG_FORCED } else { 0 });
+        let a = self.sw.play_wake_candidate(v, &cands[i]);
+        if std::env::var("AZ_DBG").is_ok() { eprintln!("  -> {}", match &a { Action::Lock { lt, .. } => format!("lock at {lt}"), Action::Wait(p) => format!("wait lt {}", p.lt) }); }
+        if matches!(a, Action::Lock { .. }) { self.forced_waiting = false; }
+        a
     }
 }
 
@@ -192,9 +247,9 @@ fn main() {
             // normal_cands needs the retained search tree (`keep`); production env.sh sets V3_REUSE=1, and the
             // recorded side keeps the tree even when actor is started without the full env.
             if let Some(cc) = sw.normal.as_any_mut().and_then(|x| x.downcast_mut::<CcStyleBot>()) { cc.reuse = true; }
-            let forced = setup.forced_n.map(|n| (n, ModeAt::Start, Mode::Stack)).into_iter().collect();
+            let forced = setup.forced_n.filter(|_| !setup.force_wait).map(|n| (n, ModeAt::Start, Mode::Stack)).into_iter().collect();
             sw.chooser = Some(Box::new(ActorChooser {
-                forced: ForcedModes(forced), forced_n: setup.forced_n.unwrap_or(u32::MAX),
+                forced: ForcedModes(forced), forced_n: if setup.force_wait { u32::MAX } else { setup.forced_n.unwrap_or(u32::MAX) },
                 ban_until: setup.ban_until, log: log.clone(),
             }));
             let opp: Box<dyn Bot> = match setup.mix {
@@ -211,7 +266,9 @@ fn main() {
                 Mix::OpenRen => bench::make_bot("pool:openren"),
             };
             let recs = Arc::new(Mutex::new(Vec::<Record>::new()));
-            let actor = ActorBot { sw, k_cands: a.cands, search_scale: a.cand_scale, out: recs.clone() };
+            let actor = ActorBot { sw, k_cands: a.cands, search_scale: a.cand_scale, out: recs.clone(),
+                                   wait_n: setup.forced_n.filter(|_| setup.force_wait), ban_until: setup.ban_until,
+                                   rng: Rng::new(setup.seed ^ 0x3A17_0001), forced_waiting: false, log: log.clone() };
             let mut bots: [Box<dyn Bot>; 2] = [Box::new(actor), opp];
             let cfg = MatchConfig { seed: setup.seed, start: bench::start_for(setup.seed), ..Default::default() };
             let mut st = match_start(&mut bots, &cfg);
@@ -225,7 +282,7 @@ fn main() {
                 let lab = azdata::labels_from_timeline(tl, side, rec.t_ms, r.time_ms, r.winner);
                 rec.result = lab.result; rec.aux = lab.aux;
                 let in_ban = setup.ban_until > 0 && rec.t_ms < setup.ban_until;
-                let before_force = forced.map_or(false, |(_, ft)| rec.t_ms < ft);
+                let before_force = forced.map_or(false, |(_, ft)| rec.t_ms < ft) && rec.flags & FLAG_FORCED == 0;
                 if in_ban { rec.flags |= FLAG_OPENING_BAN; }
                 if before_force { rec.flags |= FLAG_BEFORE_FORCE; }
                 if !in_ban && !before_force { rec.flags |= FLAG_LABEL_VALID; }
@@ -234,15 +291,17 @@ fn main() {
             azdata::write_file(&path, &v).expect("write azd");
             let n_rec = v.len();
             let n_valid = v.iter().filter(|x| x.flags & FLAG_LABEL_VALID != 0).count();
+            let n_wake = v.iter().filter(|x| x.flags & FLAG_WAKE != 0).count();
+            let n_wc: usize = v.iter().map(|x| (0..x.n_cands as usize).filter(|&i| x.cands[i * CAND + CAND - 3 - v3core::encode::WAIT_KINDS] == 0.0).count()).sum();
             {
                 let mut s = stats.lock().unwrap();
                 match r.winner { Some(0) => s.0 += 1, Some(_) => s.1 += 1, None => s.2 += 1 }
                 s.3 += n_rec as u64; s.4 += n_valid as u64;
                 s.5[match setup.mix { Mix::SelfPlay => 0, Mix::ProdOpp => 1, Mix::Attack => 2, Mix::OpenRen => 3 }] += 1;
             }
-            eprintln!("g{g} seed{} mix{:?} ban{} forced{} winner={:?} t={} recs={} valid={}",
-                      setup.seed, setup.mix, setup.ban_until, forced.map_or("-".into(), |(n, t)| format!("{n}@{t}")),
-                      r.winner, r.time_ms, n_rec, n_valid);
+            eprintln!("g{g} seed{} mix{:?} ban{} forced{}{} winner={:?} t={} recs={} valid={} wake_recs={} wait_cands={}",
+                      setup.seed, setup.mix, setup.ban_until, forced.map_or("-".into(), |(n, t)| format!("{n}@{t}")), if setup.force_wait { "(wait)" } else { "" },
+                      r.winner, r.time_ms, n_rec, n_valid, n_wake, n_wc);
         }));
     }
     for h in hs { h.join().unwrap(); }

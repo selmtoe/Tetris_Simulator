@@ -9,7 +9,8 @@
 //!     state [f32; state_size], cands [f32; n_cands * cand_size], policy [f32; n_cands]
 //!
 //! Flags: bit 0 = label usable (`FLAG_LABEL_VALID`); bit 1 = position before the forced decision
-//! (`FLAG_BEFORE_FORCE`); bit 2 = inside the opening REN ban window (`FLAG_OPENING_BAN`).
+//! (`FLAG_BEFORE_FORCE`); bit 2 = inside the opening REN ban window (`FLAG_OPENING_BAN`); bit 3 = a woken turn of a
+//! waiting piece (`FLAG_WAKE`); bit 4 = the forced decision itself (`FLAG_FORCED`).
 //! Labels (`aux`): [died within 20 s, attack difference over the next 30 s (lines), max active REN index in the
 //! next 60 s (0 = one clear, -1 = none)].
 //! Policy target: softmax of the candidate search values (`CandInfo::search_value`, already divided by the
@@ -25,6 +26,10 @@ pub const HEADER_BYTES: usize = 4 + 6 * 4;
 pub const FLAG_LABEL_VALID: u32 = 1;
 pub const FLAG_BEFORE_FORCE: u32 = 2;
 pub const FLAG_OPENING_BAN: u32 = 4;
+/// a woken turn of a waiting piece (WAIT-THEORY 8)
+pub const FLAG_WAKE: u32 = 8;
+/// the decision where this game's one forced alternative was played
+pub const FLAG_FORCED: u32 = 16;
 pub const CHOSEN_NONE: u32 = u32::MAX;
 
 /// One encoded position and its training targets.

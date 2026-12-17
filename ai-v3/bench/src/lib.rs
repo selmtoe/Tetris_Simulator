@@ -1366,22 +1366,29 @@ pub mod switch {
         /// earliest lock from now, and "keep waiting" on the original placement is added. The chooser picks (the
         /// rule path: the restricted production move, i.e. the first candidate).
         pub fn wake_action(&mut self, v: &View, w: &v3core::game::WakeInfo) -> v3core::game::Action {
+            let cands = self.wake_candidates(v, w);
+            if cands.is_empty() { return v3core::game::Action::Wait(w.plan.clone()); }
+            let i = self.chooser.as_mut().and_then(|c| c.choose_candidate(v, self.n, &cands, 0)).filter(|&i| i < cands.len()).unwrap_or(0);
+            self.play_wake_candidate(v, &cands[i])
+        }
+
+        /// The candidates of a woken turn (empty when the piece's state cannot be rebuilt; then keep the plan).
+        pub fn wake_candidates(&mut self, v: &View, w: &v3core::game::WakeInfo) -> Vec<(Move, CandInfo)> {
             let r = crate::waitcand::reachable(v, w, &crate::waitcand::stall_rules());
-            if r.is_empty() {
-                // cannot rebuild the piece's state (should not happen): keep the plan
-                return v3core::game::Action::Wait(w.plan.clone());
-            }
+            if r.is_empty() { return Vec::new(); }
             self.wake_allow = Some(r.iter().map(|e| e.0).collect());
             self.wake_ctx = Some((w.clone(), r.clone()));
             let mut cands = self.candidates(v);
             self.wake_allow = None;
             self.wake_ctx = None;
             crate::waitcand::restrict_to_r(v, &r, &mut cands);
-            if cands.is_empty() { return v3core::game::Action::Wait(w.plan.clone()); }
-            let i = self.chooser.as_mut().and_then(|c| c.choose_candidate(v, self.n, &cands, 0)).filter(|&i| i < cands.len()).unwrap_or(0);
-            let c = cands[i].clone();
+            cands
+        }
+
+        /// Play a woken turn's candidate: the mode bookkeeping of the candidate, then its action.
+        pub fn play_wake_candidate(&mut self, v: &View, c: &(Move, CandInfo)) -> v3core::game::Action {
             let _ = self.apply_candidate(v, c.0, c.1.mode);
-            crate::waitcand::action_of(v, &c)
+            crate::waitcand::action_of(v, c)
         }
 
         /// A stacker search at this position with the given well: reuse a matching `bg_stack` tree,
