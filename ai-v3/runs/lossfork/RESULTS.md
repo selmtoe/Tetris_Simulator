@@ -15,3 +15,10 @@ Redrawn pairs: A survives / B loses 11, A loses / B survives 4, both lose 13.
 Reading: the real-pieces row is biased — the scene was picked because A lost there, so any change of play avoids
 much of that loss. The redrawn futures are the fair comparison: B loses more (24 vs 17; discordant 11 vs 4).
 B3 is not adopted.
+
+Likely cause (2026-12-17, with the user): a depth bias. The best-first search reads the promising lines deeper; those
+reach the slot where the garbage rises and lose value, while barely-read lines stop before it and keep the
+un-risen value. So the lines that saw the garbage are penalised against the ones that did not (no such bias without
+rises: every depth sees the same board). A fair version would score every leaf with the same garbage horizon
+(rise everything due within a fixed time at evaluation, whatever the depth). Decision: keep the Normal search
+without rises; the AZ net gets the incoming garbage and its confirm times as input and learns what to do with it.
