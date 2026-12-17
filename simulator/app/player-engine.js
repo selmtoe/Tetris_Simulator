@@ -1960,6 +1960,7 @@ const path = this.findShortestPath_forAI(startState, targetState, minoType, path
             if (!isCurrentExecution()) return;
         }
 
+        let aiDropMoved = false;
         for (const action of path) {
                 if (!isCurrentExecution()) return;
                                 switch (action) {
@@ -1991,9 +1992,13 @@ this.player.y = newState.y;
                         }
                         break;
 }
-                    case '↑':
+                    case '↑': {
+                        const yBeforeDrop = this.player.y;
                         this.player.y = this.getGhostY();
+                        // as a human hard drop: a drop that moves the piece ends any rotation's T-Spin claim
+                        aiDropMoved = this.player.y > yBeforeDrop;
                         break;
+                    }
                 }
                 const delay = action === '↓' ? sdfDelayMs : moveDelayMs;
                 await new Promise(resolve => setTimeout(resolve, delay));
@@ -2002,7 +2007,7 @@ this.player.y = newState.y;
 
         if (path && path.length > 0) {
             const lastMeaningfulAction = path.at(-1) === '↑' && path.length > 1 ? path.at(-2) : path.at(-1);
-            this.lastMoveWasRotation = lastMeaningfulAction === 'R' || lastMeaningfulAction === 'L';
+            this.lastMoveWasRotation = !aiDropMoved && (lastMeaningfulAction === 'R' || lastMeaningfulAction === 'L');
         } else {
             this.lastMoveWasRotation = false;
 }
