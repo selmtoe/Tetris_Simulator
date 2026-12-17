@@ -13,16 +13,36 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-20');
+importScripts('./ren-ai-wasm.js?v=ren-ai-21');
 
-const DEFAULT_WASM = './ren-ai.wasm?v=ren-ai-20';
+const DEFAULT_WASM = './ren-ai.wasm?v=ren-ai-21';
 
 let bridge = null;
 let loading = null;
 let wasmUrl = DEFAULT_WASM;
 
+// Simulator rule set (V3_RULES JSON, P0-3), shared with the main worker. Applied before the first
+// forecast sample because the wasm instance fixes its rule set on first use.
+let rulesJson = null;
+let rulesApplied = null;
+
+function applyRules(target, value) {
+    if (value === null || value === undefined) return true;
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    if (!text) return true;
+    rulesJson = text;
+    if (!target || rulesApplied === text) return true;
+    if (!target.setSetting('V3_RULES', text)) {
+        self.postMessage({ type: 'error', message: 'V3_RULES refused in helper worker: the rule set is already fixed' });
+        return false;
+    }
+    rulesApplied = text;
+    return true;
+}
+
 function readyWith(value) {
     bridge = value;
+    if (rulesJson !== null) applyRules(bridge, rulesJson);
     self.postMessage({ type: 'ready' });
     return value;
 }
@@ -60,6 +80,7 @@ function bytesOf(value) {
 self.onmessage = event => {
     const data = event.data || {};
     if (data.type === 'init') {
+        if (data.rules !== undefined) applyRules(bridge, data.rules);
         if (data.module) {
             loadModule(data.module).catch(() => {});
             return;
@@ -68,11 +89,16 @@ self.onmessage = event => {
         load().catch(() => {});
         return;
     }
+    if (data.type === 'rules') {
+        applyRules(bridge, data.rules);
+        return;
+    }
     if (data.type === 'ofc') {
         const id = data.id;
         const gen = data.gen | 0;
         const smp = data.smp | 0;
         (bridge ? Promise.resolve(bridge) : load()).then(b => {
+            if (rulesJson !== null && rulesApplied !== rulesJson) applyRules(b, rulesJson);
             const result = b.oppForecastSample(bytesOf(data.bytes), smp, data.skipRng >>> 0);
             self.postMessage({
                 type: 'ofcResult',

@@ -171,3 +171,13 @@ fn rechoose_from_a_tuck_under_an_overhang() {
     assert_eq!(status, 1);
     assert_reachable_and_legal("tuck", &s, state, false, &out);
 }
+
+#[test]
+fn rechoose_from_the_top_of_an_empty_board() {
+    // the simulator's state while a stall route hovers near the top: S at sim (4, 20) rot 0
+    let s = snap(Piece::S, &[Piece::T, Piece::I, Piece::O, Piece::L, Piece::J], None, Board::default());
+    for st in [(4, 20, 0u8), (4, 19, 0), (3, 21, 0), (4, 20, 1)] {
+        let (status, out, _h) = run_rechoose(&s, st, false, 3000);
+        eprintln!("state {st:?} -> status {status} piece {} x {} y {} r {}", out.piece as char, out.x, out.y, out.rotation);
+    }
+}

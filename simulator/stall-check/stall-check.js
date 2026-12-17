@@ -348,6 +348,189 @@
         document.getElementById('error').textContent = 'performance.now を固定クロックに差し替えられませんでした。';
     }
 
+    // ---------------------------------------------------------------------
+    // Interrupt / re-choose path checks (no wasm needed: a fake AI worker
+    // records the messages the simulator sends).
+    // ---------------------------------------------------------------------
+    function runInterruptChecks() {
+        const tbody = document.getElementById('interrupt-body');
+        const summary = document.getElementById('interrupt-summary');
+        if (!tbody || !summary) return;
+        const rows = [];
+        let passed = 0;
+        let total = 0;
+        const record = (name, ok, detail) => {
+            total++;
+            if (ok) passed++;
+            rows.push(`<tr><td>${escapeHtml(name)}</td><td class="${ok ? 'ok' : 'ng'}">${escapeHtml(ok ? 'OK' : 'NG ' + (detail || ''))}</td></tr>`);
+        };
+        const assert = (cond, message) => { if (!cond) throw new Error(message || 'assertion failed'); };
+
+        // Keep the global engine settings deterministic for these checks.
+        gameSettings.lockdownMode = 'extended';
+        gameSettings.lockDelay = 500;
+        gameSettings.lockResets = 15;
+        gameSettings.gravity = 1000;
+        gameSettings.sdf = 50;
+        gameSettings.spawnDelay = 0;
+        gameSettings.lineClearDelay = 0;
+        gameSettings.garbageGrace = 1000;
+        gameSettings.garbageRandomness = 0.3;
+        gameSettings.das = 140;
+        gameSettings.arr = 30;
+        gameSettings.maxNext = 10;
+        gameSettings.touchControlsEnabled = false;
+        gameSettings.touchControlType = 'button';
+        gameSettings.debugEnabled = false;
+        gameSettings.pieceForPieceMode = false;
+        gameSettings.banPC = false;
+        gameSettings.aiThinkTime = 0;
+        gameSettings.aiMoveDelay = 0;
+        gameSettings.aiSdfDelay = 0;
+        gameSettings.aiNodeLimit = 5000;
+        gameState = 'PLAYING';
+        gameMode = '1P';
+        gameStartTime = 0;
+        players = [];
+        gameHistoryLog = [];
+        analysisData = [];
+        checkClockMs = 1000;
+
+        const savedWorker = window.Worker;
+        class RecordingWorker {
+            constructor(url) {
+                this.url = url;
+                this.messages = [];
+                this.onmessage = null;
+            }
+            postMessage(message) {
+                this.messages.push(message);
+            }
+        }
+        window.Worker = RecordingWorker;
+        let player = null;
+        try {
+            editorData.p1 = {
+                board: buildSimBoard([]),
+                nextQueue: ['T', 'I', 'O', 'S', 'Z', 'J', 'L', 'T', 'I', 'O'],
+                hold: null,
+                viewY: BOARD_HEIGHT - BOARD_VISIBLE_HEIGHT,
+                activeColor: 'I',
+                nextInsertionIndex: -1
+            };
+            player = new Player('1', 0, {}, 0, true, 'cold-clear');
+        } finally {
+            if (savedWorker === undefined) delete window.Worker;
+            else window.Worker = savedWorker;
+        }
+        if (!player) {
+            record('create AI player', false, 'constructor failed');
+        } else {
+            const originalExecuteAiMove = player.executeAiMove;
+            // 1. rechooseFromCurrentState sends the worker the current piece state.
+            try {
+                player.board = buildSimBoard([]);
+                player.player.pieceType = 'T';
+                player.player.x = 2;
+                player.player.y = 5;
+                player.player.rotation = 2;
+                player.holdActionUsed = true;
+                player.canHold = false;
+                player.pendingGarbage = 0;
+                player.garbageQueue = [];
+                player.aiWorker.messages.length = 0;
+                player.rechooseFromCurrentState('test');
+                const msg = player.aiWorker.messages.at(-1);
+                assert(msg && msg.type === 'rechoose', 'no rechoose message');
+                assert(msg.state && msg.state.x === 2 && msg.state.y === 5 && msg.state.rotation === 2, 'wrong state');
+                assert(msg.alreadyHeld === true, 'alreadyHeld missing');
+                assert(msg.waitMax === false, 'rechoose must not wait');
+                assert(msg.currentPiece === 'T' && msg.canHold === false, 'wrong snapshot');
+                assert(msg.requestId === player.aiRequestId, 'requestId mismatch');
+                record('rechoose sends current piece state to the worker', true);
+            } catch (err) { record('rechoose sends current piece state to the worker', false, err.message); }
+
+            // 2. Reachable plan (no garbage rise): keep the plan and use the route fallback for unreachable targets.
+            try {
+                const calls = [];
+                player.executeAiMove = (move, options) => { calls.push({ kind: 'execute', move, options }); };
+                player.rechooseFromCurrentState = reason => { calls.push({ kind: 'rechoose', reason }); return true; };
+                player.route = { steps: [], index: 0, garbageRose: false };
+                player.routeMove = { piece: 'T', hold: false, rotation: 0, x: 3, y: 0, route: [], lockAtMs: 100, requestId: 9 };
+                player.holdActionUsed = false;
+                assert(player.interruptRoute('attack') === true, 'interrupt did not fire');
+                assert(player.route === null, 'route not cleared');
+                assert(calls.length === 1 && calls[0].kind === 'execute', 'reachable plan must keep the plan');
+                assert(calls[0].options && calls[0].options.rechooseFromState === true, 'missing unreachable fallback option');
+                record('reachable plan is kept after an attack interrupt', true);
+            } catch (err) { record('reachable plan is kept after an attack interrupt', false, err.message); }
+
+            // 3. Garbage rose during the route: re-choose even if the old target would still be reachable.
+            try {
+                const calls = [];
+                player.executeAiMove = () => { calls.push({ kind: 'execute' }); };
+                player.rechooseFromCurrentState = reason => { calls.push({ kind: 'rechoose', reason }); return true; };
+                player.holdActionUsed = false;
+                player.board = buildSimBoard([]);
+                player.player.pieceType = 'T';
+                player.player.x = 3;
+                player.player.y = 10;
+                player.player.rotation = 0;
+                player.startTimedRoute([], { piece: 'T', hold: false, rotation: 0, x: 3, y: 0, route: [], lockAtMs: 100 });
+                player.pendingGarbage = 1;
+                player.riseGarbage();
+                assert(calls.length === 1 && calls[0].kind === 'rechoose', 'garbage rise must re-choose');
+                assert(calls[0].reason === 'garbage rose', 'wrong re-choose reason: ' + calls[0].reason);
+                assert(player.route === null, 'route survived garbage rise');
+                record('garbage rise during a route re-chooses from the current state', true);
+            } catch (err) { record('garbage rise during a route re-chooses from the current state', false, err.message); }
+
+            // 4. executeAiMove falls back to re-choose only when asked (route interrupt) and the target is unreachable.
+            const unreachableCheck = async (withFallback) => {
+                const calls = [];
+                gameState = 'PLAYING';
+                player.executeAiMove = originalExecuteAiMove;
+                player.board = buildSimBoard([]);
+                player.gameOver = false;
+                player.gameClear = false;
+                player.isAiThinking = true;
+                player.aiRequestId = 7;
+                player.canHold = true;
+                player.holdActionUsed = false;
+                player.player.pieceType = 'T';
+                player.player.x = 3;
+                player.player.y = 19;
+                player.player.rotation = 0;
+                player.findShortestPath_forAI = () => null;
+                player.rechooseFromCurrentState = reason => { calls.push({ kind: 'rechoose', reason }); return true; };
+                player.invalidateAiSearch = reason => { calls.push({ kind: 'invalidate', reason }); };
+                await player.executeAiMove({
+                    requestId: 7, piece: 'T', hold: false, rotation: 0, x: 3, y: 0, spin: null, decisionWaitMs: 0
+                }, { rechooseFromState: withFallback });
+                return calls;
+            };
+            Promise.resolve()
+                .then(() => unreachableCheck(true))
+                .then(calls => {
+                    const ok = calls.length === 1 && calls[0].kind === 'rechoose' && calls[0].reason === 'unreachable placement';
+                    record('unreachable planned target re-chooses from the current state', ok, JSON.stringify(calls));
+                })
+                .catch(err => record('unreachable planned target re-chooses from the current state', false, err.message))
+                .then(() => unreachableCheck(false))
+                .then(calls => {
+                    const ok = calls.length === 1 && calls[0].kind === 'invalidate';
+                    record('normal (non-route) unreachable placement keeps the old invalidate path', ok, JSON.stringify(calls));
+                })
+                .catch(err => record('normal (non-route) unreachable placement keeps the old invalidate path', false, err.message))
+                .then(() => {
+                    tbody.innerHTML = rows.join('');
+                    summary.textContent = `PASS ${passed} / ${total}`;
+                    summary.className = passed === total && total > 0 ? 'pass' : 'fail';
+                });
+        }
+    }
+    runInterruptChecks();
+
     const fileInput = document.getElementById('fixture-file');
     fileInput.addEventListener('change', async (event) => {
         const file = event.target.files && event.target.files[0];

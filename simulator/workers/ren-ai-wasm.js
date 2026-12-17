@@ -164,7 +164,7 @@ class V3WasmBridge {
         this.drawsPtr = this.exports.v3_opp_forecast_sample ? this.exports.v3_alloc(4) : 0;
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-20') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-21') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
@@ -289,6 +289,34 @@ class V3WasmBridge {
             if (status === 0) return null;
             if (status !== 1) throw new Error(`v3 WASM rejected the snapshot (status ${status}).`);
             // Memory can grow during analyze(): take fresh views of the move buffer.
+            return this.readMove();
+        } finally {
+            this.free(ptr, bytes.length);
+        }
+    }
+
+    /**
+     * Re-decide a piece that is already in play at `state = { x, y, rotation }` (the same
+     * simulator coordinates as the returned move), e.g. after an interrupted stall route.
+     * Only placements reachable from that state are considered; `alreadyHeld` suppresses the
+     * hold alternative. Returns a Cold Clear shaped move or null (also null on older modules).
+     */
+    rechoose(handle, snapshot, state) {
+        if (!handle || !this.exports.v3_rechoose) return null;
+        const s = state || {};
+        const x = Math.trunc(Number(s.x));
+        const y = Math.trunc(Number(s.y));
+        const rotation = ((Math.trunc(Number(s.rotation)) % 4) + 4) % 4;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(rotation)) {
+            throw new Error('v3 WASM rejected the piece state (non-finite x/y/rotation).');
+        }
+        const bytes = v3EncodeSnapshot(snapshot);
+        const ptr = this.allocBytes(bytes);
+        try {
+            const held = s.alreadyHeld ? 1 : 0;
+            const status = this.exports.v3_rechoose(handle, ptr, bytes.length, x, y, rotation, held, this.movePtr) >>> 0;
+            if (status === 0) return null;
+            if (status !== 1) throw new Error(`v3 WASM rejected the state snapshot (status ${status}).`);
             return this.readMove();
         } finally {
             this.free(ptr, bytes.length);

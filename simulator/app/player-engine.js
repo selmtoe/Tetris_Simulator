@@ -1,5 +1,34 @@
 /* Player lifecycle, movement, rendering, AI execution, garbage, and custom-rule integration. */
 
+// Simulator rule numbers shared by scoring and the engine's V3_RULES JSON (P0-3).
+// The last entry of ATTACK_TSPIN is unreachable for a T piece (max 3 lines) but keeps the
+// table the same length as v3core's Rules::attack_tspin.
+const REN_BONUS = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 5];
+const ATTACK_PLAIN = [0, 0, 1, 2, 4];
+const ATTACK_TSPIN = [0, 2, 4, 6, 6];
+const B2B_BONUS = 1;
+const PC_ATTACK = 10;
+
+function buildV3RulesJson(settings = gameSettings) {
+    const nonNegInt = (value, fallback) => {
+        const n = Number(value);
+        return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : fallback;
+    };
+    const holeChange = Number(settings.garbageRandomness);
+    return JSON.stringify({
+        line_clear_ms: nonNegInt(settings.lineClearDelay, 750),
+        garbage_grace_ms: nonNegInt(settings.garbageGrace, 1000),
+        input_ms: nonNegInt(settings.aiMoveDelay, 50),
+        soft_row_ms: nonNegInt(settings.aiSdfDelay, 50),
+        hole_change: Number.isFinite(holeChange) ? Math.min(1, Math.max(0, holeChange)) : 0.3,
+        ren_bonus: REN_BONUS,
+        attack_plain: ATTACK_PLAIN,
+        attack_tspin: ATTACK_TSPIN,
+        b2b_bonus: B2B_BONUS,
+        pc_attack: PC_ATTACK
+    });
+}
+
 class Player {
     constructor(id, offsetX, keyBindings, padIndex, isAi = false, aiModel = 'cold-clear') {
         this.id = id;
@@ -17,6 +46,9 @@ class Player {
             this.aiWorker = new Worker(aiWorkerUrl
                 ? aiWorkerUrl
                 : './simulator/workers/cold-clear-wasm-worker.js?v=search-draws-v4');
+            if (AI_MODEL_CATALOG[this.aiModel]?.sendsRules) {
+                this.aiWorker.postMessage({ type: 'setRules', rules: buildV3RulesJson(gameSettings) });
+            }
 
             this.aiWorker.onmessage = (e) => {
                 if (e.data && e.data.type === 'debug') {
@@ -56,7 +88,7 @@ class Player {
                             decisionWaitMs: Math.max(0, (Number(gameSettings.aiThinkTime) || 0) - elapsedMs)
                         } : null;
                         this.aiRequestStartedAtMs.delete(this.aiRequestId);
-                        this.executeAiMove(move);
+                        this.executeAiMove(move, { rechooseFromState: move && move.rechoose === true });
                     }
                 } else if (e.data && (e.data.piece || Array.isArray(e.data.route)) && gameState === 'PLAYING' && this.isAiThinking) {
                     // Compatibility with the former Worker message shape.
@@ -68,7 +100,7 @@ class Player {
                     this.executeAiMove({
                         ...e.data,
                         decisionWaitMs: Math.max(0, (Number(gameSettings.aiThinkTime) || 0) - elapsedMs)
-                    });
+                    }, { rechooseFromState: e.data.rechoose === true });
                 }
             };
         }
@@ -127,6 +159,7 @@ this.gravityTimer = gameSettings.gravity; this.lockTimer = 0;
         this.lockdownResets = 0;
         this.lockdownLowestRow = null;
         this.route = null;
+        this.routeMove = null;
         this.routeStartMs = 0;
 
         this.dasTimer = 0; this.arrTimer = 0; this.sdfTimer = 0;
@@ -838,7 +871,7 @@ const isPC = lines > 0 && this.board.every(row => row.every(cell => cell === nul
         let isAction = false;
         let moveInfo = { name: '', isPC: false, clearedLines: lines, isB2B: false, ren: this.ren, TSpinType: tspinResult };
 if (isPC) {
-            attack = 10;
+            attack = PC_ATTACK;
             isAction = true;
 this.stats.perfectClear++;
             if (lines === 4) {
@@ -854,20 +887,20 @@ this.specialMoveText.push("PERFECT CLEAR");
             isAction = true; this.ren++;
             
             if (tspinResult === 'TSPIN') {
-                attack = [0, 2, 4, 6][lines];
+                attack = ATTACK_TSPIN[lines];
                 moveText = ['', 'T-Spin Single', 'T-Spin Double', 'T-Spin Triple'][lines];
                 moveInfo.name = moveText;
                 if (lines === 1) this.stats.tSpinSingle++;
                 if (lines === 2) this.stats.tSpinDouble++;
                 if (lines === 3) this.stats.tSpinTriple++;
             } else if (tspinResult === 'MINI_TSPIN') {
-                attack = [0, 0, 1, 2, 4][lines];
+                attack = ATTACK_PLAIN[lines];
                 moveText = ['', 'T-Spin Mini Single', 'T-Spin Mini Double'][lines] || 'T-Spin Mini';
                 moveInfo.name = moveText;
                 if (lines === 1) this.stats.miniTSpinSingle++;
                 if (lines === 2) this.stats.miniTSpinDouble++;
             } else {
-                attack = [0, 0, 1, 2, 4][lines];
+                attack = ATTACK_PLAIN[lines];
                 moveText = ['', 'Single', 'Double', 'Triple', 'Tetris'][lines];
                 moveInfo.name = moveText;
                 if (lines === 4) this.stats.tetris++;
@@ -876,7 +909,7 @@ this.specialMoveText.push("PERFECT CLEAR");
             const isB2BEligible = (lines === 4) || (tspinResult && lines > 0);
             if (isB2BEligible) {
                 if (this.isB2B) {
-                    attack++;
+                    attack += B2B_BONUS;
                     this.specialMoveText.push("Back-to-Back");
                     moveInfo.isB2B = true;
                 }
@@ -884,7 +917,7 @@ this.specialMoveText.push("PERFECT CLEAR");
             } else {
                 this.isB2B = false;
             }
-            const renBonus = [0,0,1,1,2,2,3,3,4,4,4,4,4,5][Math.min(this.ren, 13)];
+            const renBonus = REN_BONUS[Math.min(this.ren, REN_BONUS.length - 1)];
             if(renBonus > 0) {
                 attack += renBonus;
             }
@@ -1071,20 +1104,27 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
 
     /**
      * Stop a timed stall route part-way and place the planned piece now: the ordinary AI execution path from
-     * the piece's current position (hold included when it was not used yet). When that place cannot be reached
-     * from here, the ordinary path asks the AI to think again.
+     * the piece's current position (hold included when it was not used yet). When garbage rose during the route,
+     * or when the planned place cannot be reached from here, the AI re-chooses from the current piece state.
      */
     interruptRoute(reason) {
         const move = this.routeMove;
         if (!this.route || !move) return false;
+        const garbageRose = this.route.garbageRose === true;
         this.route = null;
         this.routeMove = null;
         this.routeInterrupts = (this.routeInterrupts || 0) + 1;
         const { route, lockAtMs, ...plain } = move;
         // the hold may already have happened on the route: then the current piece is the planned one
         if (plain.hold && this.holdActionUsed) plain.hold = false;
-        if (gameSettings.debugEnabled) console.log(`[stall route] interrupted (${reason}): placing ${plain.piece} now`);
-        this.executeAiMove(plain);
+        if (gameSettings.debugEnabled) {
+            console.log(`[stall route] interrupted (${reason}): ${garbageRose ? 're-choosing from current state' : `placing ${plain.piece} now`}`);
+        }
+        if (garbageRose) {
+            this.rechooseFromCurrentState('garbage rose');
+            return true;
+        }
+        this.executeAiMove(plain, { rechooseFromState: true });
         return true;
     }
     processGarbageQueue() { const now = performance.now(); for (let i = this.garbageQueue.length - 1; i >= 0; i--) { if (now - this.garbageQueue[i].receivedTime > gameSettings.garbageGrace) { this.pendingGarbage += this.garbageQueue[i].lines; this.garbageQueue.splice(i, 1); } } }
@@ -1116,10 +1156,15 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         this.pendingGarbage = 0;
 
         // Garbage changes every placement in the retained Cold Clear DAG.
-        // Drop both the worker tree and any result that was produced for the
-        // pre-rise board; the next update will analyze the new board afresh.
+        // A route still in flight re-chooses from the current piece state on the new board;
+        // otherwise drop the worker tree and any pre-rise result.
         if (garbageRose && this.isAi) {
-            this.invalidateAiSearch('garbage rise');
+            if (this.route) {
+                this.route.garbageRose = true;
+                if (!this.interruptRoute('garbage rise')) this.invalidateAiSearch('garbage rise');
+            } else {
+                this.invalidateAiSearch('garbage rise');
+            }
         }
 
 }
@@ -1400,14 +1445,22 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         };
         updateAiDebugDisplay(debugPayload);
 
+        const aiWorkerStartPayload = this.buildAiRequestPayload('analyze', requestId);
+        if (this.aiWorker) {
+            this.aiSearchInitialized = true;
+            this.aiWorker.postMessage(aiWorkerStartPayload);
+        }
+    }
+
+    buildAiRequestPayload(type, requestId) {
         const currentWeights = { ...gameSettings.aiWeights };
         if (gameSettings.banPC) currentWeights.perfect_clear = -999;
 
         // Keep the real state separate: current is not the hold piece when
         // hold is empty.  Cold Clear can then preserve/re-root its DAG after
         // the move instead of rebuilding a wrong hold branch every turn.
-        const aiWorkerStartPayload = {
-            type: 'analyze',
+        const payload = {
+            type,
             board: this.board,
             currentPiece: this.player.pieceType,
             nextQueue: this.nextQueue,
@@ -1426,19 +1479,43 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
             // Extended lock-down rules allow (timed route); only with lockdownMode 'extended'
             waitMax: gameSettings.lockdownMode === 'extended' && !!(window.RenAiDebug && window.RenAiDebug.waitMax)
         };
+        if (AI_MODEL_CATALOG[this.aiModel]?.sendsRules) {
+            payload.rules = buildV3RulesJson(gameSettings);
+        }
         if (AI_MODEL_CATALOG[this.aiModel]?.sendsOpponent && this.opponent) {
             const nowMs = Math.max(0, performance.now() - gameStartTime);
-            aiWorkerStartPayload.now = Math.floor(nowMs);
-            aiWorkerStartPayload.opponent = this.aiPlayerSnapshot(this.opponent, nowMs);
-            aiWorkerStartPayload.opponent.incoming = this.opponent.pendingGarbage
+            payload.now = Math.floor(nowMs);
+            payload.opponent = this.aiPlayerSnapshot(this.opponent, nowMs);
+            payload.opponent.incoming = this.opponent.pendingGarbage
                 + this.opponent.garbageQueue.reduce((sum, packet) => sum + packet.lines, 0);
-            aiWorkerStartPayload.timing = this.aiTimingSnapshot(this, nowMs);
-            aiWorkerStartPayload.opponent.timing = this.aiTimingSnapshot(this.opponent, nowMs);
+            payload.timing = this.aiTimingSnapshot(this, nowMs);
+            payload.opponent.timing = this.aiTimingSnapshot(this.opponent, nowMs);
         }
-        if (this.aiWorker) {
-            this.aiSearchInitialized = true;
-            this.aiWorker.postMessage(aiWorkerStartPayload);
+        return payload;
+    }
+
+    /**
+     * Ask the AI to choose again for the current piece from its actual mid-board state (after an
+     * interrupted stall route). The worker restricts the normal search's root moves to the
+     * placements reachable from this state; the reply arrives as a normal `move` message.
+     */
+    rechooseFromCurrentState(reason = '') {
+        if (!this.isAi || !this.aiWorker || this.gameOver || this.gameClear) return false;
+        this.route = null;
+        this.routeMove = null;
+        const requestId = ++this.aiRequestId;
+        this.isAiThinking = true;
+        this.aiRequestStartedAtMs.set(requestId, performance.now());
+        const payload = this.buildAiRequestPayload('rechoose', requestId);
+        payload.waitMax = false;
+        payload.state = { x: this.player.x, y: this.player.y, rotation: this.player.rotation };
+        payload.alreadyHeld = this.holdActionUsed === true;
+        if (gameSettings.debugEnabled) {
+            console.log(`[stall route] re-choosing from ${this.player.pieceType} ${this.player.x},${this.player.y},r${this.player.rotation} (${reason})`);
         }
+        this.aiSearchInitialized = true;
+        this.aiWorker.postMessage(payload);
+        return true;
     }
 
     invalidateAiSearch(reason = '') {
@@ -1797,7 +1874,7 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         // clocks here too (counting from the spawn would run every input the thinking time overtook in one frame).
         const requestedStart = Number(meta.routeStartedAtMs);
         const startMs = Number.isFinite(requestedStart) ? requestedStart : performance.now();
-        this.route = { steps, index: 0 };
+        this.route = { steps, index: 0, garbageRose: false };
         this.routeMove = meta;
         this.routeStartMs = startMs;
         if (this.isExtendedLockdown()) this.beginPieceLockdownState();
@@ -1848,7 +1925,7 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         }
     }
 
-    async executeAiMove(move) {
+    async executeAiMove(move, options = {}) {
 
 
         
@@ -1876,7 +1953,11 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
 
         const needsHold = move.hold === true || this.player.pieceType !== move.piece;
         if (needsHold && !this.canHold) {
-            this.isAiThinking = false;
+            if (options.rechooseFromState) {
+                this.rechooseFromCurrentState('hold unavailable');
+            } else {
+                this.isAiThinking = false;
+            }
             return;
         }
 
@@ -1910,7 +1991,11 @@ const path = this.findShortestPath_forAI(startState, targetState, minoType, path
         // occupy the old target and make its input path disappear; in that
         // case rebuild the search from the current board and ask again.
         if (!path) {
-            this.invalidateAiSearch('unreachable placement');
+            if (options.rechooseFromState) {
+                this.rechooseFromCurrentState('unreachable placement');
+            } else {
+                this.invalidateAiSearch('unreachable placement');
+            }
             return;
         }
 
@@ -2014,7 +2099,11 @@ this.player.y = newState.y;
 
         const targetShape = this.getShape(minoType, move.rotation);
         if (!isCurrentExecution() || this.player.pieceType !== minoType || this.checkCollision(move.x, move.y, targetShape)) {
-            this.invalidateAiSearch('stale placement');
+            if (options.rechooseFromState && isCurrentExecution()) {
+                this.rechooseFromCurrentState('stale placement');
+            } else {
+                this.invalidateAiSearch('stale placement');
+            }
             return;
         }
 

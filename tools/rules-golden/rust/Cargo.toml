@@ -1,0 +1,12 @@
+[package]
+name = "rules-golden-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+v3core = { path = "../../../ai-v3/core" }
+
+[workspace]
+
+[profile.release]
+opt-level = 3

@@ -34,7 +34,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-20');
+importScripts('./ren-ai-wasm.js?v=ren-ai-21');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -78,6 +78,11 @@ let backgroundToken = 0;
 // helper workers (2): [ { worker, ready, busy, dead } ] or null
 let subs = null;
 let subsReady = false;
+
+// Simulator rule set (V3_RULES JSON, P0-3). The wasm instance fixes its rules on first use, so this
+// is set before the first bot is created and pushed to every helper worker before its first forecast.
+let rulesJson = null;
+let rulesApplied = null;
 
 // one in-flight analyze request
 let active = null;
@@ -138,12 +143,37 @@ function yieldNow(fn) {
     }
 }
 
+// --- simulator rules -------------------------------------------------------
+
+function setRules(value) {
+    if (value === null || value === undefined) return true;
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    if (!text) return true;
+    if (rulesApplied === text) return true;
+    if (!bridge) throw new Error('V3_RULES was sent before the wasm module loaded');
+    if (!bridge.setSetting('V3_RULES', text)) {
+        throw new Error('V3_RULES was refused: this worker already used a different rule set (start a new game / restart the worker)');
+    }
+    rulesApplied = text;
+    rulesJson = text;
+    pushRulesToSubs();
+    return true;
+}
+
+function pushRulesToSubs() {
+    if (!subs || rulesJson === null) return;
+    for (const sub of subs) {
+        if (sub.dead) continue;
+        try { sub.worker.postMessage({ type: 'rules', rules: rulesJson }); } catch (_) { /* ignore */ }
+    }
+}
+
 // --- helper workers --------------------------------------------------------
 
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-20';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-21';
         const make = () => {
             const worker = new Worker('./ren-ai-subworker.js' + qs);
             return { worker, ready: false, busy: false, dead: false };
@@ -152,7 +182,9 @@ function spawnSubworkers() {
         for (const sub of list) {
             sub.worker.onmessage = event => onSubMessage(sub, event.data || {});
             sub.worker.onerror = () => killSubs();
-            sub.worker.postMessage({ type: 'init', wasmUrl: './ren-ai.wasm' + qs });
+            const init = { type: 'init', wasmUrl: './ren-ai.wasm' + qs };
+            if (rulesJson !== null) init.rules = rulesJson;
+            sub.worker.postMessage(init);
         }
         subs = list;
         setTimeout(() => {
@@ -233,6 +265,8 @@ function clearPenFor(data) {
 }
 
 function ensureBot(data) {
+    if (data.rules !== undefined && data.rules !== null) setRules(data.rules);
+    else if (rulesJson !== null && rulesApplied !== rulesJson) setRules(rulesJson);
     const nodes = nodesFor(data);
     const seed = seedFor(data);
     const pen = clearPenFor(data);
@@ -758,13 +792,51 @@ function recoverWasm() {
     stopBackground();
     active = null;
     bot = 0; botNodes = 0; botSeed = 0; botClearPen = null;
+    rulesApplied = null;
     recovering = V3WasmBridge.load().then(value => { bridge = value; recovering = null; return value; },
         error => { recovering = null; throw error; });
     return recovering;
 }
 
+/**
+ * Re-decide a piece that is already in play at `data.state = { x, y, rotation }` (e.g. after an
+ * interrupted stall route). Blocking normal search restricted to the placements reachable from
+ * that state; replies with the same `move` message shape (plus `rechoose: true`).
+ */
+function postRechoose(data) {
+    stopBackground();
+    abortActive();
+    ensureBot(data);
+    if (!bot) {
+        self.postMessage({ type: 'error', message: 'rechoose: no bot' });
+        return;
+    }
+    bridge.bgClear(bot);
+    const state = data.state || {};
+    const move = bridge.rechoose(bot, data, {
+        x: state.x,
+        y: state.y,
+        rotation: state.rotation,
+        alreadyHeld: data.alreadyHeld === true || state.alreadyHeld === true
+    });
+    if (!move) {
+        self.postMessage({
+            type: 'noLegalMove',
+            requestId: data.requestId ?? null,
+            reason: 'no-legal-placement'
+        });
+        return;
+    }
+    self.postMessage({ type: 'move', requestId: data.requestId ?? null, ...move, rechoose: true });
+}
+
 function handle(data) {
-    if (data.type === 'analyze') {
+    if (data.type === 'setRules') {
+        setRules(data.rules);
+    } else if (data.type === 'rechoose') {
+        postRechoose(data);
+    } else if (data.type === 'analyze') {
+        if (data.rules !== undefined && data.rules !== null) setRules(data.rules);
         postAnalysis(data).catch(error => {
             self.postMessage({ type: 'error', message: String((error && error.stack) || error) });
             if (error instanceof WebAssembly.RuntimeError) recoverWasm().catch(() => {});
