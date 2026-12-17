@@ -15,8 +15,19 @@ v3core = { path = "../core" }
 bench = { path = "../bench", default-features = false }
 stall-algo = { path = "../ds-stall-algo" }
 
+[features]
+# Off by default so the production v3.wasm stays unchanged. `vnet` embeds the chooser-net weight file
+# and exports the benchmark ABI (v3_vnet_*, v3_cands_*) used by tools/node_vnet_bench.js.
+default = []
+vnet = []
+
 # Own empty workspace: this crate must not join ../Cargo.toml.
 [workspace]
+
+[[example]]
+name = "aznet_bench"
+path = "examples/aznet_bench.rs"
+required-features = ["vnet"]
 
 [profile.release]
 opt-level = 3

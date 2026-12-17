@@ -1561,3 +1561,6 @@ pub unsafe extern "C" fn v3_wait_route(bot: *mut V3Bot, out: *mut u32, cap: u32)
     }
     r.steps.len() as i32
 }
+
+#[cfg(feature = "vnet")]
+pub mod az;

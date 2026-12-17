@@ -65,8 +65,21 @@ pub fn make_bot(spec: &str) -> Box<dyn Bot> {
 
 
 pub mod cands;
+pub mod forecast;
 pub mod pc;
 pub mod wait;
+
+/// Test setup shared by the cancel-plan tests: inline tuned theta (no file system / cwd needed) and the
+/// default forecast off (garbage schedule = our pending + incoming).
+#[cfg(test)]
+pub(crate) fn test_theta() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        v3core::cfg::set("V3_FC_THETA", Some(include_str!("../../runs/tune5/theta_snap_0850.json")));
+        v3core::cfg::set("V3_CX_FC", Some("0"));
+    });
+}
 
 pub mod rec {
     use std::sync::{Arc, Mutex};
@@ -440,6 +453,20 @@ pub mod switch {
         for (t, l) in g { let c = l.min(left); left -= c; if l > c { opp.push((ply(t), l - c)); } }
         v3core::ccsearch::CancelPlan { ev: merge(ev), opp: merge(opp), clear_slots: (v3core::rules::rules().line_clear_ms as f32 / slot).round() as u8,
             vuln_slots: ((v3core::rules::rules().garbage_grace_ms as f32 + avg(v.opp)) / slot).round() as u8 }
+    }
+
+    /// Shift a CancelPlan by `slots` of our locks: event plies move earlier by `slots`; events due within
+    /// those slots are dropped (they have already risen / been cancelled in the position being evaluated).
+    pub fn shift_cancel_plan(cp: &v3core::ccsearch::CancelPlan, slots: u8) -> v3core::ccsearch::CancelPlan {
+        let sh = |ev: &[(u8, u8)]| ev.iter().filter_map(|&(p, l)| if p > slots { Some((p - slots, l)) } else { None }).collect::<Vec<_>>();
+        v3core::ccsearch::CancelPlan { ev: sh(&cp.ev), opp: sh(&cp.opp), clear_slots: cp.clear_slots, vuln_slots: cp.vuln_slots }
+    }
+
+    /// Garbage schedule for evaluating a position `elapsed_slots` of our locks after `v` (0 = now, the same
+    /// schedule as `build_cancel_plan(v)`): the schedule built at `v`, shifted earlier by `elapsed_slots`.
+    pub fn build_cancel_plan_at(v: &View, elapsed_slots: u8) -> v3core::ccsearch::CancelPlan {
+        let cp = build_cancel_plan(v);
+        if elapsed_slots == 0 { cp } else { shift_cancel_plan(&cp, elapsed_slots) }
     }
 
     /// The opponent-forecast search weights (V3_OSIM_SPEC, default `own2` with the tuned theta).
@@ -2133,5 +2160,40 @@ pub mod switch {
         let e = |k: &str, d: i32| v3core::cfg::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
         r.w = base.w.clone(); r.w.valley = 0; r.w.wcol = 0; r.w.combo_garbage = e("V3_RCOMBO", 500); r.w.ren_root = e("V3_RREN", 60); r.w.ren_k = e("V3_RK", 5) as u8; r.w.tall_ok = true; r.label = "renner".into();
         r
+    }
+}
+
+#[cfg(test)]
+mod cancel_plan_tests {
+    use super::switch::{build_cancel_plan, build_cancel_plan_at, shift_cancel_plan};
+    use v3core::game::{Incoming, PlayerState, View};
+
+    #[test]
+    fn cancel_plan_shift_and_candidate_view() {
+        crate::test_theta();
+        let mut me = PlayerState::new(1, 5);
+        me.last_pieces_ms = vec![200];
+        me.pending = 2;
+        me.incoming = vec![Incoming { lines: 1, confirm_at: 400 }, Incoming { lines: 3, confirm_at: 1000 }];
+        let mut op = PlayerState::new(2, 5);
+        op.last_pieces_ms = vec![200];
+        let v = View { me: &me, opp: &op, now: 0 };
+
+        let cp = build_cancel_plan(&v);
+        // slots of 200 ms: pending -> 1, incoming at 400 ms -> 2, at 1000 ms -> 5
+        assert_eq!(cp.ev, vec![(1, 2), (2, 1), (5, 3)]);
+        assert_eq!(build_cancel_plan_at(&v, 0), cp);
+
+        // one lock later: pending has risen; the 400 ms packet is due after the next lock; 1000 ms -> slot 4
+        let s1 = build_cancel_plan_at(&v, 1);
+        assert_eq!(s1.ev, vec![(1, 1), (4, 3)]);
+        assert_eq!(s1.opp, shift_cancel_plan(&cp, 1).opp);
+        assert_eq!(s1.clear_slots, cp.clear_slots);
+        assert_eq!(s1.vuln_slots, cp.vuln_slots);
+
+        // two slots later: only the 1000 ms packet remains (slot 3)
+        assert_eq!(shift_cancel_plan(&cp, 2).ev, vec![(3, 3)]);
+        // five slots later everything has come due
+        assert!(build_cancel_plan_at(&v, 5).ev.is_empty());
     }
 }

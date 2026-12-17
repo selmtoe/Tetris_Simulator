@@ -14,5 +14,7 @@ pub mod nnbot;
 pub mod cceval;
 pub mod ccsearch;
 pub mod ren;
+pub mod renfeat;
 pub mod encode;
 pub mod vnet;
+pub mod azdata;

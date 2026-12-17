@@ -47,6 +47,7 @@ pub struct Tools {
     /// opponent's largest immediate REN burst (lines it could send at once from its board)
     pub opp_burst: f32,
     /// max-REN tool, both sides: REN length reachable with the visible pieces, and its expectation over the bag
+    /// (zero arrays are filled by `encode_state` from `renfeat`; a caller may precompute and pass them)
     pub ren_vis: [f32; 2], pub ren_exp: [f32; 2],
     /// perfect-clear finder (V1): a PC finishing before the forecast garbage lands exists, and its pieces needed
     pub pc_ok: bool, pub pc_pieces: f32,
@@ -152,6 +153,13 @@ fn side(p: &PlayerState, now: u32, out: &mut Vec<f32>) {
     out.push(now.saturating_sub(p.last_lock).min(5000) as f32 / 1000.0);
 }
 
+/// Max-REN tool slots for both players (`renfeat`): ([visible REN lengths], [expected REN lengths]).
+pub fn ren_tools(me: &PlayerState, opp: &PlayerState) -> ([f32; 2], [f32; 2]) {
+    let a = crate::renfeat::ren_feat_player(me);
+    let b = crate::renfeat::ren_feat_player(opp);
+    ([a.vis_len as f32, b.vis_len as f32], [a.exp_len, b.exp_len])
+}
+
 /// The position from `me`'s side. Appends exactly `STATE` values.
 pub fn encode_state(me: &PlayerState, opp: &PlayerState, now: u32, t: &Tools, out: &mut Vec<f32>) {
     let n0 = out.len();
@@ -161,8 +169,13 @@ pub fn encode_state(me: &PlayerState, opp: &PlayerState, now: u32, t: &Tools, ou
     for x in t.fc10_mean { out.push(x / 10.0); }
     for x in t.fc10_top { out.push(x / 10.0); }
     out.push(t.opp_burst / 10.0);
-    for x in t.ren_vis { out.push(x / 10.0); }
-    for x in t.ren_exp { out.push(x / 10.0); }
+    // max-REN tool: compute both sides from the positions unless the caller already filled the slots
+    let (ren_vis, ren_exp) = if t.ren_vis == [0.0; 2] || t.ren_exp == [0.0; 2] {
+        let (cv, ce) = ren_tools(me, opp);
+        (if t.ren_vis == [0.0; 2] { cv } else { t.ren_vis }, if t.ren_exp == [0.0; 2] { ce } else { t.ren_exp })
+    } else { (t.ren_vis, t.ren_exp) };
+    for x in ren_vis { out.push(x / 10.0); }
+    for x in ren_exp { out.push(x / 10.0); }
     out.push(t.pc_ok as u8 as f32); out.push(t.pc_pieces / 10.0);
     onehot(Some(t.mode.min(2) as usize), 3, out);
     out.push(t.stacked / 20.0);
@@ -227,5 +240,23 @@ mod tests {
         encode_cand(&c, &mut cv);
         assert_eq!(cv.len(), CAND);
         assert_eq!(cv[CandMode::Fire as usize], 1.0);
+    }
+
+    #[test]
+    fn ren_slots_filled_for_both_players() {
+        let mut me = PlayerState::new(5, 5);
+        me.board = Board::from_strings(&["###....###"; 6]);
+        me.current = Piece::I;
+        me.queue = vec![Piece::I; 5];
+        me.seen = vec![Piece::I; 6];
+        let opp = PlayerState::new(6, 5); // empty board: no REN
+        let mut v = Vec::new();
+        encode_state(&me, &opp, 1000, &Tools::default(), &mut v);
+        let off = 2 * SIDE + 2 + 2 * FC10_SECS + 1;
+        // me: visible 6, expected 6; opp: 0, 0 (all scaled by /10)
+        assert!((v[off] - 0.6).abs() < 1e-6, "me vis {}", v[off]);
+        assert!((v[off + 1] - 0.0).abs() < 1e-6, "opp vis {}", v[off + 1]);
+        assert!((v[off + 2] - 0.6).abs() < 1e-6, "me exp {}", v[off + 2]);
+        assert!((v[off + 3] - 0.0).abs() < 1e-6, "opp exp {}", v[off + 3]);
     }
 }

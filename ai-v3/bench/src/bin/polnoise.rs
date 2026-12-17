@@ -67,7 +67,7 @@ fn main() {
             let mut s = CcSearch::new(v3core::ccsearch::root_from_view(&v), w, seed ^ 0xC0FFEE);
             let mut fails = 0;
             while s.node_count() < 30_000 && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
-            let cands = bench::cands::normal_cands(&s, None, nc, 600.0);
+            let cands = bench::cands::normal_cands(&v, 0, &s, None, nc, 600.0);
             let base_net = (st.ps[side].sent as i64) - (st.ps[side].received as i64) - ((st.ps[1 - side].sent as i64) - (st.ps[1 - side].received as i64));
             for (ci, (mv, _)) in cands.iter().take(nc).enumerate() {
                 for r in 0..nr {
