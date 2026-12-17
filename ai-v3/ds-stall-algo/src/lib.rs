@@ -318,7 +318,43 @@ pub fn simulate<R: RouteRef + ?Sized, RB: Borrow<StallRules>>(
     route: &R,
     rules: RB,
 ) -> Result<(Placement, u32), String> {
-    let rules = rules.borrow();
+    match sim_core(board, piece, hold, route, rules.borrow(), None)? {
+        SimEnd::Locked(pl, t) => Ok((pl, t)),
+        SimEnd::At(_) => Err("internal: stopped without a stop frame".into()),
+    }
+}
+
+/// The falling piece after a route has run up to (and including) one frame: everything the frame simulator
+/// keeps, so a different route can continue from here (`wake::state_at`, `wake::finish_from`).
+#[derive(Clone, Debug)]
+pub struct PieceNow {
+    /// last frame processed (1-based, actions and physics of this frame done)
+    pub frame: u32,
+    pub piece: Piece,
+    pub x: i32,
+    pub y: i32,
+    pub rot: u8,
+    /// 0 none, 1 rotation, 2 fifth-kick rotation
+    pub last: u8,
+    pub lock_timer: f64,
+    pub resets: u32,
+    pub lowest: i32,
+    pub gravity_rem: u32,
+    /// frame of the last executed input (None before the first one)
+    pub last_input_frame: Option<u32>,
+    pub used_hold: bool,
+}
+
+pub(crate) enum SimEnd { Locked(Placement, u32), At(PieceNow) }
+
+pub(crate) fn sim_core<R: RouteRef + ?Sized>(
+    board: &Board,
+    piece: Piece,
+    hold: Option<Piece>,
+    route: &R,
+    rules: &StallRules,
+    stop_frame: Option<u32>,
+) -> Result<SimEnd, String> {
     let der = rules.derived();
     let dt = der.dt;
     let steps = route.steps();
@@ -357,12 +393,14 @@ pub fn simulate<R: RouteRef + ?Sized, RB: Borrow<StallRules>>(
     let mut can_hold = true;
     let mut used_hold = false;
     let mut ai = 0usize;
+    let mut last_input: Option<u32> = None;
     let max_frames = 200_000u32;
     for frame in 1..=max_frames {
         // actions due at this frame
         while ai < acts.len() && acts[ai].0 == frame {
             let act = acts[ai].1;
             ai += 1;
+            last_input = Some(frame);
             match act {
                 Action::L => {
                     if board.fits(sim.p, sim.rot, sim.x - 1, sim.y) {
@@ -414,7 +452,7 @@ pub fn simulate<R: RouteRef + ?Sized, RB: Borrow<StallRules>>(
                     }
                     sim.y = gy;
                     let pl = sim.lock_placement();
-                    return Ok((pl, ((frame as f64) * dt).round() as u32));
+                    return Ok(SimEnd::Locked(pl, ((frame as f64) * dt).round() as u32));
                 }
                 Action::HOLD => {
                     if !can_hold {
@@ -451,7 +489,7 @@ pub fn simulate<R: RouteRef + ?Sized, RB: Borrow<StallRules>>(
             // Immediately grounded with exhausted reset budget: locks when the action finishes.
             let gnow = grounded_at(&board, sim.p, sim.rot, sim.x, sim.y);
             if gnow && sim.resets >= rules.max_resets {
-                return Ok((sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
             }
         }
         if ai < acts.len() && acts[ai].0 < frame {
@@ -461,11 +499,11 @@ pub fn simulate<R: RouteRef + ?Sized, RB: Borrow<StallRules>>(
         let gnd = grounded_at(&board, sim.p, sim.rot, sim.x, sim.y);
         if gnd {
             if sim.resets >= rules.max_resets {
-                return Ok((sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
             }
             sim.lock_timer += dt;
             if sim.lock_timer >= rules.lock_ms as f64 - 1e-9 {
-                return Ok((sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
             }
         } else {
             sim.lock_timer = 0.0;
@@ -482,7 +520,7 @@ pub fn simulate<R: RouteRef + ?Sized, RB: Borrow<StallRules>>(
                     if grounded_at(&board, sim.p, sim.rot, sim.x, sim.y)
                         && sim.resets >= rules.max_resets
                     {
-                        return Ok((sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                        return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
                     }
                 }
             } else {
@@ -501,11 +539,18 @@ pub fn simulate<R: RouteRef + ?Sized, RB: Borrow<StallRules>>(
                         if grounded_at(&board, sim.p, sim.rot, sim.x, sim.y)
                             && sim.resets >= rules.max_resets
                         {
-                            return Ok((sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                            return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
                         }
                     }
                 }
             }
+        if stop_frame == Some(frame) {
+            return Ok(SimEnd::At(PieceNow {
+                frame, piece: sim.p, x: sim.x, y: sim.y, rot: sim.rot, last: sim.last, lock_timer: sim.lock_timer,
+                resets: sim.resets, lowest: sim.lowest, gravity_rem: sim.gravity_rem, last_input_frame: last_input,
+                used_hold,
+            }));
+        }
     }
     let _ = used_hold;
     Err("route did not lock within frame limit".into())
@@ -1950,6 +1995,8 @@ pub fn stall_routes<RB: Borrow<StallRules>>(
     });
     out
 }
+
+pub mod wake;
 
 pub fn all_pieces() -> [Piece; 7] {
     ALL_PIECES
