@@ -13,7 +13,7 @@ use crate::board::Board;
 use crate::game::{bag_left_kinds, PlayerState};
 use crate::piece::Piece;
 
-pub const ENCODE_VERSION: u32 = 1;
+pub const ENCODE_VERSION: u32 = 2;
 
 /// Board rows given to the net (rows above are empty in any live position; the spawn zone is row 20..21).
 pub const ROWS: usize = 24;
@@ -76,12 +76,14 @@ pub struct CandInfo {
     pub after: Board,
     /// pieces of that line, and the garbage rows that rose into `after`
     pub line_len: u8, pub rose: u8,
+    /// the line tops out (the rising garbage pushes the stack out)
+    pub dies: bool,
     /// the line's search value (rule eval, for the net to use or ignore), scaled to roughly unit range by the caller
     pub search_value: f32,
 }
 
 pub const CAND: usize = CAND_MODES + 1 /* hold */ + 1 /* time */ + 5 /* lines one-hot */ + 1 /* attack */
-    + PLANE + COLSUM + 3 /* line len, rose, search value */ + 2 /* height max, hollows */;
+    + PLANE + COLSUM + 4 /* line len, rose, dies, search value */ + 2 /* height max, hollows */;
 
 fn plane(b: &Board, out: &mut Vec<f32>) {
     for y in 0..ROWS as i32 { for x in 0..COLS as i32 { out.push(if b.occupied(x, y) { 1.0 } else { 0.0 }); } }
@@ -180,7 +182,7 @@ pub fn encode_cand(c: &CandInfo, out: &mut Vec<f32>) {
     out.push(c.attack as f32 / 10.0);
     plane(&c.after, out);
     colsum(&c.after, out);
-    out.push(c.line_len as f32 / 10.0); out.push(c.rose as f32 / 10.0); out.push(c.search_value.clamp(-5.0, 5.0));
+    out.push(c.line_len as f32 / 10.0); out.push(c.rose as f32 / 10.0); out.push(c.dies as u8 as f32); out.push(c.search_value.clamp(-5.0, 5.0));
     out.push(c.after.height_max() as f32 / 20.0);
     out.push(crate::features::hollows(&c.after) as f32 / 10.0);
     debug_assert_eq!(out.len() - n0, CAND);
@@ -220,7 +222,7 @@ mod tests {
         let mut w = Vec::new();
         encode_state(&me, &opp, 1000, &Tools::default(), &mut w);
         assert_eq!(v, w);
-        let c = CandInfo { mode: CandMode::Fire, hold: true, time_ms: 300, lines: 1, attack: 2, after: me.board, line_len: 6, rose: 0, search_value: 0.5 };
+        let c = CandInfo { mode: CandMode::Fire, hold: true, time_ms: 300, lines: 1, attack: 2, after: me.board, line_len: 6, rose: 0, dies: false, search_value: 0.5 };
         let mut cv = Vec::new();
         encode_cand(&c, &mut cv);
         assert_eq!(cv.len(), CAND);

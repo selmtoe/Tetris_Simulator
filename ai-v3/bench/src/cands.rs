@@ -26,10 +26,10 @@ pub fn normal_cands(s: &CcSearch, cp: Option<&CancelPlan>, k: usize, scale: f32)
     let mut out = Vec::with_capacity(pick.len());
     for i in pick {
         let (mv, val, _spike, atk, after1) = &all[i];
-        let (after, line_len, rose) = s.pv_line(mv, cp).unwrap_or((*after1, 1, 0));
+        let (after, line_len, rose, alive) = s.pv_line(mv, cp).unwrap_or((*after1, 1, 0, true));
         let lines = { let mut b = s.root().board; b.place(mv.pl.piece, mv.pl.rot, mv.pl.x as i32, mv.pl.y as i32) as u8 };
         out.push((*mv, CandInfo { mode: CandMode::Normal, hold: mv.hold, time_ms: mv.time_ms, lines, attack: (*atk).max(0) as u32,
-                                  after, line_len, rose, search_value: *val as f32 / scale }));
+                                  after, line_len, rose, dies: !alive, search_value: *val as f32 / scale }));
     }
     out
 }

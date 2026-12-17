@@ -1357,15 +1357,34 @@ impl CcSearch {
     /// tree searched it (no rise in between, so every move still fits), then the scheduled lines due by the line's
     /// last slot, less the line's attack (cancelled earliest first), rise at the END as solid rows (hole column
     /// unknown). Returns (board, pieces in the line, rows risen).
-    pub fn pv_line(&self, mv: &Move, cp: Option<&CancelPlan>) -> Option<(Board, u8, u8)> {
+    /// The candidate's line over the known pieces: board at the end, line length, garbage rows that rose, and
+    /// whether the player survives it. The line is replayed with the same garbage model the tree used: with a
+    /// CancelPlan, the attack of each step cancels scheduled garbage earliest first at that step (an attack later in
+    /// the line never cancels garbage that already rose); with `cx_rise` the due rows rise inside the line (the
+    /// tree's placements stand on the risen board), otherwise they rise at the end of the line.
+    pub fn pv_line(&self, mv: &Move, cp: Option<&CancelPlan>) -> Option<(Board, u8, u8, bool)> {
         let k0 = self.nodes[0].kids;
         if k0 == NONE { return None; }
         let Kids::Known(r0) = self.kids[k0 as usize] else { return None };
         let e = self.edge_pool[r0.start as usize..r0.start as usize + r0.len as usize]
             .iter().find(|e| e.mv == *mv && self.edge_val(e).is_some())?;
         let mut sb = S::from_sb(&self.root);
-        let (mut atk, mut clears) = (0u32, 0u32);
-        let mut step = |sb: &mut S, m: &Move| { let r = advance_p(sb, m, None); atk += r.1; if r.0 > 0 { clears += 1; } };
+        let in_tree = self.w.cx_rise;
+        let (mut rose, mut late, mut alive) = (0u32, 0u32, true);
+        let mut step = |sb: &mut S, m: &Move| match cp {
+            None => { advance_p(sb, m, None); }
+            Some(c) => {
+                if in_tree {
+                    let r = advance_c(sb, m, c, true); rose += r.4 as u32; alive &= r.5;
+                } else {
+                    // the rows this step makes due (what a rising replay would raise), board unchanged
+                    let mut t = sb.clone();
+                    let due = advance_c(&mut t, m, c, true).4 as u32;
+                    advance_c(sb, m, c, false);
+                    late += due;
+                }
+            }
+        };
         step(&mut sb, &e.mv);
         let mut len = 1u8;
         let mut node = e.child;
@@ -1380,14 +1399,8 @@ impl CcSearch {
             node = b.child;
         }
         let mut board = sb.board;
-        let mut rose = 0u32;
-        if let Some(c) = cp {
-            let slots = len as u32 + clears * c.clear_slots as u32;
-            let due: u32 = c.ev.iter().filter(|e| e.0 as u32 <= slots).map(|e| e.1 as u32).sum();
-            rose = due.saturating_sub(atk);
-            board.shift_up_solid(rose as usize);
-        }
-        Some((board, len, rose.min(255) as u8))
+        if late > 0 { alive &= board.shift_up_solid(late as usize); rose += late; }
+        Some((board, len, rose.min(255) as u8, alive))
     }
 }
 
@@ -2193,6 +2206,44 @@ mod think_ahead_tests {
             let n = s.node_count();
             expand_to(&mut s, n + 10_000);
             check_dag(&s);
+        }
+    }
+}
+
+/// pv_line replays the tree's line under the tree's own garbage model (adversarial review 2 #5).
+#[cfg(test)]
+mod pv_line_tests {
+    use super::*;
+    use crate::game::{PlayerState, View};
+
+    fn cells(b: &Board) -> u32 { (0..40).map(|y| b.rows[y].count_ones()).sum() }
+
+    #[test]
+    fn line_is_a_real_game_line() {
+        for (seed, rise) in [(3u64, true), (4, true), (5, false), (6, false)] {
+            let mut me = PlayerState::new(seed, 5);
+            for y in 0..3 { me.board.rows[y] = crate::board::FULL & !(1 << (seed as usize % 10)); }
+            let op = PlayerState::new(seed + 100, 5);
+            let v = View { me: &me, opp: &op, now: 0 };
+            let mut w = crate::cceval::StdW::default();
+            w.cx_rise = rise;
+            let mut s = CcSearch::new(root_from_view(&v), w, 3);
+            let cp = CancelPlan { ev: vec![(1, 4), (3, 2)], opp: vec![], clear_slots: 2, vuln_slots: 4 };
+            s.cancel = Some(cp.clone());
+            for _ in 0..5000 { s.think_once(); }
+            let mut checked = 0;
+            for (mv, ..) in s.candidates().iter().take(12) {
+                let (b, len, rose, alive) = s.pv_line(mv, Some(&cp)).unwrap();
+                if !alive { continue; }
+                // a real board: no full rows, and the cells add up (4 per piece, 10 per risen solid row, minus clears)
+                // (the risen garbage stands in as solid rows at the bottom)
+                assert!((rose as usize..40).all(|y| b.rows[y] != crate::board::FULL), "full row left: seed {seed} rise {rise}");
+                let added = cells(&me.board) + 4 * len as u32 + 10 * rose as u32;
+                assert!(added >= cells(&b) && (added - cells(&b)) % 10 == 0, "cells: seed {seed} rise {rise} {added} {}", cells(&b));
+                assert!(rose <= 6);
+                checked += 1;
+            }
+            assert!(checked >= 4);
         }
     }
 }
