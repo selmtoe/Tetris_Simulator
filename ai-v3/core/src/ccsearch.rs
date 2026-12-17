@@ -1370,6 +1370,28 @@ impl CcSearch {
         Some(sb.board)
     }
 
+    /// The moves of the best line starting with root move `mv` (the same chain [`CcSearch::pv_line`] replays):
+    /// `mv` followed by the best known child at each node while the pieces are known. None = not a live root edge.
+    pub fn pv_line_moves(&self, mv: &Move) -> Option<Vec<Move>> {
+        let k0 = self.nodes[0].kids;
+        if k0 == NONE { return None; }
+        let Kids::Known(r0) = self.kids[k0 as usize] else { return None };
+        let e = self.edge_pool[r0.start as usize..r0.start as usize + r0.len as usize]
+            .iter().find(|e| e.mv == *mv && self.edge_val(e).is_some())?;
+        let mut out = vec![e.mv];
+        let mut node = e.child;
+        loop {
+            let k = self.nodes[node as usize].kids;
+            if k == NONE { break; }
+            let Kids::Known(r) = self.kids[k as usize] else { break };
+            let es = &self.edge_pool[r.start as usize..r.start as usize + r.len as usize];
+            let Some(b) = es.iter().filter(|e| self.edge_val(e).is_some()).max_by_key(|e| self.edge_val(e).unwrap().0) else { break };
+            out.push(b.mv);
+            node = b.child;
+        }
+        Some(out)
+    }
+
     /// Like `pv_board`, plus the garbage of `cp` that falls due within the line: the line is replayed exactly as the
     /// tree searched it (no rise in between, so every move still fits), then the scheduled lines due by the line's
     /// last slot, less the line's attack (cancelled earliest first), rise at the END as solid rows (hole column

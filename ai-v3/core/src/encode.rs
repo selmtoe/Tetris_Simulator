@@ -4,7 +4,8 @@
 //! - `encode_state`: both players (board planes, column summary, pieces, B2B/REN, garbage by time to confirm, speed),
 //!   the match clock and the values the rule tools computed (`Tools`). Same layout for "me" and "opponent" blocks.
 //! - `encode_cand`: one candidate (mode, the move's time / lines / attack, the board after the visible queue is placed,
-//!   forecast rise included, as planes + column summary).
+//!   forecast rise included, as planes + column summary; wait kind / waited time / the opponent's forecast attack while
+//!   waiting at the end).
 //!
 //! The layout is versioned (`ENCODE_VERSION`); the net's weight file stores the version and the sizes and refuses to
 //! load on a mismatch. Fields of later tools (perfect-clear finder, 10 s forecast) exist from v1 on and are zero until
@@ -13,7 +14,7 @@ use crate::board::Board;
 use crate::game::{bag_left_kinds, PlayerState};
 use crate::piece::Piece;
 
-pub const ENCODE_VERSION: u32 = 2;
+pub const ENCODE_VERSION: u32 = 3;
 
 /// Board rows given to the net (rows above are empty in any live position; the spawn zone is row 20..21).
 pub const ROWS: usize = 24;
@@ -66,14 +67,22 @@ pub const STATE: usize = 2 * SIDE + TOOLS + GLOBAL;
 pub enum CandMode { Normal = 0, StartStack = 1, Stack = 2, Fire = 3, Ren = 4, Abort = 5 }
 pub const CAND_MODES: usize = 6;
 
+/// Waiting variants of a Normal placement (P6-3): the plain move, the same placement locked as late as the
+/// lock-down rules allow, or locked just before the next incoming garbage packet confirms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitKind { None = 0, Max = 1, BeforeGarbage = 2 }
+pub const WAIT_KINDS: usize = 3;
+
 /// What the candidate generator knows about one candidate.
 #[derive(Clone, Debug)]
 pub struct CandInfo {
     pub mode: CandMode,
     pub hold: bool,
-    /// time of the move (inputs + soft drop), lines cleared, attack sent (before cancels)
+    /// time of the move (inputs + soft drop), lines cleared, attack sent (before cancels);
+    /// for a wait candidate `time_ms` is the lock time after ready (including the stall)
     pub time_ms: u32, pub lines: u8, pub attack: u32,
     /// the board after the visible queue is placed by the candidate's line, forecast rise included
+    /// (for a wait candidate the known garbage that confirms/rises until each wait lock is included)
     pub after: Board,
     /// pieces of that line, and the garbage rows that rose into `after`
     pub line_len: u8, pub rose: u8,
@@ -81,10 +90,14 @@ pub struct CandInfo {
     pub dies: bool,
     /// the line's search value (rule eval, for the net to use or ignore), scaled to roughly unit range by the caller
     pub search_value: f32,
+    /// waiting marker (None = plain move), how much longer than the plain move the lock is delayed, and the
+    /// opponent's forecast gross attack (lines) locking in that extra waited window (0 for a plain move)
+    pub wait: WaitKind, pub waited_ms: u32, pub opp_wait_attack: f32,
 }
 
 pub const CAND: usize = CAND_MODES + 1 /* hold */ + 1 /* time */ + 5 /* lines one-hot */ + 1 /* attack */
-    + PLANE + COLSUM + 4 /* line len, rose, dies, search value */ + 2 /* height max, hollows */;
+    + PLANE + COLSUM + 4 /* line len, rose, dies, search value */ + 2 /* height max, hollows */
+    + WAIT_KINDS + 2 /* waited ms, opponent forecast attack while waiting */;
 
 fn plane(b: &Board, out: &mut Vec<f32>) {
     for y in 0..ROWS as i32 { for x in 0..COLS as i32 { out.push(if b.occupied(x, y) { 1.0 } else { 0.0 }); } }
@@ -198,6 +211,9 @@ pub fn encode_cand(c: &CandInfo, out: &mut Vec<f32>) {
     out.push(c.line_len as f32 / 10.0); out.push(c.rose as f32 / 10.0); out.push(c.dies as u8 as f32); out.push(c.search_value.clamp(-5.0, 5.0));
     out.push(c.after.height_max() as f32 / 20.0);
     out.push(crate::features::hollows(&c.after) as f32 / 10.0);
+    onehot(Some(c.wait as usize), WAIT_KINDS, out);
+    out.push(c.waited_ms as f32 / 1000.0);
+    out.push(c.opp_wait_attack / 10.0);
     debug_assert_eq!(out.len() - n0, CAND);
 }
 
@@ -235,11 +251,16 @@ mod tests {
         let mut w = Vec::new();
         encode_state(&me, &opp, 1000, &Tools::default(), &mut w);
         assert_eq!(v, w);
-        let c = CandInfo { mode: CandMode::Fire, hold: true, time_ms: 300, lines: 1, attack: 2, after: me.board, line_len: 6, rose: 0, dies: false, search_value: 0.5 };
+        let c = CandInfo { mode: CandMode::Fire, hold: true, time_ms: 300, lines: 1, attack: 2, after: me.board, line_len: 6, rose: 0, dies: false, search_value: 0.5,
+                           wait: WaitKind::Max, waited_ms: 1200, opp_wait_attack: 3.0 };
         let mut cv = Vec::new();
         encode_cand(&c, &mut cv);
         assert_eq!(cv.len(), CAND);
         assert_eq!(cv[CandMode::Fire as usize], 1.0);
+        let w0 = CAND - (WAIT_KINDS + 2);
+        assert_eq!(&cv[w0..w0 + WAIT_KINDS], &[0.0, 1.0, 0.0]);
+        assert!((cv[w0 + WAIT_KINDS] - 1.2).abs() < 1e-6);
+        assert!((cv[w0 + WAIT_KINDS + 1] - 0.3).abs() < 1e-6);
     }
 
     #[test]

@@ -142,7 +142,8 @@ pub(crate) mod tests {
 
     fn cand(mv: Move, dies: bool) -> Cand {
         (mv, v3core::encode::CandInfo { mode: CandMode::Normal, hold: false, time_ms: 100, lines: 0, attack: 0,
-            after: Board::default(), line_len: 1, rose: 0, dies, search_value: 0.0 })
+            after: Board::default(), line_len: 1, rose: 0, dies, search_value: 0.0,
+            wait: v3core::encode::WaitKind::None, waited_ms: 0, opp_wait_attack: 0.0 })
     }
 
     #[test]

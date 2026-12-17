@@ -476,6 +476,17 @@ pub mod switch {
             fire_danger: pw.fire_danger, vuln_slots: (pw.vuln_ms as f32 / slot).round() as u8, min_hf: pw.min_hf }
     }
 
+    /// The opponent's forecast gross attack (lock time, lines before cancels) from the shared forecast cache
+    /// (one search per opponent position), cut to `now .. now + horizon_ms`.
+    pub fn forecast_gross_cached(v: &View, horizon_ms: u32) -> Vec<(u32, u32)> {
+        let pw = plan_w();
+        FC.with(|c| {
+            let mut c = c.borrow_mut();
+            let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
+            let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
+            fc.forecast_gross(v, horizon_ms)
+        })
+    }
     /// Garbage schedule for the Normal search's cancel-dodge terms (StdW cx_*), in our lock slots as in `build_plan`:
     /// our pending (slot 1) and incoming (at its confirm time); the opponent's forecast gross attack (same forecast
     /// search as the plan, V3_FC_THETA / fc_nodes) less the garbage already waiting on its side (earliest first), at
