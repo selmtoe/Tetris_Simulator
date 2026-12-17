@@ -175,8 +175,9 @@ pub fn labels_from_timeline_at(tl: &[[Tick; 2]], side: usize, t: u32, end_ms: u3
         return Labels { result, aux: [0.0; N_AUX], censored_20s, censored_30s };
     }
     let n = tl.len();
-    // The loser's last timeline tick has alive = false (the match ends at the first death).
-    let died = !tl[n - 1][side].alive;
+    // The match ends at the first death, so this side died exactly when the other side won. (The timeline's last
+    // tick is pushed at a whole second and usually before the death, so its `alive` flag cannot tell.)
+    let died = matches!(winner, Some(w) if w != side);
     let died20 = died && end_ms >= t && end_ms <= t.saturating_add(20_000);
     let i0 = tick_index(t, n);
     let i30 = tick_index(t.saturating_add(30_000), n);
@@ -397,6 +398,22 @@ mod tests {
         let draw = labels_from_timeline(&tl2, 0, 0, 11_000, None);
         assert_eq!(draw.result, 0);
         assert_eq!(draw.aux[0], 0.0);
+    }
+
+    #[test]
+    fn died20_comes_from_the_winner_not_the_last_tick() {
+        // Real matches end between ticks: the last tick usually still shows the loser alive.
+        let tl = vec![[Tick::default(); 2]; 12];
+        assert!(tl[11][0].alive == Tick::default().alive);
+        let mut tl = tl;
+        for row in tl.iter_mut() { row[0].alive = true; row[1].alive = true; }
+        let lost = labels_from_timeline(&tl, 0, 2_000, 11_500, Some(1));
+        assert_eq!(lost.result, -1);
+        assert_eq!(lost.aux[0], 1.0, "loser within 20 s of the end");
+        let early = labels_from_timeline(&tl, 0, 0, 25_000, Some(1));
+        assert_eq!(early.aux[0], 0.0, "death more than 20 s later");
+        let won = labels_from_timeline(&tl, 1, 2_000, 11_500, Some(1));
+        assert_eq!(won.aux[0], 0.0);
     }
 
     #[test]
