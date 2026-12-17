@@ -986,7 +986,7 @@ pub mod switch {
                         if op.ren >= 0 && op.last_lock + v3core::rules::rules().line_clear_ms > op.ready_at { rise_at[1] = Some((op.last_lock + v3core::rules::rules().line_clear_ms).max(v.now.saturating_sub(lead))); }
                         let mut ob: Box<dyn Bot> = Box::new(o); ob.seed_game(seed ^ 0x33);
                         let mut bots: [Box<dyn Bot>; 2] = [Box::new(MeN { first: Some(m), bot: b, top: 0 }), ob];
-                        let mut st = MatchState { ps: [me, op], rng: v3core::game::Rng::new(seed ^ 0x44), planned: [None, None], rise_at, reseed: Some((0, seed ^ 0x11)), tl: None }; // one shared hidden future for both players
+                        let mut st = MatchState { ps: [me, op], rng: v3core::game::Rng::new(seed ^ 0x44), planned: [None, None], rise_at, reseed: Some((0, seed ^ 0x11)), tl: None, wait: [None, None] }; // one shared hidden future for both players
                         let cfg = MatchConfig { preview: v.me.queue.len(), time_cap_ms: v.now + horizon, seed, start: None, reseed: None };
                         let r = match_run(&mut bots, &cfg, &mut st, None);
                         let dead = r.as_ref().map_or(false, |r| r.winner == Some(1)) || !st.ps[0].alive;
@@ -1084,7 +1084,7 @@ pub mod switch {
                     Box::new(ob.clone()),
                 ];
                 bots[1].seed_game(seed ^ 0x33);
-                let mut st = MatchState { ps: [me, op], rng: v3core::game::Rng::new(seed ^ 0x44), planned: [None, None], rise_at, reseed: if truth { None } else { Some((0, seed ^ 0x11)) }, tl: None }; // one shared hidden future for both players
+                let mut st = MatchState { ps: [me, op], rng: v3core::game::Rng::new(seed ^ 0x44), planned: [None, None], rise_at, reseed: if truth { None } else { Some((0, seed ^ 0x11)) }, tl: None, wait: [None, None] }; // one shared hidden future for both players
                 // play in slices until our REN has ended + post (or 40 s at most)
                 let cap = v.now + 40_000;
                 let mut t = v.now;

@@ -188,6 +188,7 @@ fn run_sample(v: &View, sseed: u64, base: &CcStyleBot) -> SampleResult {
         rise_at: [me_rise, op_rise],
         reseed: None,
         tl: Some(Vec::new()),
+        wait: [None, None],
     };
     let cfg = MatchConfig { preview: v.me.queue.len(), time_cap_ms: HORIZON_MS, seed: sseed, start: None, reseed: None };
     let _res = match_run(&mut bots, &cfg, &mut st, None);

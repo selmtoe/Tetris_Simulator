@@ -8,7 +8,8 @@ use crate::board::Placement;
 use crate::piece::{Spin, ALL_PIECES};
 
 const MAGIC: &[u8; 4] = b"V3MS";
-const VERSION: u16 = 2;
+/// 3 (2026-12-17): planned locks carry base_time_ms; waiting players (WAIT-THEORY 7)
+const VERSION: u16 = 3;
 
 struct W(Vec<u8>);
 impl W {
@@ -23,6 +24,13 @@ impl W {
     fn mv(&mut self, m: &Move) {
         self.piece(m.pl.piece); self.u8(m.pl.rot); self.u8(m.pl.x as u8); self.u8(m.pl.y as u8); self.u8(m.pl.spin as u8);
         self.u8(m.hold as u8); self.u8(m.inputs); self.u8(m.soft_rows); self.u32(m.time_ms);
+    }
+    fn route(&mut self, r: &[(u32, u8)]) { self.u32(r.len() as u32); for &(f, a) in r { self.u32(f); self.u8(a); } }
+    fn wait(&mut self, x: &WaitState) {
+        let p = &x.plan;
+        self.mv(&p.mv); self.u32(p.deadline); self.u32(p.t_b); self.u32(p.lt); self.u32(p.base_time_ms); self.route(&p.max_route);
+        match &p.finish { Some(f) => { self.u8(1); self.route(f); } None => self.u8(0) }
+        self.u32(x.started_at); self.u32(x.last_wake_at);
     }
 }
 
@@ -46,6 +54,12 @@ impl<'a> R<'a> {
         let piece = self.piece()?; let rot = self.u8()?; let x = self.u8()? as i8; let y = self.u8()? as i8;
         let spin = match self.u8()? { 0 => Spin::None, 1 => Spin::Mini, 2 => Spin::Full, s => return Err(format!("match save: bad spin {s}")) };
         Ok(Move { pl: Placement { piece, rot, x, y, spin }, hold: self.bool()?, inputs: self.u8()?, soft_rows: self.u8()?, time_ms: self.u32()? })
+    }
+    fn route(&mut self) -> Result<Route, String> { let n = self.len()?; (0..n).map(|_| Ok((self.u32()?, self.u8()?))).collect() }
+    fn wait(&mut self) -> Result<WaitState, String> {
+        let mv = self.mv()?; let deadline = self.u32()?; let t_b = self.u32()?; let lt = self.u32()?; let base_time_ms = self.u32()?;
+        let max_route = self.route()?; let finish = if self.bool()? { Some(self.route()?) } else { None };
+        Ok(WaitState { plan: WaitPlan { mv, deadline, t_b, lt, base_time_ms, max_route, finish }, started_at: self.u32()?, last_wake_at: self.u32()? })
     }
 }
 
@@ -78,7 +92,7 @@ fn get_player(r: &mut R) -> Result<PlayerState, String> {
     let last_pieces_ms = r.u32s()?; let seen = r.pieces()?; let gmask = r.u64()?; let cx_pend = r.u32()?; let cx_inc = r.u32()?;
     let bag = Bag { rng: Rng(r.u64()?), buf: r.pieces()?, pre: r.pieces()? };
     Ok(PlayerState { board, current, queue, hold, b2b, ren, pending, incoming, ready_at, last_lock, alive, pieces, sent, received,
-                     cleared, attack_total, prev_ren, max_ren, tspins, tetrises, ren_hist, last_pieces_ms, seen, gmask, cx_pend, cx_inc, bag })
+                     cleared, attack_total, prev_ren, max_ren, tspins, tetrises, ren_hist, last_pieces_ms, seen, gmask, cx_pend, cx_inc, clear_end: None, bag })
 }
 
 impl MatchState {
@@ -87,9 +101,10 @@ impl MatchState {
         w.0.extend_from_slice(MAGIC); w.u16(VERSION);
         for p in &self.ps { put_player(&mut w, p); }
         w.u64(self.rng.0);
-        for pl in &self.planned { match pl { Some((t, m)) => { w.u8(1); w.u32(*t); w.mv(m); } None => w.u8(0) } }
+        for pl in &self.planned { match pl { Some((t, m, b)) => { w.u8(1); w.u32(*t); w.mv(m); w.u32(*b); } None => w.u8(0) } }
         for ra in &self.rise_at { match ra { Some(t) => { w.u8(1); w.u32(*t); } None => w.u8(0) } }
         match self.reseed { Some((t, s)) => { w.u8(1); w.u32(t); w.u64(s); } None => w.u8(0) }
+        for ws in &self.wait { match ws { Some(x) => { w.u8(1); w.wait(x); } None => w.u8(0) } }
         match &self.tl {
             Some(v) => { w.u8(1); w.u32(v.len() as u32); for t in v.iter().flatten() {
                 w.u32(t.attack); w.u32(t.sent); w.u32(t.received); w.i32(t.max_ren); w.i32(t.ren); w.u32(t.incoming); w.u8(t.height); w.u8(t.alive as u8); } }
@@ -105,10 +120,12 @@ impl MatchState {
         let ps = [get_player(&mut r)?, get_player(&mut r)?];
         let rng = Rng(r.u64()?);
         let mut planned = [None, None];
-        for p in planned.iter_mut() { if r.bool()? { *p = Some((r.u32()?, r.mv()?)); } }
+        for p in planned.iter_mut() { if r.bool()? { *p = Some((r.u32()?, r.mv()?, r.u32()?)); } }
         let mut rise_at = [None, None];
         for p in rise_at.iter_mut() { if r.bool()? { *p = Some(r.u32()?); } }
         let reseed = if r.bool()? { Some((r.u32()?, r.u64()?)) } else { None };
+        let mut wait = [None, None];
+        for x in wait.iter_mut() { if r.bool()? { *x = Some(r.wait()?); } }
         let tl = if r.bool()? {
             let n = r.len()?;
             let mut v = Vec::with_capacity(n);
@@ -120,7 +137,7 @@ impl MatchState {
             Some(v)
         } else { None };
         if r.1 != b.len() { return Err(format!("match save: {} trailing bytes", b.len() - r.1)); }
-        Ok(MatchState { ps, rng, planned, rise_at, reseed, tl })
+        Ok(MatchState { ps, rng, planned, rise_at, reseed, tl, wait })
     }
 }
 

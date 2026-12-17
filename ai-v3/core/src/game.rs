@@ -21,6 +21,8 @@ impl Rng {
 }
 
 pub mod save;
+#[cfg(test)]
+mod wait_tests;
 
 /// 7-bag piece stream.
 #[derive(Clone)]
@@ -88,6 +90,9 @@ pub struct PlayerState {
     pub gmask: u64,          // bit y = board row y is a garbage row that rose (kept through line clears)
     /// measurement only: own attack lines spent cancelling own confirmed (pending) / unconfirmed (incoming) garbage
     pub cx_pend: u32, pub cx_inc: u32,
+    /// end of this player's line-clear delay (when its garbage rises), None when not clearing. Public (the clear
+    /// animation is visible). Mirrored from `MatchState::rise_at` by `match_run` before every bot call (WAIT-THEORY 4.1)
+    pub clear_end: Option<u32>,
     pub bag: Bag,
 }
 
@@ -108,7 +113,7 @@ impl PlayerState {
         seen.extend_from_slice(&queue);
         PlayerState { board: Board::default(), current, queue, hold: None, b2b: false, ren: -1, pending: 0,
                       incoming: Vec::new(), ready_at: 0, last_lock: 0, alive: true, pieces: 0, sent: 0, received: 0, cleared: 0, attack_total: 0, prev_ren: -1, max_ren: -1, tspins: 0, tetrises: 0, ren_hist: [0; 16],
-                      last_pieces_ms: Vec::new(), seen, gmask: 0, cx_pend: 0, cx_inc: 0, bag }
+                      last_pieces_ms: Vec::new(), seen, gmask: 0, cx_pend: 0, cx_inc: 0, clear_end: None, bag }
     }
     pub fn total_incoming(&self) -> u32 { self.pending + self.incoming.iter().map(|g| g.lines).sum::<u32>() }
     fn confirm(&mut self, t: u32) {
@@ -158,7 +163,60 @@ pub trait Bot: Send {
     fn box_clone(&self) -> Box<dyn Bot> { panic!("{} cannot be cloned", self.name()) }
     /// Downcast hook (e.g. to reach a forked bot's settings).
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { None }
+    /// The move for me.current as an action: lock at a fixed time, or wait (WAIT-THEORY 7). None = give up (death).
+    /// Default: `choose` locked as fast as possible.
+    fn choose_action(&mut self, v: &View) -> Option<Action> {
+        self.choose(v).map(|mv| Action::Lock { mv, lt: v.now + mv.time_ms, base_time_ms: mv.time_ms })
+    }
+    /// A waiting piece was woken at `v.now` (opponent locked / opponent's clear delay ended / own garbage confirmed).
+    /// Default: keep the plan (only bots that return `Action::Wait` are ever woken).
+    fn on_wake(&mut self, _v: &View, w: &WakeInfo) -> Action { Action::Wait(w.plan.clone()) }
 }
+
+/// Inputs of a piece route: (frame from the piece's spawn, input code). The frame simulator that executes and checks
+/// routes lives in `stall-algo`; the match only stores them (WAIT-THEORY 6, 7).
+pub type Route = Vec<(u32, u8)>;
+
+/// A wait (WAIT-THEORY 7): the piece follows `max_route` (the longest stall to `mv`'s placement) and is woken by events
+/// before `t_b`; from `t_b` on it can no longer be woken and locks `mv` at `lt` (on `finish` from `t_b`, if Some).
+/// All times are absolute match times: now < t_b <= lt <= deadline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitPlan {
+    /// the placement (and hold); `mv.time_ms` stays movegen's fastest time
+    pub mv: Move,
+    pub deadline: u32,
+    pub t_b: u32,
+    pub lt: u32,
+    /// the move's fastest input time from spawn (bookkeeping: `last_pieces_ms`)
+    pub base_time_ms: u32,
+    pub max_route: Route,
+    pub finish: Option<Route>,
+}
+
+/// A bot's answer for its current piece.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// lock `mv` at absolute time `lt` (> now); `base_time_ms` = the move's fastest input time from spawn
+    Lock { mv: Move, lt: u32, base_time_ms: u32 },
+    Wait(WaitPlan),
+}
+
+/// Why a waiting piece was woken (several can happen at one time).
+#[derive(Clone, Debug)]
+pub struct WakeInfo {
+    pub plan: WaitPlan,
+    /// when the wait started (the piece's spawn time = its `ready_at`)
+    pub started_at: u32,
+    pub opp_locked: bool,
+    /// the opponent's line-clear delay ended at this time (also when no garbage rose)
+    pub opp_rose: bool,
+    /// own garbage lines that confirmed since the last wake (confirm_at in (last_wake_at, now])
+    pub confirmed: u32,
+}
+
+/// A waiting player (kept by `match_run`, saved with the match).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitState { pub plan: WaitPlan, pub started_at: u32, pub last_wake_at: u32 }
 
 #[derive(Clone, Debug, Default)]
 pub struct MatchResult { pub winner: Option<usize>, pub time_ms: u32, pub pieces: [u32; 2], pub sent: [u32; 2], pub received: [u32; 2], pub attack: [u32; 2], pub max_ren: [i32; 2], pub tspins: [u32; 2], pub tetrises: [u32; 2], pub ren_hist: [[u32; 16]; 2],
@@ -173,6 +231,12 @@ impl Default for MatchConfig { fn default() -> Self { MatchConfig { preview: 5, 
 
 /// Applies a chosen move to player `p` at time t. Returns (clear info, lock time).
 pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, u32) {
+    apply_move_at(st, mv, t_start + mv.time_ms, mv.time_ms)
+}
+
+/// Applies `mv` locked at absolute time `t_lock`; `base_time_ms` (the move's fastest input time, waiting excluded)
+/// is what `last_pieces_ms` records (WAIT-THEORY 4.2).
+pub fn apply_move_at(st: &mut PlayerState, mv: &Move, t_lock: u32, base_time_ms: u32) -> (ClearInfo, u32) {
     if mv.hold {
         let cur = st.current;
         match st.hold {
@@ -181,7 +245,6 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
         }
     }
     debug_assert_eq!(st.current, mv.pl.piece);
-    let t_lock = t_start + mv.time_ms;
     st.last_lock = t_lock;
     let pl = mv.pl;
     // lock out (PPT): a piece that locks with every cell at row 21 or above (y >= 20) ends the game
@@ -201,7 +264,7 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
     if lines == 4 { st.tetrises += 1; }
     if lines == 0 && st.prev_ren >= 0 { st.ren_hist[(st.prev_ren as usize).min(15)] += 1; }
     st.prev_ren = st.ren;
-    st.last_pieces_ms.push(mv.time_ms + if lines > 0 { game_rules().line_clear_ms } else { 0 });
+    st.last_pieces_ms.push(base_time_ms + if lines > 0 { game_rules().line_clear_ms } else { 0 });
     if st.last_pieces_ms.len() > 8 { st.last_pieces_ms.remove(0); }
     st.advance_piece();
     (info, t_lock)
@@ -209,9 +272,12 @@ pub fn apply_move(st: &mut PlayerState, mv: &Move, t_start: u32) -> (ClearInfo, 
 
 /// Everything a running match holds besides the bots (clone it together with the bots to fork the game).
 #[derive(Clone)]
-pub struct MatchState { pub ps: [PlayerState; 2], pub rng: Rng, pub planned: [Option<(u32, Move)>; 2], pub rise_at: [Option<u32>; 2], pub reseed: Option<(u32, u64)>,
+pub struct MatchState { pub ps: [PlayerState; 2], pub rng: Rng, /// planned lock: (absolute lock time, move, base_time_ms)
+    pub planned: [Option<(u32, Move, u32)>; 2], pub rise_at: [Option<u32>; 2], pub reseed: Option<(u32, u64)>,
     /// Some = record both players every TICK_MS of match time (training labels, AZ-PREP-TASKS P0-7); None = off
-    pub tl: Option<Vec<[Tick; 2]>> }
+    pub tl: Option<Vec<[Tick; 2]>>,
+    /// waiting players (WAIT-THEORY 7)
+    pub wait: [Option<WaitState>; 2] }
 
 /// Timeline period of `MatchState::tl`.
 pub const TICK_MS: u32 = 1000;
@@ -245,18 +311,20 @@ pub fn match_start(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig) -> MatchStat
     if let Some(b) = cfg.start { for p in ps.iter_mut() { p.board = b; } }
     let rng = Rng::new(cfg.seed ^ 0xABCDEF);
     for (i, b) in bots.iter_mut().enumerate() { b.reset(); b.seed_game(cfg.seed.wrapping_mul(2654435761).wrapping_add(i as u64 * 7919)); }
-    MatchState { ps, rng, planned: [None, None], rise_at: [None, None], reseed: cfg.reseed, tl: None }
+    MatchState { ps, rng, planned: [None, None], rise_at: [None, None], reseed: cfg.reseed, tl: None, wait: [None, None] }
 }
 
 /// Plays the match on. With `pause = Some(t)` it stops (returns None) right before any bot is asked for a move at
 /// time >= t; the state and bots can then be cloned and each copy continued (same result as an unbroken run).
 pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchState, pause: Option<u32>) -> Option<MatchResult> {
-    let MatchState { ps, rng, planned, rise_at, reseed, tl } = s;
+    let MatchState { ps, rng, planned, rise_at, reseed, tl, wait } = s;
     let mut t_death: Option<u32> = None;
+    let ell = game_rules().line_clear_ms;
     loop {
+        for i in 0..2 { ps[i].clear_end = rise_at[i]; }
         // plan moves for players who are ready and have nothing planned
         for i in 0..2 {
-            if planned[i].is_none() && rise_at[i].is_none() && ps[i].alive {
+            if planned[i].is_none() && rise_at[i].is_none() && wait[i].is_none() && ps[i].alive {
                 let t = ps[i].ready_at;
                 if pause.map_or(false, |p| t >= p) { return None; }
                 if let Some((rt, rs)) = *reseed {
@@ -276,50 +344,71 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
                     }
                 }
                 if movegen::spawn(&ps[i].board, ps[i].current).is_none() {
-                    if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} spawn blocked t{t} piece {:?}
-{:?}", ps[i].current, ps[i].board); }
+                    if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} spawn blocked t{t} piece {:?}\n{:?}", ps[i].current, ps[i].board); }
                     ps[i].alive = false; t_death.get_or_insert(t); continue;
                 }
                 let (a, b) = if i == 0 { let (x, y) = ps.split_at(1); (&x[0], &y[0]) } else { let (x, y) = ps.split_at(1); (&y[0], &x[0]) };
-                let mv = bots[i].choose(&View { me: a, opp: b, now: t });
-                match mv { Some(m) => planned[i] = Some((t + m.time_ms, m)), None => {
-                    if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} no move t{t}
-{:?}", ps[i].board); }
-                    ps[i].alive = false; t_death.get_or_insert(t); } }
+                match bots[i].choose_action(&View { me: a, opp: b, now: t }) {
+                    Some(Action::Lock { mv, lt, base_time_ms }) => {
+                        assert!(lt >= t, "side{i}: lock time {lt} before the decision time {t}");
+                        planned[i] = Some((lt, mv, base_time_ms));
+                    }
+                    Some(Action::Wait(plan)) => {
+                        check_plan(&plan, t, i);
+                        wait[i] = Some(WaitState { plan, started_at: t, last_wake_at: t });
+                    }
+                    None => {
+                        if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} no move t{t}\n{:?}", ps[i].board); }
+                        ps[i].alive = false; t_death.get_or_insert(t);
+                    }
+                }
             }
         }
         if !ps[0].alive || !ps[1].alive { break; }
-        // next event: earliest lock or rise
+        // next event: earliest lock, rise, end of a wake window (t_b), or a confirm that wakes a waiting player
         let mut t_next = u32::MAX;
         for i in 0..2 {
-            if let Some((t, _)) = planned[i] { t_next = t_next.min(t); }
+            if let Some((t, _, _)) = planned[i] { t_next = t_next.min(t); }
             if let Some(t) = rise_at[i] { t_next = t_next.min(t); }
+            if let Some(w) = &wait[i] {
+                t_next = t_next.min(w.plan.t_b);
+                for g in &ps[i].incoming { if g.confirm_at > w.last_wake_at { t_next = t_next.min(g.confirm_at); } }
+            }
         }
         tick_until(tl, ps, t_next.min(cfg.time_cap_ms), false);
+        // (1) time cap
         if t_next >= cfg.time_cap_ms { t_death.get_or_insert(cfg.time_cap_ms); break; }
-        // rises first (end of line-clear delay)
+        // (2) waits whose wake window ends now become planned locks (not woken)
+        for i in 0..2 {
+            if wait[i].as_ref().map_or(false, |w| w.plan.t_b == t_next) {
+                let w = wait[i].take().unwrap();
+                planned[i] = Some((w.plan.lt, w.plan.mv, w.plan.base_time_ms));
+            }
+        }
+        // (3) rises first (end of line-clear delay)
+        let mut rose = [false; 2];
         for i in 0..2 {
             if rise_at[i] == Some(t_next) {
                 ps[i].confirm(t_next);
                 ps[i].rise(rng);
                 rise_at[i] = None;
                 ps[i].ready_at = t_next;
+                rose[i] = true;
             }
         }
-        // locks at t_next (same-time locks are batched: cancel first, then deliver)
+        // (4) locks at t_next (same-time locks are batched: cancel first, then deliver)
         let mut sends = [0u32; 2];
         let mut locked = [false; 2];
         for i in 0..2 {
-            if let Some((t, mv)) = planned[i] {
+            if let Some((t, mv, base)) = planned[i] {
                 if t == t_next {
                     let st = &mut ps[i];
-                    let t_start = t - mv.time_ms;
-                    let (info, _) = apply_move(st, &mv, t_start);
+                    let (info, _) = apply_move_at(st, &mv, t, base);
                     st.confirm(t_next);
                     if info.attack > 0 { sends[i] = st.cancel(info.attack); st.sent += sends[i]; }
                     planned[i] = None;
                     locked[i] = true;
-                    if info.lines > 0 { rise_at[i] = Some(t_next + game_rules().line_clear_ms); }
+                    if info.lines > 0 { rise_at[i] = Some(t_next + ell); }
                     else { st.rise(rng); st.ready_at = t_next; }
                 }
             }
@@ -327,13 +416,44 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
         for i in 0..2 {
             if sends[i] > 0 { ps[1 - i].incoming.push(Incoming { lines: sends[i], confirm_at: t_next + game_rules().garbage_grace_ms }); }
         }
-        let _ = locked;
+        // (5) deaths from (3)/(4); then spawn blocks of the players whose next piece comes out now
         if !ps[0].alive || !ps[1].alive { t_death.get_or_insert(t_next); break; }
+        // (only when someone waits: without waits the next decision round finds the same deaths at the same time)
+        if wait.iter().any(|w| w.is_some()) { for i in 0..2 {
+            if planned[i].is_none() && rise_at[i].is_none() && wait[i].is_none() && ps[i].ready_at == t_next
+                && movegen::spawn(&ps[i].board, ps[i].current).is_none() {
+                if crate::cfg::var("V3_DEATH").is_ok() { eprintln!("DEATH side{i} spawn blocked t{t_next} piece {:?}\n{:?}", ps[i].current, ps[i].board); }
+                ps[i].alive = false;
+            }
+        } }
+        if !ps[0].alive || !ps[1].alive { t_death.get_or_insert(t_next); break; }
+        // (6) wake the waiting players that saw an event now (0 then 1)
+        for i in 0..2 { ps[i].clear_end = rise_at[i]; }
+        for i in 0..2 {
+            let Some(w) = &wait[i] else { continue };
+            let confirmed: u32 = ps[i].incoming.iter().filter(|g| g.confirm_at > w.last_wake_at && g.confirm_at <= t_next).map(|g| g.lines).sum();
+            let has_confirm = ps[i].incoming.iter().any(|g| g.confirm_at > w.last_wake_at && g.confirm_at <= t_next);
+            if !(locked[1 - i] || rose[1 - i] || has_confirm) { continue; }
+            let info = WakeInfo { plan: w.plan.clone(), started_at: w.started_at, opp_locked: locked[1 - i], opp_rose: rose[1 - i], confirmed };
+            let started_at = w.started_at;
+            let (a, b) = if i == 0 { let (x, y) = ps.split_at(1); (&x[0], &y[0]) } else { let (x, y) = ps.split_at(1); (&y[0], &x[0]) };
+            match bots[i].on_wake(&View { me: a, opp: b, now: t_next }, &info) {
+                Action::Wait(plan) => {
+                    check_plan(&plan, t_next, i);
+                    wait[i] = Some(WaitState { plan, started_at, last_wake_at: t_next });
+                }
+                Action::Lock { mv, lt, base_time_ms } => {
+                    assert!(lt > t_next, "side{i}: woken at {t_next}, lock time {lt} not later");
+                    wait[i] = None;
+                    planned[i] = Some((lt, mv, base_time_ms));
+                }
+            }
+        }
     }
     // the match ends at the death (or the time cap). Before 2026-12-17 the end was the earliest next planned lock /
     // ready time, but a player in its clear delay has a stale ready_at: time_ms went back before the death and the
     // timeline missed it (adversarial review 2)
-    let t_end = t_death.unwrap_or_else(|| (0..2).map(|i| planned[i].map(|p| p.0).unwrap_or(ps[i].ready_at)).min().unwrap_or(0));
+    let t_end = t_death.unwrap_or_else(|| (0..2).map(|i| planned[i].map(|p| p.0).or(wait[i].as_ref().map(|w| w.plan.lt)).unwrap_or(ps[i].ready_at)).min().unwrap_or(0));
     // the final state at the ticks up to the end (a dead player shows alive = false from its death on)
     tick_until(tl, ps, t_end.min(cfg.time_cap_ms), true);
     let winner = match (ps[0].alive, ps[1].alive) { (true, false) => Some(0), (false, true) => Some(1), _ => None };
@@ -341,4 +461,9 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
                   sent: [ps[0].sent, ps[1].sent], received: [ps[0].received, ps[1].received], attack: [ps[0].attack_total, ps[1].attack_total],
                   max_ren: [ps[0].max_ren, ps[1].max_ren], tspins: [ps[0].tspins, ps[1].tspins], tetrises: [ps[0].tetrises, ps[1].tetrises], ren_hist: [ps[0].ren_hist, ps[1].ren_hist],
                   cancel_pend: [ps[0].cx_pend, ps[1].cx_pend], cancel_inc: [ps[0].cx_inc, ps[1].cx_inc], left_end: [ps[0].total_incoming(), ps[1].total_incoming()] })
+}
+
+fn check_plan(p: &WaitPlan, now: u32, side: usize) {
+    assert!(now < p.t_b && p.t_b <= p.lt && p.lt <= p.deadline,
+            "side{side}: bad wait plan at {now}: t_b {} lt {} deadline {}", p.t_b, p.lt, p.deadline);
 }
