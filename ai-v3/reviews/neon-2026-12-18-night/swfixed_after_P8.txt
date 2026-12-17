@@ -1,0 +1,21 @@
+g0 seed 2000 winner Some(0) t 117800 moves 539 hash e57a4246728b0cbd
+g1 seed 2001 winner Some(0) t 464800 moves 2119 hash 6f44c8d59826eff7
+g2 seed 2002 winner Some(0) t 258950 moves 1302 hash 05919dea6b0aa708
+g3 seed 2003 winner Some(0) t 57050 moves 223 hash 240e8d0f58ca42c6
+g4 seed 2004 winner Some(1) t 496100 moves 2307 hash 8ba747d726f29621
+g5 seed 2005 winner Some(0) t 138800 moves 663 hash 70c8a06cbafbf3af
+g6 seed 2006 winner Some(0) t 140550 moves 686 hash 00150f3d4e182b58
+g7 seed 2007 winner Some(0) t 545950 moves 2549 hash a5b63c9460b6febd
+g8 seed 2008 winner Some(0) t 50000 moves 221 hash 8337a624dbfcbc7c
+g9 seed 2009 winner Some(0) t 269300 moves 1320 hash 36baa0be9a4e36f7
+g10 seed 2010 winner Some(1) t 21450 moves 94 hash 94eececb8cfc0cee
+g11 seed 2011 winner None t 600000 moves 2787 hash 4f13acda7868fe81
+g12 seed 2012 winner Some(1) t 523400 moves 2420 hash 2c7d9f6366d96933
+g13 seed 2013 winner Some(1) t 285100 moves 1352 hash 46d87c05147e0d52
+g14 seed 2014 winner None t 600000 moves 2867 hash c0e8d8fd33a79e29
+g15 seed 2015 winner Some(1) t 264650 moves 1262 hash 89f2aefd486e5bd8
+g16 seed 2016 winner Some(0) t 476150 moves 2240 hash 800a41eb6eea034a
+g17 seed 2017 winner Some(1) t 22700 moves 98 hash 046f26ccb4bf41e5
+g18 seed 2018 winner Some(0) t 163550 moves 781 hash 1dcce3e338e9c920
+g19 seed 2019 winner Some(0) t 287350 moves 1281 hash e3f99acde75d44a1
+side0 wins 12 side1 wins 6 draws 2

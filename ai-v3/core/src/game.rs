@@ -53,6 +53,14 @@ impl Bag {
         for i in (1..self.buf.len()).rev() { let j = r.below(i as u32 + 1) as usize; self.buf.swap(i, j); }
         self.rng = Rng::new(future_seed);
     }
+    /// Copy of the leader's bag for a follower that has drawn fewer pieces: `pre_drawn` holds the pieces the leader
+    /// already drew beyond the follower in the internal draw order (reversed, as `Bag::pre` stores them). Used by the
+    /// synchronized chance redraw (`match_run` and `modefork::redraw_now`) so both players draw from one sequence.
+    pub fn follower_of(leader: &Bag, pre_drawn: Vec<Piece>) -> Bag {
+        let mut b = leader.clone();
+        b.pre = pre_drawn;
+        b
+    }
     pub fn next(&mut self) -> Piece {
         if let Some(p) = self.pre.pop() { return p; }
         if self.buf.is_empty() {

@@ -231,6 +231,14 @@ pub mod switch {
         /// choice in `cands`; `tools` = the real position tools (forecast, REN, PC, mode, wake) for the net.
         /// None = keep the rules (the switch then plays exactly the production path).
         fn choose_candidate(&mut self, _v: &View, _tools: &v3core::encode::Tools, _n: u32, _cands: &[Cand], _rule: usize) -> Option<usize> { None }
+        /// Decision-selective variant of `wants_candidates` (default: same as `wants_candidates`). A chooser that
+        /// only needs the candidate path at one decision (e.g. a one-shot training fork) can return true for that
+        /// `n` only, keeping the production rule path everywhere else.
+        fn wants_candidates_at(&self, _n: u32) -> bool { self.wants_candidates() }
+        /// Exact one-shot candidate override at decision `n`: when Some((move, mode)) the switch plays that
+        /// candidate (the candidate is appended to the list when the search did not produce it) instead of asking
+        /// `choose_candidate`. None = normal chooser handling (the default).
+        fn force_candidate(&self, _n: u32) -> Option<(Move, v3core::encode::CandMode)> { None }
         fn box_clone(&self) -> Box<dyn ModeChooser>;
     }
     /// P2-2: force given answers at given decisions (n, at) -> mode; the rules everywhere else.
@@ -1868,7 +1876,7 @@ pub mod switch {
                     None => self.choose_impl(v, None, None),
                 },
                 Mode::Stack => {
-                    if self.chooser.as_ref().map_or(false, |c| c.wants_candidates()) {
+                    if self.chooser.as_ref().map_or(false, |c| c.wants_candidates_at(self.n)) {
                         // chooser candidates: route through the same blocking candidate path as the native play
                         self.choose_impl_mode(v, None, None, true)
                     } else {
@@ -2853,13 +2861,24 @@ pub mod switch {
                     }
                 }
             }
-            if out.is_empty() {
+            let forced = self.chooser.as_ref().and_then(|c| c.force_candidate(self.n));
+            if out.is_empty() && forced.is_none() {
                 self.n += 1;
                 return None;
             }
-            let wake_feat = v3core::encode::WakeFeat::default();
-            let tools = self.encode_tools_with_pc(v, wake_feat, pc_plan.as_ref());
-            let idx = self.chooser.as_mut().and_then(|c| c.choose_candidate(v, &tools, self.n, &out, rule)).filter(|&i| i < out.len()).unwrap_or(rule);
+            let idx = if let Some((fm, fcm)) = forced {
+                if let Some(i) = out.iter().position(|c| c.0 == fm && c.1.mode == fcm && c.1.plan.is_none()) {
+                    i
+                } else {
+                    let c = crate::cands::move_cand(v, &fm, fcm, None, None, 0.0);
+                    out.push(c);
+                    out.len() - 1
+                }
+            } else {
+                let wake_feat = v3core::encode::WakeFeat::default();
+                let tools = self.encode_tools_with_pc(v, wake_feat, pc_plan.as_ref());
+                self.chooser.as_mut().and_then(|c| c.choose_candidate(v, &tools, self.n, &out, rule)).filter(|&i| i < out.len()).unwrap_or(rule)
+            };
             let chosen_mode = out[idx].1.mode;
             let chosen_mv = out[idx].0;
             if ren_extra_for_normal && chosen_mode != CandMode::Ren { self.ren_wait = self.ren_wait.saturating_add(1); }
@@ -2921,7 +2940,7 @@ pub mod switch {
         fn choose_impl_mode(&mut self, v: &View, precomputed_ofc: Option<f32>, mut spec: Option<NormalSpec>, timed: bool) -> Option<Move> {
             // P2-3/P5: a chooser that wants candidate indices picks from the full candidate list at this decision.
             // With wants_candidates() == false (production!) the original code path below runs untouched.
-            if self.chooser.as_ref().map_or(false, |c| c.wants_candidates()) {
+            if self.chooser.as_ref().map_or(false, |c| c.wants_candidates_at(self.n)) {
                 return self.choose_with_candidates(v, precomputed_ofc, &mut spec, timed);
             }
             let me = v.me;
