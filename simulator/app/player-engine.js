@@ -16,8 +16,8 @@ function buildV3RulesJson(settings = gameSettings) {
     };
     const holeChange = Number(settings.garbageRandomness);
     return JSON.stringify({
-        line_clear_ms: nonNegInt(settings.lineClearDelay, 750),
-        garbage_grace_ms: nonNegInt(settings.garbageGrace, 1000),
+        line_clear_ms: nonNegInt(settings.lineClearDelay, 650),
+        garbage_grace_ms: nonNegInt(settings.garbageGrace, 950),
         input_ms: nonNegInt(settings.aiMoveDelay, 50),
         soft_row_ms: nonNegInt(settings.aiSdfDelay, 50),
         hole_change: Number.isFinite(holeChange) ? Math.min(1, Math.max(0, holeChange)) : 0.3,

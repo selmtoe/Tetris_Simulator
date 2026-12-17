@@ -38,9 +38,7 @@ function mulberry32(seed) {
 }
 
 function ensureRustBinary() {
-    const needBuild = !fs.existsSync(RUST_BIN) ||
-        fs.statSync(path.join(RUST_DIR, 'src', 'main.rs')).mtimeMs > fs.statSync(RUST_BIN).mtimeMs;
-    if (!needBuild) return;
+    // Always let cargo decide: the binary also depends on ai-v3/core (rule defaults), not only on main.rs.
     const cargo = process.env.CARGO || path.join(process.env.USERPROFILE || process.env.HOME || '', '.cargo', 'bin', 'cargo.exe');
     const cargoCmd = fs.existsSync(cargo) ? cargo : 'cargo';
     const r = spawnSync(cargoCmd, ['build', '--release', '--manifest-path', path.join(RUST_DIR, 'Cargo.toml')], {
@@ -458,20 +456,20 @@ function generateCases(adapter) {
         add('rise', id, tags, desc, p0);
     };
     const inc = (lines, confirmAt) => [{ lines, confirmAt }];
-    makeRiseCase('rise', ['rise', 'line_clear'], 'pending 3, O double attack 1 leaves 2: rise at lock+750',
+    makeRiseCase('rise', ['rise', 'line_clear'], 'pending 3, O double attack 1 leaves 2: rise at lock+650',
         'O', 0, 4, 36, 2, { pending: 3 });
     makeRiseCase('rise', ['rise', 'no_line'], 'pending 3 after lock without lines: immediate rise',
         'T', 0, 4, 36, 0, { pending: 3 });
-    makeRiseCase('rise', ['rise', 'line_clear', 'tetris'], 'PC tetris attack 10 leaves 2 of pending 12: rise at lock+750',
+    makeRiseCase('rise', ['rise', 'line_clear', 'tetris'], 'PC tetris attack 10 leaves 2 of pending 12: rise at lock+650',
         'I', 1, 4, 34, 4, { pending: 12, pc: true });
-    makeRiseCase('rise', ['rise', 'line_clear', 'incoming'], 'incoming 3 confirms before clear end, attack cancels 1: 2 rows at lock+750',
+    makeRiseCase('rise', ['rise', 'line_clear', 'incoming'], 'incoming 3 confirms before clear end, attack cancels 1: 2 rows at lock+650',
         'O', 0, 4, 36, 2, { incoming: inc(3, riseT + 500) });
-    makeRiseCase('rise', ['rise', 'line_clear', 'incoming'], 'incoming 3 confirmed before lock, attack cancels 1: 2 rows at lock+750',
+    makeRiseCase('rise', ['rise', 'line_clear', 'incoming'], 'incoming 3 confirmed before lock, attack cancels 1: 2 rows at lock+650',
         'O', 0, 4, 36, 2, { incoming: inc(3, riseT - 10) });
     makeRiseCase('rise', ['rise', 'line_clear', 'incoming', 'grace_boundary'], 'incoming 3 at exact clear-end boundary (attack cancels 1)',
-        'O', 0, 4, 36, 2, { incoming: inc(3, riseT + 750) });
+        'O', 0, 4, 36, 2, { incoming: inc(3, riseT + 650) });
     makeRiseCase('rise', ['rise', 'line_clear', 'incoming'], 'incoming 2 confirms after clear end: no rise before next lock',
-        'O', 0, 4, 36, 2, { incoming: inc(2, riseT + 760) });
+        'O', 0, 4, 36, 2, { incoming: inc(2, riseT + 660) });
     makeRiseCase('rise', ['rise', 'line_clear', 'incoming'], 'pending 1 + incoming 2 confirms before clear end: 3 rows',
         'L', 0, 4, 36, 1, { pending: 1, incoming: inc(2, riseT + 400) });
     makeRiseCase('rise', ['rise', 'no_line', 'incoming'], 'incoming 3 confirmed at lock: immediate rise',

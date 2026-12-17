@@ -117,7 +117,7 @@
         gameSettings.sdf = Number.isFinite(Number(rules.soft_ms)) ? Number(rules.soft_ms) : 50;
         gameSettings.spawnDelay = 0;
         gameSettings.lineClearDelay = 0;
-        gameSettings.garbageGrace = 1000;
+        gameSettings.garbageGrace = 950;
         gameSettings.garbageRandomness = 0.3;
         gameSettings.das = 140;
         gameSettings.arr = 30;
@@ -370,11 +370,11 @@
         gameSettings.lockdownMode = 'extended';
         gameSettings.lockDelay = 500;
         gameSettings.lockResets = 15;
-        gameSettings.gravity = 1000;
+        gameSettings.gravity = 600;
         gameSettings.sdf = 50;
         gameSettings.spawnDelay = 0;
         gameSettings.lineClearDelay = 0;
-        gameSettings.garbageGrace = 1000;
+        gameSettings.garbageGrace = 950;
         gameSettings.garbageRandomness = 0.3;
         gameSettings.das = 140;
         gameSettings.arr = 30;

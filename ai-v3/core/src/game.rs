@@ -1,5 +1,5 @@
 //! Event-driven two-player match simulator (spec §0 rules, simplified time: think time 0,
-//! inputs 50 ms, soft drop 50 ms per row, line clear 750 ms, garbage confirms after 1000 ms).
+//! inputs 50 ms, soft drop 50 ms per row, line clear 650 ms, garbage confirms 950 ms after the sender's lock; PPT2-measured 2026-12-17, ai-v3/runs/p64).
 use crate::board::Board;
 use crate::movegen::{self, Move};
 use crate::piece::{Piece, ALL_PIECES};

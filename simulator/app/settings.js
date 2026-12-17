@@ -76,6 +76,11 @@ if (saved) {
             gameSettings.lockResets = Math.max(0, Math.round(Number(gameSettings.lockResets)));
             // Upgrade the former default; retain an intentionally shorter preview.
             if (gameSettings.maxNext === 8 || gameSettings.maxNext === 9) gameSettings.maxNext = 10;
+            // Upgrade the former line-clear / garbage defaults (750 / 1000 ms) to the PPT2-measured 650 / 950 ms
+            // (2026-12-17, ai-v3/runs/p64); a profile with either value changed keeps its own.
+            if (gameSettings.lineClearDelay === 750 && gameSettings.garbageGrace === 1000) {
+                gameSettings.lineClearDelay = 650; gameSettings.garbageGrace = 950;
+            }
             for (const pid of ['p1', 'p2']) {
                 const next = gameSettings.layout?.[pid]?.next;
                 if (next?.length === 8 || next?.length === 9) {

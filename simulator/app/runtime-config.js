@@ -135,7 +135,7 @@ let gameSettings = {
     das: 140,
     arr: 30,
     sdf: 20,
-    lineClearDelay: 750,
+    lineClearDelay: 650,
     spawnDelay: 0,
     gravity: 9999999,
     lockDelay: 9999999,
@@ -145,7 +145,7 @@ let gameSettings = {
     // whose lockDelay is finite when no explicit mode was stored.
     lockdownMode: 'infinite',
     lockResets: 15,
-    garbageGrace: 1000,
+    garbageGrace: 950,
     garbageRandomness: 0.3,
     maxNext: 10,
     showEffects: true,

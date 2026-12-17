@@ -35,7 +35,7 @@ pub struct Rules {
 
 impl Default for Rules {
     fn default() -> Rules {
-        Rules { line_clear_ms: 750, garbage_grace_ms: 1000, input_ms: 50, soft_row_ms: 50, hole_change: 0.3,
+        Rules { line_clear_ms: 650, garbage_grace_ms: 950, input_ms: 50, soft_row_ms: 50, hole_change: 0.3,
                 ren_bonus: vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 5],
                 attack_plain: [0, 0, 1, 2, 4], attack_tspin: [0, 2, 4, 6, 6], b2b_bonus: 1, pc_attack: 10 }
     }
