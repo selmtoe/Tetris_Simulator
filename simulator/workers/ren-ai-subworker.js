@@ -13,9 +13,9 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-21');
+importScripts('./ren-ai-wasm.js?v=ren-ai-22');
 
-const DEFAULT_WASM = './ren-ai.wasm?v=ren-ai-21';
+const DEFAULT_WASM = './ren-ai.wasm?v=ren-ai-22';
 
 let bridge = null;
 let loading = null;
