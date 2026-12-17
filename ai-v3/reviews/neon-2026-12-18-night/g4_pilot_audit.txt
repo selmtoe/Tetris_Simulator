@@ -1,0 +1,9 @@
+G4-1 PASS  header (2, 5, 780, 299, 3) finite=True records=36546
+G4-2 PASS  valid share 0.984
+G4-3 PASS  chosen modes {'Normal': 21752, 'StartStack': 376, 'Stack': 2875, 'Fire': 357, 'Abort': 0, 'Ren': 1503} cand modes [189560, 43710, 13036, 3233, 1872, 3232, 130] starts/game 1.88
+G4-4 PASS  chosen_none 0 nonNormal masked 1.0000 policy sums [1.000000,1.000000]
+G4-5 PASS  of 500: fc_lines>0 334 ren_exp>0 489 opp_burst>0 390 stack/ren with well 75
+G4-6 PASS  opp-side records 9683; games 200 W 127 L 57 D 16 loss 0.285 draw 0.080
+G4-7 PASS  censored20 records 265 of which draw 1.000; max_ren60>=5 records 25520 (aux max 18.0)
+G4-8 FAIL  wall 19.7 min (5.90 s/game) disk 421.2 MB (421.2 MB/200 games)
+G4 FAIL (1 items)

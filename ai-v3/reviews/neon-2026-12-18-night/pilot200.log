@@ -1,0 +1,6 @@
+games 200 W 127 L 57 D 16 avg_game_s 209.74 wall_s 1180.95 games_per_min 10.16 elapsed_s 1180.95
+records 36546 valid 35966 side0 26863 side1_state_only 9683 valid_rate 98.41% censored_20s 0.73%
+CHOSEN_NONE 0 side0_chosen_none 0 chosen_none_candidate_records 0
+modes Normal 21752 StartStack 376 Stack 2875 Fire 357 Abort 0 Ren 1503
+mix self/prod/attack/openren 74/41/57/28 mix_counts self 74 prod 41 attack 57 openren 28
+shards_written 2 shards_skipped 0 skipped_games 0 bytes_written 421213016

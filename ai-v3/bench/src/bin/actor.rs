@@ -255,7 +255,6 @@ impl Bot for ActorBot {
         let mode_before = self.sw.mode;
         let well_before = self.sw.stack.w.st_well as i32;
         let sp_before = self.sw.sp;
-        let tools_before = self.sw.encode_tools(v, Default::default());
         let atk_before = (v.me.attack_total, v.opp.attack_total);
 
         // Forced wait: same ban rule (its offset is counted strictly after the opening ban expires).
@@ -266,6 +265,7 @@ impl Bot for ActorBot {
         let force_wait_now = mode_before == Mode::Normal
             && self.wait_offset.zip(self.wait_base).map_or(false, |(off, b)| dec == b.saturating_add(off));
         if force_wait_now {
+            let tools_before = self.sw.encode_tools(v, Default::default());
             if let Some(a) = self.try_force_wait(v, dec, mode_before, well_before, &tools_before, atk_before) {
                 return Some(a);
             }
@@ -282,6 +282,15 @@ impl Bot for ActorBot {
             || (mode_before == Mode::Stack && stride_hit(sp_before, self.phase_s, self.stack_stride))
             || (mode_before == Mode::Ren && stride_hit(dec, self.phase_r, self.ren_stride));
         if take {
+            // tools only for recorded turns (Neon check 2: encode_tools runs a 5k-node forecast, REN rollouts and the
+            // PC finder; computing it every turn was the main cost). Only mode/stacked/well1 can differ after
+            // sw.choose(v); they are set back to the values before the decision, so records are unchanged.
+            let mut tools_before = self.sw.encode_tools(v, Default::default());
+            tools_before.mode = match mode_before { Mode::Normal | Mode::Done => 0, Mode::Stack => 1, Mode::Ren => 2 };
+            tools_before.stacked = sp_before as f32;
+            tools_before.well1 = if mode_before != Mode::Normal && mode_before != Mode::Done && (0..10).contains(&well_before) {
+                (well_before + 1) as u8
+            } else { 0 };
             let state = self.state_with_tools(v, &tools_before);
             let (list, chosen_idx) = self.sw.record_candidates(v, mode_before, well_before, &m,
                                                                chosen_cmode, self.k_cands, self.wait_cands);
