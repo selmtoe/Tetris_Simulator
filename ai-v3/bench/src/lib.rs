@@ -348,23 +348,29 @@ pub mod switch {
     pub struct OppFc { pub nodes: usize, pub w: v3core::cceval::StdW, key: Option<u64>, last: Vec<(u32, u32)>, last_g: Vec<(u32, u32)> }
     impl OppFc {
         pub fn new(spec: &str) -> OppFc { let b = crate::make_own(spec); OppFc { nodes: b.nodes, w: b.w.clone(), key: None, last: Vec::new(), last_g: Vec::new() } }
-        pub fn forecast(&mut self, v: &View, horizon_ms: u32) -> Vec<(u32, u32)> {
+        /// Opponent position key: the opponent's board, current, queue, hold, b2b, ren, pieces, ready/last lock and
+        /// current bag. Deliberately no incoming garbage: the search (PV and gross attack) does not depend on it;
+        /// `forecast` derives the net lines from `last_g` and the current incoming count.
+        fn key(&self, v: &View) -> u64 {
             let o = v.opp;
-            // same opponent position as last time (it has not locked since): same forecast, already timed
-            let key = {
-                let bag = v3core::ccsearch::root_from_view(&View { me: o, opp: v.me, now: v.now }).bag;
-                let mut k = (o.pieces as u64) ^ (o.total_incoming() as u64) << 20 ^ (o.ready_at as u64) << 32 ^ (o.current as u64) << 60;
-                k ^= (o.b2b as u64) << 13 ^ ((o.ren + 2) as u64) << 15 ^ (bag as u64) << 24 ^ (o.last_lock as u64).rotate_left(41);
-                for r in o.board.rows.iter() { k = k.rotate_left(5) ^ *r as u64; }
-                for q in o.queue.iter().chain(o.hold.iter()) { k = k.rotate_left(3) ^ (*q as u64 + 1); }
-                k
-            };
-            // the cached line is independent of `now` (cut at a fixed time after the opponent's next move), so a fork
-            // that hits the cache gets exactly what a fresh computation would give
-            let pick = |ev: &Vec<(u32, u32)>| ev.iter().copied().filter(|e| e.0 > v.now && e.0 <= v.now + horizon_ms).collect::<Vec<_>>();
-            if self.key == Some(key) { return pick(&self.last); }
+            let bag = v3core::ccsearch::root_from_view(&View { me: o, opp: v.me, now: v.now }).bag;
+            let mut k = (o.pieces as u64) ^ (o.ready_at as u64) << 32 ^ (o.current as u64) << 60;
+            k ^= (o.b2b as u64) << 13 ^ ((o.ren + 2) as u64) << 15 ^ (bag as u64) << 24 ^ (o.last_lock as u64).rotate_left(41);
+            for r in o.board.rows.iter() { k = k.rotate_left(5) ^ *r as u64; }
+            for q in o.queue.iter().chain(o.hold.iter()) { k = k.rotate_left(3) ^ (*q as u64 + 1); }
+            k
+        }
+        /// Run the search for this opponent position if the cache is stale (one search per position, also
+        /// shared between `forecast` and `forecast_gross`).
+        fn ensure(&mut self, v: &View) {
+            let key = self.key(v);
+            if self.key == Some(key) { return; }
+            let o = v.opp;
+            FC_SEARCHES.with(|c| c.set(c.get() + 1));
             let ov = View { me: o, opp: v.me, now: v.now };
-            let root = v3core::ccsearch::root_from_view(&ov);
+            let mut root = v3core::ccsearch::root_from_view(&ov);
+            // the search result is a property of the opponent's position only (the search does not read inc)
+            root.inc = 0;
             let seed = (o.pieces as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (o.board.rows.iter().fold(0u64, |a, r| a.rotate_left(7) ^ *r as u64));
             let mut s = v3core::ccsearch::CcSearch::new_with_cap(root.clone(), self.w.clone(), seed, self.nodes.min(1 << 16));
             let mut fails = 0;
@@ -373,28 +379,47 @@ pub mod switch {
             // a clearing lock leaves ready_at stale until its 750 ms delay ends
             let mut t = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::rules().line_clear_ms) } else { o.ready_at };
             let t_end = t + 8000;
-            let mut ev = Vec::new();
             let mut evg = Vec::new();
             for m in s.pv_moves() {
                 let t_lock = t + m.time_ms;
                 if t_lock + v3core::rules::rules().garbage_grace_ms > t_end { break; }
-                let before = sb.inc;
                 let (lines, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
-                let sent = atk.saturating_sub(before - sb.inc);
-                if sent > 0 { ev.push((t_lock + v3core::rules::rules().garbage_grace_ms, sent)); }
                 if atk > 0 { evg.push((t_lock, atk)); }
                 t = t_lock + if lines > 0 { v3core::rules::rules().line_clear_ms } else { 0 };
             }
-            self.key = Some(key); self.last = ev; self.last_g = evg;
-            pick(&self.last)
+            self.key = Some(key); self.last.clear(); self.last_g = evg;
+        }
+        /// Net forecast lines: the cached gross attacks, each reduced by the incoming garbage the opponent has
+        /// now (earliest attack cancels it first), cut at the opponent's lock time + grace, in (confirm_at_ms, lines).
+        pub fn forecast(&mut self, v: &View, horizon_ms: u32) -> Vec<(u32, u32)> {
+            self.ensure(v);
+            let grace = v3core::rules::rules().garbage_grace_ms;
+            let mut left = v.opp.total_incoming();
+            let OppFc { last_g, last, .. } = self;
+            last.clear();
+            for &(t_lock, atk) in last_g.iter() {
+                let c = atk.min(left);
+                left -= c;
+                let sent = atk - c;
+                if sent > 0 { last.push((t_lock + grace, sent)); }
+            }
+            // the cached line is independent of `now` (cut at a fixed time after the opponent's next move), so a fork
+            // that hits the cache gets exactly what a fresh computation would give
+            last.iter().copied().filter(|e| e.0 > v.now && e.0 <= v.now + horizon_ms).collect()
         }
         /// The same forecast line as `forecast`, as (opponent lock time, gross attack) with now <= t <= now + horizon_ms
         /// (gross: before the opponent cancels anything; what could cancel garbage we send).
         pub fn forecast_gross(&mut self, v: &View, horizon_ms: u32) -> Vec<(u32, u32)> {
-            let _ = self.forecast(v, horizon_ms);
+            self.ensure(v);
             self.last_g.iter().copied().filter(|e| e.0 >= v.now && e.0 <= v.now + horizon_ms).collect()
         }
     }
+
+    /// Number of actual opponent-forecast searches (`CcSearch` builds) since the last reset (diagnostics).
+    // per thread, like the cache itself (a game runs on one thread; parallel tests do not mix their counts)
+    thread_local! { pub static FC_SEARCHES: std::cell::Cell<u64> = std::cell::Cell::new(0); }
+    pub fn fc_searches() -> u64 { FC_SEARCHES.with(|c| c.get()) }
+    pub fn fc_searches_reset() { FC_SEARCHES.with(|c| c.set(0)); }
 
     /// V3_PLAN parameters ("k=v;..." in V3_PLANW; defaults below).
     #[derive(Clone, Debug)]
@@ -419,6 +444,7 @@ pub mod switch {
             w
         })
     }
+    /// One shared opponent-forecast cache for `build_plan` and `build_cancel_plan` (keyed by the opponent position only).
     thread_local! { static FC: std::cell::RefCell<Option<OppFc>> = std::cell::RefCell::new(None); }
     /// The garbage schedule for this decision: pending (rises after our next lock), incoming at its confirm time,
     /// and the opponent forecast (scaled), in our lock slots (average piece time of our recent pieces).
@@ -448,7 +474,6 @@ pub mod switch {
             fire_danger: pw.fire_danger, vuln_slots: (pw.vuln_ms as f32 / slot).round() as u8, min_hf: pw.min_hf }
     }
 
-    thread_local! { static FCX: std::cell::RefCell<Option<OppFc>> = std::cell::RefCell::new(None); }
     /// Garbage schedule for the Normal search's cancel-dodge terms (StdW cx_*), in our lock slots as in `build_plan`:
     /// our pending (slot 1) and incoming (at its confirm time); the opponent's forecast gross attack (same forecast
     /// search as the plan, V3_FC_THETA / fc_nodes) less the garbage already waiting on its side (earliest first), at
@@ -471,7 +496,7 @@ pub mod switch {
         // V3_CX_FC=1: the opponent's forecast attack (what reaches us, scaled by fc_scale as in the Stack plan) is
         // scheduled too, so the Normal search sees it rise
         let cx_fc = v3core::cfg::var("V3_CX_FC").map_or(false, |x| x == "1");
-        let (g, f) = FCX.with(|c| {
+        let (g, f) = FC.with(|c| {
             let mut c = c.borrow_mut();
             let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
             let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
@@ -2477,5 +2502,113 @@ mod cancel_plan_tests {
         assert_eq!(shift_cancel_plan(&cp, 2).ev, vec![(3, 3)]);
         // five slots later everything has come due
         assert!(build_cancel_plan_at(&v, 5).ev.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fc_cache_tests {
+    use super::switch::{build_cancel_plan, build_plan, fc_searches, fc_searches_reset, OppFc};
+    use v3core::game::{Incoming, PlayerState, View};
+    use v3core::piece::Piece;
+
+    fn theta_path() -> String { concat!(env!("CARGO_MANIFEST_DIR"), "/../runs/tune5/theta_snap_0850.json").to_string() }
+
+    /// The pre-cache implementation of `OppFc::forecast` (incoming in the root and in the key), as the reference.
+    fn reference_forecast(fc: &OppFc, v: &View, horizon_ms: u32) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+        let o = v.opp;
+        let ov = View { me: o, opp: v.me, now: v.now };
+        let root = v3core::ccsearch::root_from_view(&ov);
+        let seed = (o.pieces as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (o.board.rows.iter().fold(0u64, |a, r| a.rotate_left(7) ^ *r as u64));
+        let mut s = v3core::ccsearch::CcSearch::new_with_cap(root.clone(), fc.w.clone(), seed, fc.nodes.min(1 << 16));
+        let mut fails = 0;
+        while s.node_count() < fc.nodes && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+        let mut sb = root;
+        let mut t = if o.ren >= 0 { o.ready_at.max(o.last_lock + v3core::rules::rules().line_clear_ms) } else { o.ready_at };
+        let t_end = t + 8000;
+        let mut ev = Vec::new();
+        let mut evg = Vec::new();
+        for m in s.pv_moves() {
+            let t_lock = t + m.time_ms;
+            if t_lock + v3core::rules::rules().garbage_grace_ms > t_end { break; }
+            let before = sb.inc;
+            let (lines, atk, _, _) = v3core::ccsearch::advance(&mut sb, &m);
+            let sent = atk.saturating_sub(before - sb.inc);
+            if sent > 0 { ev.push((t_lock + v3core::rules::rules().garbage_grace_ms, sent)); }
+            if atk > 0 { evg.push((t_lock, atk)); }
+            t = t_lock + if lines > 0 { v3core::rules::rules().line_clear_ms } else { 0 };
+        }
+        let pick = |e: &Vec<(u32, u32)>| e.iter().copied().filter(|x| x.0 > v.now && x.0 <= v.now + horizon_ms).collect::<Vec<_>>();
+        let gpick = |e: &Vec<(u32, u32)>| e.iter().copied().filter(|x| x.0 >= v.now && x.0 <= v.now + horizon_ms).collect::<Vec<_>>();
+        (pick(&ev), gpick(&evg))
+    }
+
+    fn fuel_view(now: u32) -> (PlayerState, PlayerState) {
+        let me = PlayerState::new(11, 5);
+        let mut opp = PlayerState::new(12, 5);
+        // a 1-wide well on column 3 (bottom four rows full except that column): the I piece clears four rows
+        for y in 0..4 { opp.board.rows[y] = 1023 ^ (1 << 3); }
+        opp.current = Piece::I;
+        opp.queue = vec![Piece::O, Piece::T, Piece::L, Piece::J, Piece::S];
+        opp.seen = vec![Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z];
+        opp.hold = None;
+        opp.b2b = false;
+        opp.ren = -1;
+        opp.pieces = 20;
+        opp.ready_at = now;
+        opp.last_lock = now;
+        (me, opp)
+    }
+
+    #[test]
+    fn oppfc_cache_ignores_incoming_and_matches_old_search() {
+        let spec = format!("2#theta={};ren=20;pc=0", theta_path());
+        let now = 12_000;
+        let (me, mut opp) = fuel_view(now);
+        let mut fc = OppFc::new(&spec);
+        let ref_in = OppFc::new(&spec);
+        let mut ev_nonempty = false;
+        for (i, inc) in [(0u32, 0u32), (1, 3), (2, 30), (3, 0)].iter().enumerate() {
+            opp.pending = inc.0;
+            opp.incoming = if inc.1 > 0 { vec![Incoming { lines: inc.1, confirm_at: now + 500 }] } else { Vec::new() };
+            let v = View { me: &me, opp: &opp, now };
+            fc_searches_reset();
+            let got = fc.forecast(&v, 2500);
+            assert_eq!(fc_searches(), if i == 0 { 1 } else { 0 }, "iteration {i}: same position must reuse the search");
+            let got_g = fc.forecast_gross(&v, 4000);
+            let (want, _) = reference_forecast(&ref_in, &v, 2500);
+            let (_, want_g) = reference_forecast(&ref_in, &v, 4000);
+            assert_eq!(got, want, "net forecast with incoming {} differs (iteration {i})", opp.total_incoming());
+            assert_eq!(got_g, want_g, "gross forecast with incoming {} differs (iteration {i})", opp.total_incoming());
+            if !got.is_empty() { ev_nonempty = true; }
+            // same opponent position again: no new search
+            fc_searches_reset();
+            let got2 = fc.forecast(&v, 2500);
+            assert_eq!(got2, got);
+            assert_eq!(fc_searches(), 0, "same position must hit the cache");
+        }
+        assert!(ev_nonempty, "fuel position must produce forecast events");
+    }
+
+    #[test]
+    fn plan_and_cancel_share_one_cache() {
+        let _g = crate::cfg_lock();
+        let saved: Vec<(&str, Option<String>)> = ["V3_FC_THETA", "V3_CX_FC"].iter().map(|k| (*k, v3core::cfg::var(k).ok())).collect();
+        let theta = std::fs::read_to_string(theta_path()).unwrap();
+        v3core::cfg::set("V3_FC_THETA", Some(theta.trim()));
+        v3core::cfg::set("V3_CX_FC", Some("1"));
+        let now = 12_000;
+        let (me, mut opp) = fuel_view(now);
+        let v = View { me: &me, opp: &opp, now };
+        fc_searches_reset();
+        let _p = build_plan(&v, 3);
+        let _c = build_cancel_plan(&v);
+        assert_eq!(fc_searches(), 1, "build_plan and build_cancel_plan must share one search");
+        // our attack adds incoming to the opponent: still the same opponent position, still one search
+        opp.pending += 2;
+        let v2 = View { me: &me, opp: &opp, now };
+        let _p2 = build_plan(&v2, 3);
+        let _c2 = build_cancel_plan(&v2);
+        assert_eq!(fc_searches(), 1, "incoming-only change must reuse the cached search");
+        for (k, v) in saved { v3core::cfg::set(k, v.as_deref()); }
     }
 }
