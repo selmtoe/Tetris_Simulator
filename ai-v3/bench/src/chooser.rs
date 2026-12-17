@@ -28,11 +28,19 @@ pub struct VNetChooser {
     scratch: Scratch,
     lambda: f32,
     eps: f32,
+    /// weight of the policy log-probability in the score (`V3_VNET_POL_W`, default 0.0)
+    pub pol_w: f32,
+    /// loss-rate safety guard (`V3_VNET_MAX_DLOSS`, default 0.02)
+    pub max_dloss: f32,
 }
 
 impl Clone for VNetChooser {
-    fn clone(&self) -> Self { VNetChooser { net: self.net.clone(), scratch: Scratch::default(), lambda: self.lambda, eps: self.eps } }
+    fn clone(&self) -> Self { VNetChooser { net: self.net.clone(), scratch: Scratch::default(), lambda: self.lambda, eps: self.eps, pol_w: self.pol_w, max_dloss: self.max_dloss } }
 }
+
+/// Per-candidate evaluation of the chooser net (real `Tools` state input).
+#[derive(Clone, Copy, Debug)]
+pub struct CandEval { pub score: f32, pub wdl: [f32; 3], pub log_pi: f32 }
 
 fn env_f32(k: &str, d: f32) -> f32 {
     match v3core::cfg::var(k) {
@@ -43,49 +51,72 @@ fn env_f32(k: &str, d: f32) -> f32 {
 
 impl VNetChooser {
     pub fn new(net: VNet, lambda: f32, eps: f32) -> VNetChooser {
-        VNetChooser { net, scratch: Scratch::default(), lambda, eps }
+        VNetChooser { net, scratch: Scratch::default(), lambda, eps, pol_w: 0.0, max_dloss: 0.02 }
     }
 
-    /// Load from `V3_VNET` and read `V3_VNET_LAMBDA` / `V3_VNET_EPS` (same defaults as above).
+    /// Load from `V3_VNET` and read `V3_VNET_LAMBDA` / `V3_VNET_EPS` / `V3_VNET_POL_W` / `V3_VNET_MAX_DLOSS`.
     pub fn from_env() -> VNetChooser {
         let path = v3core::cfg::var("V3_VNET").unwrap_or_else(|_| panic!("V3_VNET: no weights file"));
         let net = VNet::load(path.trim()).unwrap_or_else(|e| panic!("V3_VNET: {e}"));
-        VNetChooser::new(net, env_f32("V3_VNET_LAMBDA", 3.0), env_f32("V3_VNET_EPS", 0.0))
+        let mut ch = VNetChooser::new(net, env_f32("V3_VNET_LAMBDA", 3.0), env_f32("V3_VNET_EPS", 0.0));
+        ch.pol_w = env_f32("V3_VNET_POL_W", 0.0);
+        ch.max_dloss = env_f32("V3_VNET_MAX_DLOSS", 0.02);
+        ch
     }
 
-    /// Net value score of every candidate (`P(win) - lambda * P(loss)`), in candidate order.
-    pub fn scores(&mut self, v: &View, cands: &[Cand]) -> Vec<f32> {
+    /// Evaluate every candidate with the real state `Tools`: WDL probabilities, policy log-probability and
+    /// `score = P(win) - lambda * P(loss) + pol_w * log_pi`.
+    pub fn eval_cands(&mut self, v: &View, tools: &Tools, cands: &[Cand]) -> Vec<CandEval> {
         let mut st = Vec::with_capacity(STATE);
-        encode_state(v.me, v.opp, v.now, &Tools::default(), &mut st);
+        encode_state(v.me, v.opp, v.now, tools, &mut st);
         let mut ca = Vec::with_capacity(cands.len() * CAND);
         for (_, info) in cands { encode_cand(info, &mut ca); }
         let outs = self.net.eval(&st, &ca, &mut self.scratch);
+        if outs.is_empty() { return Vec::new(); }
+        // log_softmax over the policy logits of all candidates
+        let m = outs.iter().map(|o| o.logit).fold(f32::NEG_INFINITY, f32::max);
+        let z: f32 = outs.iter().map(|o| (o.logit - m).exp()).sum();
+        let lse = m + z.ln();
+        let (lambda, pol_w) = (self.lambda, self.pol_w);
         outs.iter().map(|o| {
             let p = wdl_probs(&o.wdl);
-            p[0] - self.lambda * p[2]
+            let log_pi = o.logit - lse;
+            CandEval { score: p[0] - lambda * p[2] + pol_w * log_pi, wdl: p, log_pi }
         }).collect()
+    }
+
+    /// Net value score of every candidate (`P(win) - lambda * P(loss) + pol_w * log_pi`), in candidate order.
+    pub fn scores(&mut self, v: &View, tools: &Tools, cands: &[Cand]) -> Vec<f32> {
+        self.eval_cands(v, tools, cands).into_iter().map(|e| e.score).collect()
     }
 }
 
 impl VNetChooser {
     /// The chooser's pick (an index into `cands`); `rule` when the net does not beat the rule choice by eps.
-    pub fn pick(&mut self, v: &View, _n: u32, cands: &[Cand], rule: usize) -> usize {
+    pub fn pick(&mut self, v: &View, tools: &Tools, _n: u32, cands: &[Cand], rule: usize) -> usize {
         if cands.is_empty() || rule >= cands.len() { return rule; }
-        let scores = self.scores(v, cands);
-        // safety gate: a candidate whose line dies is out while some candidate survives
+        let evals = self.eval_cands(v, tools, cands);
+        // safety gate 1: a candidate whose line dies is out while some candidate survives
         let any_survives = cands.iter().any(|(_, c)| !c.dies);
-        let eligible = |i: usize| !any_survives || !cands[i].1.dies;
+        // safety gate 2: never accept a candidate with a much higher loss rate than a surviving rule move
+        let rule_dies = cands[rule].1.dies;
+        let rule_loss = evals[rule].wdl[2];
+        let eligible = |i: usize| {
+            if any_survives && cands[i].1.dies { return false; }
+            if !rule_dies && i != rule && evals[i].wdl[2] > rule_loss + self.max_dloss { return false; }
+            true
+        };
         let mut best: Option<usize> = None;
         for i in 0..cands.len() {
             if !eligible(i) { continue; }
             match best {
                 None => best = Some(i),
                 // strict >: ties keep the earlier candidate (the list order is deterministic)
-                Some(b) => if scores[i] > scores[b] { best = Some(i); },
+                Some(b) => if evals[i].score > evals[b].score { best = Some(i); },
             }
         }
         let Some(b) = best else { return rule; };
-        if b == rule || !(scores[b] > scores[rule] + self.eps) { return rule; }
+        if b == rule || !(evals[b].score > evals[rule].score + self.eps) { return rule; }
         b
     }
 
@@ -98,9 +129,9 @@ impl ModeChooser for VNetChooser {
 
     fn wants_candidates(&self) -> bool { true }
 
-    fn choose_candidate(&mut self, v: &View, n: u32, cands: &[Cand], rule: usize) -> Option<usize> {
+    fn choose_candidate(&mut self, v: &View, tools: &Tools, n: u32, cands: &[Cand], rule: usize) -> Option<usize> {
         // the rule's own choice goes through the unchanged production path
-        let p = self.pick(v, n, cands, rule);
+        let p = self.pick(v, tools, n, cands, rule);
         if p == rule { None } else { Some(p) }
     }
 
@@ -110,11 +141,12 @@ impl ModeChooser for VNetChooser {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::switch::make_switch;
+    use crate::switch::{make_switch, Mode, ModeAt, Switch};
     use v3core::encode::CandMode;
     use v3core::game::{Bot, PlayerState};
     use v3core::movegen::Move;
     use v3core::board::Board;
+    use v3core::piece::Piece;
 
     fn cand(mv: Move, dies: bool) -> Cand {
         (mv, v3core::encode::CandInfo { mode: CandMode::Normal, hold: false, time_ms: 100, lines: 0, attack: 0,
@@ -138,12 +170,13 @@ pub(crate) mod tests {
             x.1.search_value = i as f32 * 0.1;
             x
         }).collect();
+        let tools = Tools::default();
         // eps huge: always the rule candidate
         ch.eps = 1e9;
-        for r in 0..c.len() { assert_eq!(ch.pick(&v, 0, &c, r), r); }
+        for r in 0..c.len() { assert_eq!(ch.pick(&v, &tools, 0, &c, r), r); }
         // eps 0: the choice is the best-scoring eligible candidate (recompute independently)
         ch.eps = 0.0;
-        let sc = ch.scores(&v, &c);
+        let sc = ch.scores(&v, &tools, &c);
         let mut best = 0usize;
         for i in 1..c.len() { if sc[i] > sc[best] { best = i; } }
         assert!(sc.iter().any(|&x| x != sc[best]), "random weights should give distinct scores: {sc:?}");
@@ -151,21 +184,52 @@ pub(crate) mod tests {
         let mut rule = 0usize;
         for i in 1..c.len() { if sc[i] < sc[rule] { rule = i; } }
         let expected = if best != rule { best } else { rule };
-        assert_eq!(ch.pick(&v, 0, &c, rule), expected);
+        assert_eq!(ch.pick(&v, &tools, 0, &c, rule), expected);
+        // pol_w contribution: score = P(win) - lambda*P(loss) + pol_w * log_pi
+        let ev0 = ch.eval_cands(&v, &tools, &c);
+        let mut chp = ch.clone();
+        chp.pol_w = 0.5;
+        let evp = chp.eval_cands(&v, &tools, &c);
+        for i in 0..c.len() {
+            assert!((evp[i].log_pi - ev0[i].log_pi).abs() < 1e-6);
+            assert!((evp[i].score - (ev0[i].score + 0.5 * ev0[i].log_pi)).abs() < 1e-5, "pol_w score mismatch at {i}");
+        }
+        assert!(ev0.iter().any(|e| e.log_pi != 0.0), "policy log-probs should be non-trivial");
+        // max_dloss guard: with the rule surviving, candidates whose loss probability is above the rule's
+        // plus max_dloss are refused
+        let mut rule_low = 0usize;
+        for i in 1..c.len() { if ev0[i].wdl[2] < ev0[rule_low].wdl[2] { rule_low = i; } }
+        let mut best = 0usize;
+        for i in 1..c.len() { if ev0[i].score > ev0[best].score { best = i; } }
+        let mut chg = ch.clone();
+        chg.max_dloss = 0.02;
+        let p_guard = chg.pick(&v, &tools, 0, &c, rule_low);
+        if best != rule_low && ev0[best].wdl[2] > ev0[rule_low].wdl[2] + chg.max_dloss {
+            assert_ne!(p_guard, best, "loss-rate guard must refuse the high-loss candidate");
+        }
+        // a very negative max_dloss refuses every non-rule candidate with a higher loss than rule - 1
+        let mut chn = ch.clone();
+        chn.max_dloss = -1.0;
+        assert_eq!(chn.pick(&v, &tools, 0, &c, rule_low), rule_low, "all non-rule candidates have higher loss than rule-1");
+        // a huge max_dloss disables the guard: the net's best candidate can override the rule
+        let mut chh = ch.clone();
+        chh.max_dloss = 1e9;
+        let p_noguard = chh.pick(&v, &tools, 0, &c, rule_low);
+        assert_eq!(p_noguard, if best != rule_low { best } else { rule_low });
         // safety gate: the net's best candidate dies; the best survivor must be picked instead
         let mut g = c.clone();
         g[best].1.dies = true;
         let mut best_surv = None;
         for i in 0..g.len() {
             if g[i].1.dies { continue; }
-            match best_surv { None => best_surv = Some(i), Some(b) => if sc[i] > sc[b] { best_surv = Some(i); } }
+            match best_surv { None => best_surv = Some(i), Some(b) => if ev0[i].score > ev0[b].score { best_surv = Some(i); } }
         }
-        let pick = ch.pick(&v, 0, &g, rule);
+        let pick = ch.pick(&v, &tools, 0, &g, rule);
         assert!(!g[pick].1.dies);
-        assert_eq!(pick, if best_surv.unwrap() != rule && sc[best_surv.unwrap()] > sc[rule] { best_surv.unwrap() } else { rule });
+        assert_eq!(pick, if best_surv.unwrap() != rule && ev0[best_surv.unwrap()].score > ev0[rule].score + ch.eps { best_surv.unwrap() } else { rule });
         // if every line dies, a dying candidate is allowed (no survivor exists)
         for x in g.iter_mut() { x.1.dies = true; }
-        let pick_all_die = ch.pick(&v, 0, &g, rule);
+        let pick_all_die = ch.pick(&v, &tools, 0, &g, rule);
         assert!(pick_all_die < g.len());
     }
 
@@ -225,7 +289,224 @@ pub(crate) mod tests {
         // eps very negative forces the net's best over the rule: the chooser must actually be able to override
         let forced = play(Some(path.to_str().unwrap()), Some("-1000000"));
         assert_ne!(forced, prod, "the V3_VNET chooser never overrode the rule choice");
+
+        // ---- Stack turns: eps huge matches production move-for-move and mode-for-mode ----
+        let stack_run = |vnet: Option<&str>, eps: Option<&str>| -> (Vec<Option<Move>>, Vec<Mode>) {
+            v3core::cfg::set("V3_VNET", vnet);
+            v3core::cfg::set("V3_VNET_EPS", eps);
+            let (mut sw, _) = make_switch(me_spec, 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Stack; sw.sp = 0; sw.stack.w.st_well = 3;
+            let mut st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            let (mut ms, mut modes) = (Vec::new(), Vec::new());
+            for t in 0..6u32 {
+                let view = View { me: &st[0], opp: &st[1], now: t * 400 };
+                let m = sw.choose(&view);
+                ms.push(m); modes.push(sw.mode);
+                if let Some(mv) = m {
+                    assert!(st[0].board.fits(mv.pl.piece, mv.pl.rot, mv.pl.x as i32, mv.pl.y as i32), "illegal Stack move {mv:?}");
+                    let (_, lock) = v3core::game::apply_move(&mut st[0], &mv, t * 400);
+                    let mut om = Vec::new();
+                    v3core::movegen::gen_moves(&st[1].board, st[1].current, st[1].hold, st[1].queue.first().copied(), true, &mut om);
+                    if let Some(&o) = om.first() { v3core::game::apply_move(&mut st[1], &o, t * 400); }
+                    st[0].ready_at = lock; st[1].ready_at = lock; st[0].last_lock = lock; st[1].last_lock = lock;
+                }
+            }
+            (ms, modes)
+        };
+        let sprod = stack_run(None, None);
+        let shuge = stack_run(Some(path.to_str().unwrap()), Some("1000000"));
+        assert_eq!(shuge.0, sprod.0, "eps = huge must match production in Stack mode");
+        assert_eq!(shuge.1, sprod.1, "Stack mode sequence must match production");
+        assert!(sprod.1.iter().any(|m| *m == Mode::Stack), "Stack scenario must exercise Stack mode: {:?}", sprod.1);
+
+        // ---- Ren turns: eps huge matches production and never drops Ren to Normal ----
+        let ren_run = |vnet: Option<&str>, eps: Option<&str>| -> (Vec<Option<Move>>, Vec<Mode>) {
+            v3core::cfg::set("V3_VNET", vnet);
+            v3core::cfg::set("V3_VNET_EPS", eps);
+            let (mut sw, _) = make_switch(me_spec, 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Ren; sw.ren_started = false; sw.ren_wait = 0; sw.stack.w.st_well = 3;
+            let mut st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            for y in 0..4 { st[0].board.rows[y] = 1023 ^ (1 << 3); }
+            st[0].current = Piece::I;
+            st[0].queue = vec![Piece::I, Piece::O, Piece::T, Piece::L, Piece::J];
+            st[0].seen = vec![Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z];
+            let (mut ms, mut modes) = (Vec::new(), Vec::new());
+            for t in 0..6u32 {
+                let view = View { me: &st[0], opp: &st[1], now: t * 400 };
+                let m = sw.choose(&view);
+                ms.push(m); modes.push(sw.mode);
+                if let Some(mv) = m {
+                    assert!(st[0].board.fits(mv.pl.piece, mv.pl.rot, mv.pl.x as i32, mv.pl.y as i32), "illegal Ren move {mv:?}");
+                    let (_, lock) = v3core::game::apply_move(&mut st[0], &mv, t * 400);
+                    let mut om = Vec::new();
+                    v3core::movegen::gen_moves(&st[1].board, st[1].current, st[1].hold, st[1].queue.first().copied(), true, &mut om);
+                    if let Some(&o) = om.first() { v3core::game::apply_move(&mut st[1], &o, t * 400); }
+                    st[0].ready_at = lock; st[1].ready_at = lock; st[0].last_lock = lock; st[1].last_lock = lock;
+                }
+            }
+            (ms, modes)
+        };
+        let rprod = ren_run(None, None);
+        let rhuge = ren_run(Some(path.to_str().unwrap()), Some("1000000"));
+        assert_eq!(rhuge.0, rprod.0, "eps = huge must match production in Ren mode");
+        assert_eq!(rhuge.1, rprod.1, "Ren mode sequence must match production (prod {:?}, vnet {:?})", rprod.1, rhuge.1);
+        assert!(rhuge.1.iter().all(|m| *m != Mode::Normal), "eps = huge in Ren mode must never drop to Mode::Normal: {:?}", rhuge.1);
+        assert!(rhuge.1.iter().any(|m| *m == Mode::Ren || *m == Mode::Done), "Ren scenario must exercise Ren mode: {:?}", rhuge.1);
         for (k, val) in saved { v3core::cfg::set(&k, val.as_deref()); }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Spy chooser: captures the `Tools` passed to `choose_candidate` (and optionally the candidate modes/dies).
+    struct Spy {
+        tools: std::sync::Arc<std::sync::Mutex<Option<Tools>>>,
+        cands: std::sync::Arc<std::sync::Mutex<Vec<(CandMode, bool)>>>,
+        rule: std::sync::Arc<std::sync::Mutex<usize>>,
+        pick: Option<fn(&[Cand]) -> Option<usize>>,
+    }
+    impl ModeChooser for Spy {
+        fn choose_mode(&mut self, _v: &View, _at: ModeAt, _n: u32, rule: Mode) -> Mode { rule }
+        fn wants_candidates(&self) -> bool { true }
+        fn choose_candidate(&mut self, _v: &View, tools: &Tools, _n: u32, cands: &[Cand], rule: usize) -> Option<usize> {
+            *self.tools.lock().unwrap() = Some(tools.clone());
+            *self.cands.lock().unwrap() = cands.iter().map(|c| (c.1.mode, c.1.dies)).collect();
+            *self.rule.lock().unwrap() = rule;
+            (self.pick.unwrap())(cands)
+        }
+        fn box_clone(&self) -> Box<dyn ModeChooser> {
+            Box::new(Spy { tools: self.tools.clone(), cands: self.cands.clone(), rule: self.rule.clone(), pick: self.pick })
+        }
+    }
+
+    #[test]
+    fn wake_action_passes_real_wake_feat() {
+        crate::test_theta();
+        let _g = crate::cfg_lock();
+        let saved: Vec<(String, Option<String>)> = ["V3_FC_THETA", "V3_VNET", "V3_PLAN", "V3_SURV", "V3_PRED", "V3_TRIG"].iter().map(|k| (k.to_string(), v3core::cfg::var(k).ok())).collect();
+        v3core::cfg::set("V3_FC_THETA", Some(include_str!("../../runs/tune5/theta_snap_0850.json").trim()));
+        v3core::cfg::set("V3_VNET", None);
+        for k in ["V3_PLAN", "V3_SURV", "V3_PRED", "V3_TRIG"] { v3core::cfg::set(k, None); }
+        let me = PlayerState::new(11, 5);
+        let op = PlayerState::new(12, 5);
+        let rules = crate::waitcand::stall_rules();
+        let routes = stall_algo::stall_routes(&me.board, me.current, me.hold, me.queue.first().copied(), &rules);
+        let v0 = View { me: &me, opp: &op, now: 0 };
+        let mut plan = None;
+        let mut ms = Vec::new();
+        v3core::movegen::gen_moves(&me.board, me.current, me.hold, me.queue.first().copied(), true, &mut ms);
+        'outer: for m in &ms {
+            let Some(r) = crate::waitcand::route_for(&routes, m) else { continue };
+            for (p, _k) in crate::waitcand::make_waits(&v0, 0, r, m, m.time_ms, &rules) {
+                if p.t_b > 1 { plan = Some(p); break 'outer; }
+            }
+        }
+        let plan = plan.expect("a wait plan from the empty board");
+        let now = plan.t_b - 1;
+        let v = View { me: &me, opp: &op, now };
+        let w = v3core::game::WakeInfo { plan: plan.clone(), started_at: 0, opp_locked: true, opp_rose: false, confirmed: 0 };
+        let (mut sw, _) = make_switch("own1#ren=20", 600, 99, None, 20);
+        let tools = std::sync::Arc::new(std::sync::Mutex::new(None));
+        sw.chooser = Some(Box::new(Spy { tools: tools.clone(), cands: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), rule: std::sync::Arc::new(std::sync::Mutex::new(0)), pick: Some(|c| Some(0.min(c.len().saturating_sub(1)))) }));
+        let _a = sw.wake_action(&v, &w);
+        let got = tools.lock().unwrap().clone().expect("wake_action must call choose_candidate with Tools");
+        assert!(got.wake.woken, "tools.wake.woken must be true at a wake");
+        assert!(got.ren_filled, "tools.ren_filled must be true");
+        for (k, val) in saved { v3core::cfg::set(&k, val.as_deref()); }
+    }
+
+    #[test]
+    fn surv2_is_not_bypassed_by_vnet() {
+        let zero_theta = format!("[{}]", std::iter::repeat("0").take(26).collect::<Vec<_>>().join(","));
+        let _g = crate::cfg_lock();
+        let keys = ["V3_FC_THETA", "V3_VNET", "V3_PLAN", "V3_PLANW", "V3_SURV", "V3_SURV_CAP", "V3_SURV_FIRST", "V3_SURV_SAMPLES", "V3_SURV_NODES", "V3_SURV_ME_NODES", "V3_SURV_POST", "V3_SURV_SPEC", "V3_SURV_LEAD", "V3_PRED", "V3_TRIG", "V3_RETRIG", "V3_DEADMAX"];
+        let saved: Vec<(String, Option<String>)> = keys.iter().map(|k| (k.to_string(), v3core::cfg::var(k).ok())).collect();
+        v3core::cfg::set("V3_FC_THETA", Some(&zero_theta));
+        v3core::cfg::set("V3_VNET", None);
+        for k in ["V3_PLAN", "V3_PLANW", "V3_PRED", "V3_TRIG", "V3_RETRIG", "V3_DEADMAX", "V3_SURV_LEAD"] { v3core::cfg::set(k, None); }
+        v3core::cfg::set("V3_SURV", Some("2"));
+        v3core::cfg::set("V3_SURV_CAP", Some("10"));
+        v3core::cfg::set("V3_SURV_FIRST", Some("1"));
+        v3core::cfg::set("V3_SURV_SAMPLES", Some("1"));
+        v3core::cfg::set("V3_SURV_NODES", Some("50"));
+        v3core::cfg::set("V3_SURV_ME_NODES", Some("100"));
+        v3core::cfg::set("V3_SURV_POST", Some("100"));
+        v3core::cfg::set("V3_SURV_SPEC", Some(&format!("2#theta={};pc=0", zero_theta)));
+        // high 4-wide-well stack with heavy pending garbage: V3_SURV=2 fires, stacking on would die
+        let mut me = PlayerState::new(31, 5);
+        let side_mask: u16 = (0..3).fold(0u16, |m, x| m | (1 << x)) | (0b111u16 << 7);
+        for y in 0..14 { me.board.rows[y] = side_mask; }
+        me.pending = 10;
+        me.current = Piece::O;
+        me.queue = vec![Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z];
+        let op = PlayerState::new(32, 5);
+        let v = View { me: &me, opp: &op, now: 1000 };
+        let make = || {
+            let (mut sw, _) = make_switch("own1#ren=20", 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Stack; sw.sp = 4; sw.stack.w.st_well = 3;
+            sw
+        };
+        // 1) spy chooser that tries to force CandMode::Stack: the list has Fire as rule and Stack all dies
+        let sw1 = make();
+        let cands_spy = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rule_spy = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let mut sw1 = sw1;
+        sw1.chooser = Some(Box::new(Spy {
+            tools: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            cands: cands_spy.clone(), rule: rule_spy.clone(),
+            pick: Some(|c| c.iter().position(|x| x.1.mode == CandMode::Stack)),
+        }));
+        let _ = sw1.choose(&v);
+        let cands = cands_spy.lock().unwrap().clone();
+        let rule = *rule_spy.lock().unwrap();
+        assert!(cands.iter().any(|c| c.0 == CandMode::Stack), "Stack candidates exist: {cands:?}");
+        assert!(cands.iter().filter(|c| c.0 == CandMode::Stack).all(|c| c.1), "every Stack candidate must have dies = true under V3_SURV=2: {cands:?}");
+        assert_eq!(cands.get(rule).map(|c| c.0), Some(CandMode::Fire), "rule must be Fire under V3_SURV=2: {cands:?} rule {rule}");
+        // 2) VNetChooser with eps very negative (tries to override the rule) selects Fire, not Stack
+        let mut sw2 = make();
+        let mut ch = VNetChooser::new(VNet::from_bytes(&random_weights_bytes(17)).unwrap(), 3.0, -1e6);
+        ch.max_dloss = 1e9;
+        sw2.chooser = Some(Box::new(ch));
+        let m2 = sw2.choose(&v);
+        assert!(m2.is_some(), "VNet must pick a legal move");
+        assert_eq!(sw2.mode, Mode::Ren, "VNet must select the Fire candidate (mode -> Ren), not Stack");
+        for (k, val) in saved { v3core::cfg::set(&k, val.as_deref()); }
+    }
+
+    #[test]
+    fn tools_populated_with_fc_and_pc() {
+        crate::test_theta();
+        let _g = crate::cfg_lock();
+        let saved: Vec<(String, Option<String>)> = ["V3_FC_THETA", "V3_VNET", "V3_PLAN", "V3_SURV", "V3_PRED", "V3_TRIG"].iter().map(|k| (k.to_string(), v3core::cfg::var(k).ok())).collect();
+        v3core::cfg::set("V3_FC_THETA", Some(include_str!("../../runs/tune5/theta_snap_0850.json").trim()));
+        v3core::cfg::set("V3_VNET", None);
+        for k in ["V3_PLAN", "V3_SURV", "V3_PRED", "V3_TRIG"] { v3core::cfg::set(k, None); }
+        let now = 12_000u32;
+        // me: a PC-able board (two rows with a 4-cell gap, O,O)
+        let mut me = PlayerState::new(101, 5);
+        me.board.rows[0] = 0b1111110000; me.board.rows[1] = 0b1111110000;
+        me.current = Piece::O;
+        me.queue = vec![Piece::O, Piece::T, Piece::I, Piece::L, Piece::J];
+        me.seen = vec![Piece::O, Piece::O, Piece::T, Piece::I, Piece::L, Piece::J, Piece::S];
+        me.ready_at = now; me.last_lock = now;
+        // opponent: a 6-row 4-wide well with six I pieces (REN burst 14, forecast attack)
+        let mut op = PlayerState::new(102, 5);
+        op.board = Board::from_strings(&["###....###"; 6]);
+        op.current = Piece::I;
+        op.queue = vec![Piece::I; 5];
+        op.seen = vec![Piece::I; 6];
+        op.hold = None; op.b2b = false; op.ren = -1; op.pieces = 20; op.ready_at = now; op.last_lock = now;
+        let v = View { me: &me, opp: &op, now };
+        assert!(crate::pc::plan_now(&me, now).is_some(), "test board must be PC-able");
+        let (mut sw, _) = make_switch("own1#ren=20", 600, 99, None, 20);
+        let tools = sw.encode_tools(&v, v3core::encode::WakeFeat::default());
+        assert!(tools.fc_lines > 0.0, "fc_lines must be populated on a threatened position: {}", tools.fc_lines);
+        assert!(tools.opp_burst > 0.0, "opp_burst must be populated on a 4-wide opponent: {}", tools.opp_burst);
+        assert!(tools.pc_ok && tools.pc_pieces > 0.0, "pc_ok/pc_pieces must be populated on a PC-able board: {} {}", tools.pc_ok, tools.pc_pieces);
+        assert!(tools.ren_filled, "ren_filled must be true");
+        let cands = sw.candidates(&v);
+        assert!(cands.iter().any(|c| c.1.mode == CandMode::Pc), "CandMode::Pc candidate must be present on a PC-able board: {:?}", cands.iter().map(|c| c.1.mode).collect::<Vec<_>>());
+        for (k, val) in saved { v3core::cfg::set(&k, val.as_deref()); }
     }
 }

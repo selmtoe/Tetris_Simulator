@@ -228,9 +228,9 @@ pub mod switch {
         /// forced-mode choosers).
         fn wants_candidates(&self) -> bool { false }
         /// Pick a candidate index from the full list at decision `n`. `rule` = index of the rule (production)
-        /// choice in `cands` (the first candidate: the production move of the decision's mode).
+        /// choice in `cands`; `tools` = the real position tools (forecast, REN, PC, mode, wake) for the net.
         /// None = keep the rules (the switch then plays exactly the production path).
-        fn choose_candidate(&mut self, _v: &View, _n: u32, _cands: &[Cand], _rule: usize) -> Option<usize> { None }
+        fn choose_candidate(&mut self, _v: &View, _tools: &v3core::encode::Tools, _n: u32, _cands: &[Cand], _rule: usize) -> Option<usize> { None }
         fn box_clone(&self) -> Box<dyn ModeChooser>;
     }
     /// P2-2: force given answers at given decisions (n, at) -> mode; the rules everywhere else.
@@ -249,7 +249,7 @@ pub mod switch {
     impl ModeChooser for ForcedCandidates {
         fn choose_mode(&mut self, _v: &View, _at: ModeAt, _n: u32, rule: Mode) -> Mode { rule }
         fn wants_candidates(&self) -> bool { true }
-        fn choose_candidate(&mut self, _v: &View, n: u32, _cands: &[Cand], _rule: usize) -> Option<usize> {
+        fn choose_candidate(&mut self, _v: &View, _tools: &v3core::encode::Tools, n: u32, _cands: &[Cand], _rule: usize) -> Option<usize> {
             self.0.iter().find(|f| f.0 == n).map(|f| f.1)
         }
         fn box_clone(&self) -> Box<dyn ModeChooser> { Box::new(self.clone()) }
@@ -259,6 +259,11 @@ pub mod switch {
     /// predictor trigger fires inside the Normal decision, so that one search cannot be stepped).
     /// The original stacker tuning used 30k nodes; the timed path keeps that bound.
     pub const TIMED_STACK_NODES: usize = 30_000;
+
+    /// Helper env knob (usize, default when unset/bad).
+    pub fn cand_env_usize(k: &str, d: usize) -> usize {
+        v3core::cfg::var(k).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(d)
+    }
 
     // ------------------------------------------------------------------
     // Deterministic node-budget emulation of the worker's timed+background path
@@ -487,6 +492,17 @@ pub mod switch {
             let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
             let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
             fc.forecast_gross(v, horizon_ms)
+        })
+    }
+    /// The opponent's net forecast (confirm_at, lines after cancels) from the same shared cache as
+    /// `forecast_gross_cached`, cut to `now .. now + horizon_ms`.
+    pub fn forecast_net_cached(v: &View, horizon_ms: u32) -> Vec<(u32, u32)> {
+        let pw = plan_w();
+        FC.with(|c| {
+            let mut c = c.borrow_mut();
+            let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
+            let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
+            fc.forecast(v, horizon_ms)
         })
     }
     /// Garbage schedule for the Normal search's cancel-dodge terms (StdW cx_*), in our lock slots as in `build_plan`:
@@ -806,6 +822,29 @@ pub mod switch {
                      // background pre-searches are per-instance work in progress, never shared
                      bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, wake_ctx: None, picked_wait: None }
         }
+        /// Real position tools for the chooser net, with a precomputed PC plan (`pc` = None when no perfect clear
+        /// was found / planned at this decision).
+        pub fn encode_tools_with_pc(&self, v: &View, wake: v3core::encode::WakeFeat, pc: Option<&crate::pc::PcPlan>) -> v3core::encode::Tools {
+            let fc_net = forecast_net_cached(v, 2500);
+            let fc_lines: f32 = fc_net.iter().map(|&(_, l)| l as f32).sum();
+            let my_ms = if v.me.last_base_ms.is_empty() { 250 } else { v.me.last_base_ms.iter().sum::<u32>() / v.me.last_base_ms.len() as u32 };
+            let early_cut = v.now.saturating_add(my_ms);
+            let fc_early: f32 = fc_net.iter().filter(|&&(t, _)| t <= early_cut).map(|&(_, l)| l as f32).sum();
+            let (ren_vis, ren_exp, opp_burst) = v3core::encode::ren_tools_full(v.me, v.opp);
+            let (pc_ok, pc_pieces) = match pc { Some(p) => (true, p.pieces as f32), None => (false, 0.0) };
+            let mode = match self.mode { Mode::Normal | Mode::Done => 0, Mode::Stack => 1, Mode::Ren => 2 };
+            let well = self.stack.w.st_well;
+            let well1 = if self.mode != Mode::Normal && self.mode != Mode::Done && (0..10).contains(&well) { (well + 1) as u8 } else { 0 };
+            v3core::encode::Tools { fc_lines, fc_early, opp_burst, ren_vis, ren_exp, pc_ok, pc_pieces,
+                mode, stacked: self.sp as f32, well1, wake, ren_filled: true, ..Default::default() }
+        }
+
+        /// Real position tools for the chooser net (`pc::plan_now` supplies the PC fields).
+        pub fn encode_tools(&self, v: &View, wake: v3core::encode::WakeFeat) -> v3core::encode::Tools {
+            let pc = crate::pc::plan_now(v.me, v.now);
+            self.encode_tools_with_pc(v, wake, pc.as_ref())
+        }
+
         /// V3_SURV opponent timeline: the opponent is played on from its real board, hold and preview (unknown pieces
         /// from its 7-bag, V3_SURV_SAMPLES continuations, V3_SURV_NODES per move with the opponent-forecast weights) at
         /// its own speed: each move takes the rule time of its inputs scaled by the opponent's measured speed (its
@@ -1094,6 +1133,9 @@ pub mod switch {
                 let top = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
                 let end_t = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
                 let mut sw = self.fork(); sw.clear_bg(); sw.surv_left = stack_first as i32; sw.surv_off = true;
+                // the survival fork measures the RULE outcome of the REN (production behavior): the candidate
+                // chooser must not change moves inside the fork (and its candidate searches would be a large cost)
+                sw.chooser = None;
                 // V3_SURV_ME_NODES: our side's node budget inside the fork (normal, stacker, REN executor); default = ours
                 if let Some(n) = v3core::cfg::var("V3_SURV_ME_NODES").ok().and_then(|x| x.parse::<usize>().ok()) {
                     sw.stack.nodes = n; sw.renner.nodes = n;
@@ -1253,52 +1295,61 @@ pub mod switch {
             m
         }
 
-        /// P2-3: the candidate list at this decision: Normal moves (the production Normal search tree, its top
-        /// move first) followed by the mode candidates the Switch can take here, in this fixed order:
-        /// Normal mode -> StartStack; Stack mode -> Stack (keep stacking), Fire, Abort; Ren mode -> Ren.
-        /// All moves come from searches the Switch already runs (reusing `bg_next` / `bg_stack` when present);
-        /// ties are broken by the placement key. Does not mutate the switch (repeated calls give the same list).
+        /// P2-3/P5: the candidate list at this decision, using the clean mode-appropriate generators:
+        /// Normal/Done -> Normal moves + (Normal) top StartStack + Pc + waits; Stack -> Stack + Fire + Abort (never
+        /// Normal); Ren -> Ren + 1 Normal; all plain candidates get `fill_all_plain`. Does not mutate the switch.
         pub fn candidates(&mut self, v: &View) -> Vec<(Move, CandInfo)> {
-            let k = crate::cands::CAND_K;
-            let scale = crate::cands::CAND_SCALE;
-            let mut out = self.cand_normal_list(v);
-            let normal_top = out.first().map(|c| (c.0, c.1.clone()));
+            let mut out = Vec::new();
+            let mut tree_opt: Option<CcSearch> = None;
+            let scope = v3core::cfg::var("V3_VNET_SCOPE").unwrap_or_else(|_| "all".into());
             match self.mode {
-                Mode::Normal => {
-                    let well = self.cand_start_well(v);
-                    if let Some((s, _plan)) = self.cand_stack_search(v, well) {
-                        out.extend(crate::cands::search_cands(&s, None, k, scale, CandMode::StartStack, false));
+                Mode::Normal | Mode::Done => {
+                    let (mut norm, tree) = self.cand_normal_list_tree(v);
+                    out.append(&mut norm);
+                    tree_opt = tree;
+                    if self.mode == Mode::Normal && scope != "normal" {
+                        let k = cand_env_usize("V3_CAND_STACK_K", 2);
+                        let well = self.cand_start_well(v);
+                        let cap = cand_env_usize("V3_CAND_STACK_NODES", 6000);
+                        if let Some((s, plan, chosen)) = self.stack_search_capped(v, well, cap) {
+                            out.extend(self.stack_cands_from_tree(v, &s, plan.as_ref(), CandMode::StartStack, k, chosen, crate::cands::CAND_STACK_SCALE));
+                        }
+                        if let Some(pl) = crate::pc::plan_now(v.me, v.now) {
+                            out.push(crate::cands::move_cand(v, &pl.first, CandMode::Pc, None, None, 1.0 / pl.pieces.max(1) as f32));
+                        }
                     }
                 }
                 Mode::Stack => {
                     let mut well = self.stack.w.st_well as i32;
                     if !(0..=6).contains(&well) { well = self.cand_start_well(v); }
-                    let stack = self.cand_stack_search(v, well);
-                    let plan_for = stack.as_ref().and_then(|(_, p)| p.clone());
-                    if let Some((s, _)) = stack.as_ref() {
-                        out.extend(crate::cands::search_cands(s, None, k, scale, CandMode::Stack, false));
-                    }
-                    if let Some((mv, val)) = self.cand_ren_move(v, well) {
-                        let c = stack.as_ref()
-                            .and_then(|(s, _)| crate::cands::cand_for_move(s, None, &mv, CandMode::Fire, scale))
-                            .unwrap_or_else(|| crate::cands::move_cand(v, &mv, CandMode::Fire, plan_for.as_ref(), None, val));
-                        out.push(c);
-                    }
-                    if let Some((mv, mut info)) = normal_top.clone() {
-                        info.mode = CandMode::Abort;
-                        out.push((mv, info));
-                    }
+                    let k = cand_env_usize("V3_CAND_STACK_K", 4);
+                    let cap = cand_env_usize("V3_CAND_STACK_NODES", 6000);
+                    let st = self.stack_search_capped(v, well, cap);
+                    if let Some((s, plan, chosen)) = st.as_ref() {
+                        out.extend(self.stack_cands_from_tree(v, s, plan.as_ref(), CandMode::Stack, k, *chosen, crate::cands::CAND_STACK_SCALE));
+                        if let Some(c) = self.fire_cand(v, well, Some(s), plan.as_ref()) { out.push(c); }
+                    } else if let Some(c) = self.fire_cand(v, well, None, None) { out.push(c); }
+                    if let Some(c) = self.normal_one_clone(v, cand_env_usize("V3_CAND_ABORT_NODES", 6000), CandMode::Abort) { out.push(c); }
                 }
                 Mode::Ren => {
                     let mut well = self.stack.w.st_well as i32;
                     if !(0..=6).contains(&well) { well = self.cand_start_well(v); }
                     if let Some((mv, val)) = self.cand_ren_move(v, well) {
                         let plan = if v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1") { Some(build_plan(v, well)) } else { None };
-                        out.push(crate::cands::move_cand(v, &mv, CandMode::Ren, plan.as_ref(), None, val));
+                        out.push(crate::cands::move_cand(v, &mv, CandMode::Ren, plan.as_ref(), None, val / crate::cands::CAND_REN_SCALE));
                     }
+                    if let Some(c) = self.normal_one_from_keep_or_clone(v, cand_env_usize("V3_CAND_ABORT_NODES", 6000), CandMode::Normal) { out.push(c); }
                 }
-                Mode::Done => {}
             }
+            // WAIT-THEORY 5, 8: wait candidates after all other candidates, then fill every plain candidate
+            match self.wake_ctx.clone() {
+                None => crate::waitcand::add_turn_waits(v, tree_opt.as_ref(), &mut out),
+                Some((w, r)) => {
+                    crate::waitcand::restrict_to_r(v, &r, &mut out);
+                    crate::waitcand::add_wake_waits(v, &w, &r, tree_opt.as_ref(), &mut out);
+                }
+            }
+            crate::waitcand::fill_all_plain(v, &mut out);
             out
         }
 
@@ -1310,12 +1361,156 @@ pub mod switch {
             }
         }
 
+        /// Normal candidates from a search tree (top `k` with diversity), the production move first.
+        fn normal_list_from_tree(&self, v: &View, s: &CcSearch, cp: Option<&v3core::ccsearch::CancelPlan>, m_prod: Option<Move>, k: usize) -> Vec<Cand> {
+            let scale = crate::cands::CAND_SCALE;
+            let mut out = crate::cands::normal_cands(v, 0, s, cp, k.max(1), scale);
+            if let Some(m) = m_prod {
+                if let Some(pos) = out.iter().position(|c| c.0 == m) {
+                    let c = out.remove(pos); out.insert(0, c);
+                } else if let Some(c) = crate::cands::cand_for_move(s, cp, &m, CandMode::Normal, scale) {
+                    out.insert(0, c);
+                }
+                if out.first().map_or(true, |c| c.0 != m) {
+                    out.insert(0, crate::cands::move_cand(v, &m, CandMode::Normal, None, cp, 0.0));
+                }
+            }
+            out
+        }
+
+        /// Stack candidates from a stacker search tree, production/rule move first, top `k`.
+        fn stack_cands_from_tree(&self, v: &View, s: &CcSearch, plan: Option<&StackPlan>, mode: CandMode, k: usize, m_prod: Option<Move>, scale: f32) -> Vec<Cand> {
+            let k = k.max(1);
+            let mut out = crate::cands::search_cands(s, None, k, scale, mode, false);
+            if let Some(m) = m_prod {
+                if let Some(pos) = out.iter().position(|c| c.0 == m) {
+                    let c = out.remove(pos); out.insert(0, c);
+                } else if let Some(c) = crate::cands::cand_for_move(s, None, &m, mode, scale) {
+                    out.insert(0, c);
+                    if out.len() > k { out.truncate(k); }
+                } else {
+                    out.insert(0, crate::cands::move_cand(v, &m, mode, plan, None, 0.0));
+                    if out.len() > k { out.truncate(k); }
+                }
+            }
+            out
+        }
+
+        /// Stacker search on a clone (non-mutating), capped at `cap` nodes. Returns (tree, plan, chosen move).
+        fn stack_search_capped(&self, v: &View, well: i32, cap: usize) -> Option<(CcSearch, Option<StackPlan>, Option<Move>)> {
+            let me = v.me;
+            let plan_on = v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1");
+            let plan = if plan_on { Some(build_plan(v, well)) } else { None };
+            let g0 = v3core::features::well_floor(&me.board, well);
+            let h0 = v3core::features::side_holes_from(&me.board, well, g0);
+            let hc = v3core::features::garbage_hole(&me.board, me.gmask, well).map_or(-1, |x| x as i8);
+            let mut w = self.stack.w.clone();
+            w.st_well = well as i8;
+            let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
+            w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
+            w.st_h0 = h0; w.st_hc = hc; w.st_g0 = g0;
+            let next_seed = self.stack.seed.wrapping_add(1);
+            let target = cap.max(1).min(1 << 17);
+            if plan_on {
+                if let Some(bg) = self.bg_stack.as_ref().filter(|_| self.wake_allow.is_none()) {
+                    let shape_ok = bg.well == well && bg.w.st_h0 == h0 && bg.w.st_hc == hc && bg.w.st_g0 == g0;
+                    let plan_ok = matches!(&plan, Some(p) if plan_compatible(&bg.plan, p)) && self.stack.mlp.is_none();
+                    if shape_ok && plan_ok {
+                        let mut s = bg.s.clone();
+                        let bg_plan = bg.plan.clone();
+                        if s.specialize_new_piece(v3core::ccsearch::root_from_view(v), w.clone(), Some(bg_plan)) && s.node_count() > 1 {
+                            s.plan = plan.clone();
+                            let mut fails = 0;
+                            while s.node_count() < target && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+                            let chosen = s.candidates().first().map(|c| c.0);
+                            return Some((s, plan, chosen));
+                        }
+                    }
+                }
+                let mut s = CcSearch::new_with_cap(v3core::ccsearch::root_from_view(v), w, next_seed, target);
+                s.plan = plan.clone();
+                s.root_allow = self.wake_allow.clone();
+                if let Some(m) = &self.stack.mlp {
+                    let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                    s.nn = Some(v3core::ccsearch::NnCtx { mlp: m.clone(), scale: self.stack.nn_scale, opp, root_pending: me.pending });
+                }
+                let mut fails = 0;
+                while s.node_count() < target && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+                let chosen = s.candidates().first().map(|c| c.0);
+                Some((s, plan, chosen))
+            } else {
+                let mut b = self.stack.clone();
+                b.w = w; b.plan = None; b.reuse = true; b.keep = None; b.nodes = target;
+                let chosen = b.choose_capped(v, target);
+                let tree = b.keep.take().map(|x| x.0);
+                tree.map(|s| (s, None, chosen))
+            }
+        }
+
+        /// Fire candidate from `cand_ren_move`, search value scaled by `CAND_REN_SCALE`.
+        fn fire_cand(&self, v: &View, well: i32, tree: Option<&CcSearch>, plan: Option<&StackPlan>) -> Option<Cand> {
+            let (mv, val) = self.cand_ren_move(v, well)?;
+            let mut c = tree.and_then(|s| crate::cands::cand_for_move(s, None, &mv, CandMode::Fire, crate::cands::CAND_REN_SCALE))
+                .unwrap_or_else(|| crate::cands::move_cand(v, &mv, CandMode::Fire, plan, None, val / crate::cands::CAND_REN_SCALE));
+            c.1.search_value = val / crate::cands::CAND_REN_SCALE;
+            Some(c)
+        }
+
+        /// Fresh non-mutating Normal search on a clone of the Normal bot, capped at `cap` nodes.
+        fn normal_fresh_clone(&self, v: &View, cap: usize) -> Option<(Option<Move>, Option<CcSearch>, CcStyleBot)> {
+            let mut cc = self.normal.as_any().and_then(|a| a.downcast_ref::<CcStyleBot>())?.clone();
+            if self.cx_on {
+                let cp = build_cancel_plan(v);
+                let w = &cc.w;
+                let rise_only = w.cx_own == 0 && w.cx_reach == 0 && w.cx_wait == 0 && w.cx_ocan == 0;
+                cc.cancel = if rise_only && cp.ev.is_empty() { None } else { Some(cp) };
+            }
+            cc.reuse = true;
+            cc.keep = None;
+            cc.nodes = cc.nodes.min(cap.max(1));
+            let (mut spec, _hit) = cc.spec_begin_with_bg(v, None);
+            if let Some(a) = &self.wake_allow { spec.s.root_allow = Some(a.clone()); }
+            let m = cc.spec_finish(v, spec);
+            let tree = cc.keep.take().map(|b| b.0);
+            Some((m, tree, cc))
+        }
+
+        /// One candidate for move `m` with mode `mode`, using the search tree for its board line when available.
+        fn normal_single_cand(&self, v: &View, cc: &CcStyleBot, tree: Option<&CcSearch>, m: Move, mode: CandMode) -> Cand {
+            let cp = cc.cancel.clone();
+            if let Some(s) = tree {
+                if let Some(c) = crate::cands::cand_for_move(s, cp.as_ref(), &m, mode, crate::cands::CAND_SCALE) { return c; }
+            }
+            crate::cands::move_cand(v, &m, mode, None, cp.as_ref(), 0.0)
+        }
+
+        /// One Normal-mode candidate from a fresh capped Normal search on a clone.
+        fn normal_one_clone(&self, v: &View, cap: usize, mode: CandMode) -> Option<Cand> {
+            let (m, tree, cc) = self.normal_fresh_clone(v, cap)?;
+            let m = m?;
+            Some(self.normal_single_cand(v, &cc, tree.as_ref(), m, mode))
+        }
+
+        /// One Normal-mode candidate reusing the retained Normal tree when its root matches `v`, else a fresh
+        /// capped Normal search (never mutating the switch).
+        fn normal_one_from_keep_or_clone(&self, v: &View, cap: usize, mode: CandMode) -> Option<Cand> {
+            if let Some(cc) = self.normal.as_any().and_then(|a| a.downcast_ref::<CcStyleBot>()) {
+                if let Some(kp) = cc.keep.as_ref() {
+                    let r = kp.0.root();
+                    if r.board == v.me.board && r.queue.first() == Some(&v.me.current) {
+                        return Some(self.normal_single_cand(v, cc, Some(&kp.0), kp.1, mode));
+                    }
+                }
+            }
+            self.normal_one_clone(v, cap, mode)
+        }
+
         /// Normal candidates from a clone of the Normal bot (production search setup and move selection),
         /// reusing `bg_next` when it specializes on this position. The production move is placed first.
-        fn cand_normal_list(&mut self, v: &View) -> Vec<(Move, CandInfo)> {
-            let mut cc = match self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+        fn cand_normal_list_tree(&self, v: &View) -> (Vec<Cand>, Option<CcSearch>) {
+            let mut cc = match self.normal.as_any().and_then(|a| a.downcast_ref::<CcStyleBot>()) {
                 Some(b) => b.clone(),
-                None => return Vec::new(),
+                None => return (Vec::new(), None),
             };
             // the same garbage schedule `set_normal_cancel` installs before the production search
             if self.cx_on {
@@ -1335,34 +1530,111 @@ pub mod switch {
                 let m = if hit { cc.spec_finish_now(v, spec) } else { cc.spec_finish(v, spec) };
                 (m, cc.keep.take().map(|b| b.0))
             };
-            let k = crate::cands::CAND_K;
-            let scale = crate::cands::CAND_SCALE;
-            let mut out = match tree.as_ref() {
-                Some(s) => crate::cands::normal_cands(v, 0, s, cp_info.as_ref(), k, scale),
-                None => Vec::new(),
+            let out = match tree.as_ref() {
+                Some(s) => self.normal_list_from_tree(v, s, cp_info.as_ref(), m_prod, crate::cands::CAND_K),
+                None => match m_prod {
+                    Some(m) => vec![crate::cands::move_cand(v, &m, CandMode::Normal, None, cp_info.as_ref(), 0.0)],
+                    None => Vec::new(),
+                },
             };
-            if let Some(m) = m_prod {
-                if let Some(pos) = out.iter().position(|c| c.0 == m) {
-                    let c = out.remove(pos);
-                    out.insert(0, c);
-                } else if let Some(s) = tree.as_ref() {
-                    if let Some(c) = crate::cands::cand_for_move(s, cp_info.as_ref(), &m, CandMode::Normal, scale) {
-                        out.insert(0, c);
+            (out, tree)
+        }
+
+        /// Shared builder for `record_candidates` Normal/Done mode lists (does not mutate the switch).
+        fn record_normal_like(&self, v: &View, mode_before: Mode, tree: Option<&CcSearch>, cp: Option<&v3core::ccsearch::CancelPlan>, m_prod: Option<Move>, k_normal: usize, include_waits: bool) -> Vec<Cand> {
+            let k_normal = k_normal.max(1);
+            let mut out = match tree {
+                Some(s) => self.normal_list_from_tree(v, s, cp, m_prod, k_normal),
+                None => match m_prod {
+                    Some(m) => vec![crate::cands::move_cand(v, &m, CandMode::Normal, None, cp, 0.0)],
+                    None => Vec::new(),
+                },
+            };
+            if mode_before == Mode::Normal {
+                let well = self.cand_start_well(v);
+                let cap = cand_env_usize("V3_CAND_STACK_NODES", 6000);
+                if let Some((s, plan, chosen)) = self.stack_search_capped(v, well, cap) {
+                    out.extend(self.stack_cands_from_tree(v, &s, plan.as_ref(), CandMode::StartStack, 2, chosen, crate::cands::CAND_STACK_SCALE));
+                }
+                if let Some(pl) = crate::pc::plan_now(v.me, v.now) {
+                    out.push(crate::cands::move_cand(v, &pl.first, CandMode::Pc, None, None, 1.0 / pl.pieces.max(1) as f32));
+                }
+            }
+            if include_waits {
+                match self.wake_ctx.clone() {
+                    None => crate::waitcand::add_turn_waits(v, tree, &mut out),
+                    Some((w, r)) => {
+                        crate::waitcand::restrict_to_r(v, &r, &mut out);
+                        crate::waitcand::add_wake_waits(v, &w, &r, tree, &mut out);
                     }
                 }
-                if out.first().map_or(true, |c| c.0 != m) {
-                    out.insert(0, crate::cands::move_cand(v, &m, CandMode::Normal, None, cp_info.as_ref(), 0.0));
-                }
             }
-            // WAIT-THEORY 5, 8: wait candidates (a normal turn: the top Normal moves; a wake: keep waiting on p)
-            match self.wake_ctx.clone() {
-                None => crate::waitcand::add_turn_waits(v, tree.as_ref(), &mut out),
-                Some((w, r)) => {
-                    crate::waitcand::restrict_to_r(v, &r, &mut out);
-                    crate::waitcand::add_wake_waits(v, &w, &r, tree.as_ref(), &mut out);
-                }
-            }
+            crate::waitcand::fill_all_plain(v, &mut out);
             out
+        }
+
+        /// P5: build the exact candidate list of a decision (as `choose_with_candidates` would) plus the chosen
+        /// candidate index, WITHOUT mutating the switch. Used by `actor.rs` / `modefork.rs` recorders.
+        pub fn record_candidates(&self, v: &View, mode_before: Mode, well_before: i32, chosen_mv: &Move, chosen_mode: CandMode, k_normal: usize, include_waits: bool) -> (Vec<Cand>, u32) {
+            let mut out: Vec<Cand> = match mode_before {
+                Mode::Normal | Mode::Done => {
+                    // Zero duplicate search: reuse the retained Normal tree when its root matches `v`.
+                    let kept = self.normal.as_any().and_then(|a| a.downcast_ref::<CcStyleBot>()).and_then(|cc| {
+                        cc.keep.as_ref().filter(|kp| {
+                            let r = kp.0.root();
+                            r.board == v.me.board && r.queue.first() == Some(&v.me.current)
+                        }).map(|kp| self.record_normal_like(v, mode_before, Some(&kp.0), cc.cancel.as_ref(), Some(kp.1), k_normal, include_waits))
+                    });
+                    match kept {
+                        Some(r) => r,
+                        None => {
+                            let cap = cand_env_usize("V3_CAND_ABORT_NODES", 6000);
+                            match self.normal_fresh_clone(v, cap) {
+                                Some((m, tree, cc)) => self.record_normal_like(v, mode_before, tree.as_ref(), cc.cancel.as_ref(), m, k_normal, include_waits),
+                                None => Vec::new(),
+                            }
+                        }
+                    }
+                }
+                Mode::Stack => {
+                    let mut r = Vec::new();
+                    let mut well = well_before;
+                    if !(0..=6).contains(&well) { well = self.cand_start_well(v); }
+                    let cap = cand_env_usize("V3_CAND_STACK_NODES", 6000);
+                    let k = cand_env_usize("V3_CAND_STACK_K", 4);
+                    let st = self.stack_search_capped(v, well, cap);
+                    if let Some((s, plan, chosen)) = st.as_ref() {
+                        r.extend(self.stack_cands_from_tree(v, s, plan.as_ref(), CandMode::Stack, k, *chosen, crate::cands::CAND_STACK_SCALE));
+                        if let Some(c) = self.fire_cand(v, well, Some(s), plan.as_ref()) { r.push(c); }
+                    } else if let Some(c) = self.fire_cand(v, well, None, None) { r.push(c); }
+                    if let Some(c) = self.normal_one_from_keep_or_clone(v, cand_env_usize("V3_CAND_ABORT_NODES", 6000), CandMode::Abort) { r.push(c); }
+                    crate::waitcand::fill_all_plain(v, &mut r);
+                    r
+                }
+                Mode::Ren => {
+                    let mut r = Vec::new();
+                    let mut well = well_before;
+                    if !(0..=6).contains(&well) { well = self.cand_start_well(v); }
+                    if let Some((mv, val)) = self.cand_ren_move(v, well) {
+                        let plan = if v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1") { Some(build_plan(v, well)) } else { None };
+                        r.push(crate::cands::move_cand(v, &mv, CandMode::Ren, plan.as_ref(), None, val / crate::cands::CAND_REN_SCALE));
+                    }
+                    if let Some(c) = self.normal_one_from_keep_or_clone(v, cand_env_usize("V3_CAND_ABORT_NODES", 6000), CandMode::Normal) { r.push(c); }
+                    crate::waitcand::fill_all_plain(v, &mut r);
+                    r
+                }
+            };
+            let idx = out.iter().position(|c| c.0 == *chosen_mv && c.1.mode == chosen_mode && c.1.plan.is_none());
+            let idx = match idx {
+                Some(i) => i,
+                None => {
+                    let c = crate::cands::move_cand(v, chosen_mv, chosen_mode, None, None, 0.0);
+                    out.push(c);
+                    crate::waitcand::fill_all_plain(v, &mut out);
+                    out.len() - 1
+                }
+            };
+            (out, idx as u32)
         }
 
         /// WAIT-THEORY 8: the turn of a woken waiting piece. R = what the piece can still lock from its state on the
@@ -1372,7 +1644,9 @@ pub mod switch {
         pub fn wake_action(&mut self, v: &View, w: &v3core::game::WakeInfo) -> v3core::game::Action {
             let cands = self.wake_candidates(v, w);
             if cands.is_empty() { return v3core::game::Action::Wait(w.plan.clone()); }
-            let i = self.chooser.as_mut().and_then(|c| c.choose_candidate(v, self.n, &cands, 0)).filter(|&i| i < cands.len()).unwrap_or(0);
+            let feat = crate::waitcand::wake_feat(v, w, &crate::waitcand::stall_rules());
+            let tools = self.encode_tools(v, feat);
+            let i = self.chooser.as_mut().and_then(|c| c.choose_candidate(v, &tools, self.n, &cands, 0)).filter(|&i| i < cands.len()).unwrap_or(0);
             self.play_wake_candidate(v, &cands[i])
         }
 
@@ -1593,24 +1867,31 @@ pub mod switch {
                     // not a speculatable Normal decision: the worker's blocking `analyze` path
                     None => self.choose_impl(v, None, None),
                 },
-                Mode::Stack => match self.stack_step_begin(v, true) {
-                    Some(mut spec) => {
-                        hit = self.info.lock().unwrap().bg_hit_last;
-                        let floor = PACE_STACK_MIN_NODES.min(p.total);
-                        let start = spec.s.node_count();
-                        let target = p.total.min((start + p.fg).max(floor));
-                        v3core::ccsearch::step_to_nodes(&mut spec.s, target, &mut spec.fails);
-                        searched = spec.s.node_count();
-                        let m = self.stack_step_finish(v, spec, false);
-                        if let Some(mv) = &m {
-                            self.clear_bg();
-                            self.capture_stack_seed(v, mv);
+                Mode::Stack => {
+                    if self.chooser.as_ref().map_or(false, |c| c.wants_candidates()) {
+                        // chooser candidates: route through the same blocking candidate path as the native play
+                        self.choose_impl_mode(v, None, None, true)
+                    } else {
+                        match self.stack_step_begin(v, true) {
+                            Some(mut spec) => {
+                                hit = self.info.lock().unwrap().bg_hit_last;
+                                let floor = PACE_STACK_MIN_NODES.min(p.total);
+                                let start = spec.s.node_count();
+                                let target = p.total.min((start + p.fg).max(floor));
+                                v3core::ccsearch::step_to_nodes(&mut spec.s, target, &mut spec.fails);
+                                searched = spec.s.node_count();
+                                let m = self.stack_step_finish(v, spec, false);
+                                if let Some(mv) = &m {
+                                    self.clear_bg();
+                                    self.capture_stack_seed(v, mv);
+                                }
+                                m
+                            }
+                            // early Stack exit (broken stack, V3_SABORT, piece cap): blocking `analyze`
+                            None => self.choose_impl(v, None, None),
                         }
-                        m
                     }
-                    // early Stack exit (broken stack, V3_SABORT, piece cap): blocking `analyze`
-                    None => self.choose_impl(v, None, None),
-                },
+                }
                 // REN executor / after-REN: the worker stays blocking here
                 Mode::Ren | Mode::Done => self.choose_impl(v, None, None),
             };
@@ -2012,6 +2293,616 @@ pub mod switch {
             self.normal.choose(v)
         }
 
+        /// Exact copy of the rule-trigger block of `choose_impl_mode` (V3_TRIG / V3_TMODEL / V3_PRED / V3_SVETO),
+        /// including its side effects on `BranchInfo`; returns (rule_start, cached predictor inputs).
+        fn eval_normal_trigger(&mut self, v: &View, precomputed_ofc: Option<f32>) -> (bool, Option<(i32, Vec<f32>, Vec<f32>)>) {
+            let me = v.me;
+            let skip_g: Option<u32> = v3core::cfg::var("V3_ATSKIP").ok().and_then(|x| x.parse().ok());
+            let skipping = matches!((skip_g, self.at), (Some(g), Some(a)) if self.n >= a && self.n < a + g);
+            let trig = self.mode == Mode::Normal && !skipping && v3core::cfg::var("V3_TRIG").ok().and_then(|x| x.parse::<i32>().ok()).map_or(false, |thr| {
+                let min_n: u32 = v3core::cfg::var("V3_TRIG_MIN").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+                let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                let gap: u32 = v3core::cfg::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
+                let open_n: u32 = v3core::cfg::var("V3_OPEN_N").ok().and_then(|x| x.parse().ok()).unwrap_or(1);
+                let need_hf: Option<i32> = v3core::cfg::var("V3_TRIG_HF").ok().and_then(|x| x.parse().ok());
+                let valley_ok = |w: i32| match need_hf { Some(k) if self.n >= open_n => v3core::features::plan_floor(&me.board, 4, Some(w)).hf >= k, _ => true };
+                self.n >= min_n && (self.last_end == 0 || self.n >= self.last_end + gap) && me.pending + me.total_incoming() == 0
+                    && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr && valley_ok(w))
+                    && v3core::cfg::var("V3_OSIM_MAX").ok().and_then(|x| x.parse::<f32>().ok()).map_or(true, |mx| {
+                        let k: f32 = v3core::cfg::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
+                        let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
+                        let ko = (k * avg(me) / avg(v.opp).max(1.0)).round().clamp(4.0, 40.0) as usize;
+                        let smp: usize = v3core::cfg::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+                        let fc = match precomputed_ofc {
+                            Some(o) if ko == 15 && smp == 2 => o,
+                            _ => opp_forecast(v, ko, smp, v.now as u64 ^ 0x0ff5),
+                        };
+                        self.info.lock().unwrap().ofc = fc;
+                        fc <= mx
+                    })
+            });
+            let mut trig = trig || (self.mode == Mode::Normal && self.at.is_none() && self.n >= 15 && (self.last_end == 0 || self.n >= self.last_end + v3core::cfg::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10))
+                && tmodel().map_or(false, |m| {
+                    let fl: i32 = v3core::cfg::var("V3_TMODEL_FLOOR").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
+                    let inc: u32 = v3core::cfg::var("V3_TMODEL_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(4);
+                    let thr: f32 = v3core::cfg::var("V3_TMODEL_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                    if me.pending + me.total_incoming() > inc || v3core::features::well_floor(&me.board, 3) > fl { return false; }
+                    let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                    let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
+                    let mut f = [0f32; NF];
+                    let bag = v3core::ccsearch::root_from_view(v).bag;
+                    features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+                    let mut x: Vec<f32> = f.to_vec(); x.push(v.now as f32 / 100000.0);
+                    let mut s = m.3;
+                    for i in 0..x.len().min(m.0.len()) { s += (x[i] - m.0[i]) / m.1[i] * m.2[i]; }
+                    s > thr
+                }));
+            let mut cached_pred: Option<(i32, Vec<f32>, Vec<f32>)> = None;
+            if self.mode == Mode::Normal && !trig && !self.surv_off {
+                if let Some(thr) = v3core::cfg::var("V3_CANDTHR").ok().and_then(|x| x.parse::<i32>().ok()) {
+                    let wells: Vec<i32> = v3core::cfg::var("V3_WELLS").unwrap_or("3".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    let max_inc: u32 = v3core::cfg::var("V3_CAND_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let cmin: u32 = v3core::cfg::var("V3_CAND_MIN").ok().and_then(|x| x.parse().ok()).unwrap_or(15);
+                    let cgap: u32 = v3core::cfg::var("V3_CAND_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let rgap: u32 = v3core::cfg::var("V3_TRIG_GAP").ok().and_then(|x| x.parse().ok()).unwrap_or(10);
+                    let last_c = self.info.lock().unwrap().cand.last().map(|c| c.0);
+                    let spaced = last_c.map_or(true, |c| self.n >= c + cgap) && (self.last_end == 0 || self.n >= self.last_end + rgap);
+                    if self.n >= cmin && spaced && me.pending + me.total_incoming() <= max_inc && wells.iter().any(|&w| v3core::features::well_floor(&me.board, w) <= thr) {
+                        self.info.lock().unwrap().cand.push((self.n, v.now));
+                        if let Some(m) = pred_model() {
+                            let mut thr: f32 = self.pred_thr.unwrap_or_else(|| v3core::cfg::var("V3_PRED_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(2.0));
+                            let re_win: u32 = v3core::cfg::var("V3_RE_WIN").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
+                            if self.info.lock().unwrap().starts > 0 && self.last_end > 0 && self.n < self.last_end.saturating_add(re_win) {
+                                if let Some(t) = v3core::cfg::var("V3_PRED_THR_RE").ok().and_then(|x| x.parse::<f32>().ok()) { thr = t; }
+                            } else if self.info.lock().unwrap().starts > 0 {
+                                if let Some(t) = v3core::cfg::var("V3_PRED_THR_LATE").ok().and_then(|x| x.parse::<f32>().ok()) { thr = t; }
+                            }
+                            let w = self.pick_well(me) as i32;
+                            let xf = Self::xf_now_ofc(v, w, precomputed_ofc);
+                            let side = Self::side_now(v);
+                            let mut x = vec![v.now as f32 / 1000.0, self.n as f32];
+                            x.extend_from_slice(&xf); x.extend_from_slice(&side);
+                            cached_pred = Some((w, xf, side));
+                            let e = m.predict(&x);
+                            if v3core::cfg::var("V3_PREDLOG").is_ok() { eprintln!("PRED g{} n{} t{} well {} -> {:+.2}", self.gseed, self.n, v.now, w, e); }
+                            let cmin: Option<f32> = v3core::cfg::var("V3_CANDX").ok().and_then(|x| x.parse().ok());
+                            let need = (e >= thr && sveto_model().is_some()) || cmin.map_or(false, |c| e >= c);
+                            let mut veto = false;
+                            if need {
+                                let mut sx = vec![e]; sx.extend_from_slice(&x);
+                                let pl = build_plan(v, w);
+                                for k in [4u8, 8, 16] { sx.push(pl.ev.iter().filter(|q| q.0 <= k).map(|q| q.1 as u32).sum::<u32>() as f32); }
+                                veto = e >= thr && sveto_model().map_or(false, |vm| {
+                                    let vt: f32 = v3core::cfg::var("V3_SVETO_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                                    vm.predict(&sx) < vt
+                                });
+                                let mut i = self.info.lock().unwrap();
+                                if cmin.map_or(false, |c| e >= c) { i.cand_x.push((self.n, v.now, sx)); }
+                                if veto { i.vetoes += 1; }
+                            }
+                            if e >= thr && !veto { trig = true; }
+                        }
+                    }
+                }
+            }
+            if self.mode == Mode::Normal && trig && v3core::cfg::var("V3_CANDRULE").ok().and_then(|x| x.parse::<u32>().ok()).map_or(false, |mn| self.n >= mn) { self.info.lock().unwrap().cand.push((self.n, v.now)); }
+            if skipping && self.at == Some(self.n) {
+                let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
+                let mut f = [0f32; NF];
+                let bag = v3core::ccsearch::root_from_view(v).bag;
+                features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+                let mut i = self.info.lock().unwrap(); i.t = v.now; i.f = f.to_vec();
+            }
+            if self.skip_at.contains(&self.n) { trig = false; }
+            let rule_start = self.mode == Mode::Normal && ((self.at == Some(self.n) && skip_g.is_none()) || self.force.contains(&self.n) || trig);
+            (rule_start, cached_pred)
+        }
+
+        /// Chooser path of `choose_impl_mode` (only when `chooser.wants_candidates()`): runs the active mode's
+        /// primary search once directly on `self.normal` / `self.stack`, builds the mode-appropriate candidate list,
+        /// asks the chooser with the real `Tools`, and applies the chosen candidate. Never re-searches.
+        fn choose_with_candidates(&mut self, v: &View, precomputed_ofc: Option<f32>, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
+            enum Br { Normal, Stack, Ren }
+            let scope = v3core::cfg::var("V3_VNET_SCOPE").unwrap_or_else(|_| "all".into());
+            let wait_on = v3core::cfg::var("V3_VNET_WAIT").map_or(false, |x| x == "1") || self.wake_ctx.is_some();
+            let mut todo = match self.mode { Mode::Normal | Mode::Done => Br::Normal, Mode::Stack => Br::Stack, Mode::Ren => Br::Ren };
+            let mut allow_trigger = self.mode == Mode::Normal;
+            let mut normal_timed = timed;
+            let mut out: Vec<Cand> = Vec::new();
+            let mut pc_plan: Option<crate::pc::PcPlan> = None;
+            let mut rule: usize = 0;
+            // post-apply bookkeeping adjustments (see the Stack/Ren branches)
+            let mut stack_kind: u8 = 0; // 0 none, 1 direct reason==0 search, 2 pre-search fire, 3 stack->normal early
+            let sp_before = self.sp;
+            let pieces_before = self.info.lock().unwrap().stack_pieces;
+            let aborts_before = self.info.lock().unwrap().aborts;
+            let mut fire_keep_stacked = false;
+            let mut abort_keep_stacked = false;
+            let mut suppress_aborts = false;
+            let mut stack_next_seed: Option<u64> = None;
+            let mut stop_restore_fire: Option<(i32, i32, i32, u32, u8)> = None;
+            let mut ren_extra_for_normal = false;
+            let mut restore_mode: Option<Mode> = None;
+            let mut start_fire_stats: Option<(bool, (u32, i32, i32))> = None;
+            loop {
+                match todo {
+                    Br::Normal => {
+                        let me = v.me;
+                        let mut rule_start = false;
+                        if allow_trigger {
+                            let (rs, _cpred) = self.eval_normal_trigger(v, precomputed_ofc);
+                            rule_start = rs;
+                        }
+                        let mut norm: Vec<Cand>;
+                        let mut tree_clone: Option<CcSearch> = None;
+                        let mut normal_keep: Option<Box<(CcSearch, Move)>> = None;
+                        let mut normal_old_reuse = true;
+                        let mut cp_opt: Option<v3core::ccsearch::CancelPlan> = None;
+                        if rule_start {
+                            // production starts the stack here and does NOT run the Normal search: use a clone so
+                            // the Normal bot's seed / retained tree stay exactly as production left them.
+                            let (nc, tr) = self.cand_normal_list_tree(v);
+                            norm = nc; tree_clone = tr;
+                        } else {
+                            // Run the Normal search ONCE directly on self.normal (no clone), keeping its tree.
+                            if let (Some(sp), Some(a)) = (spec.as_mut(), &self.wake_allow) { sp.s.root_allow = Some(a.clone()); }
+                            if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+                                normal_old_reuse = cc.reuse; cc.reuse = true;
+                            }
+                            let m_prod = self.normal_move(v, spec, normal_timed);
+                            let tree_tmp = match self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+                                Some(cc) => { cp_opt = cc.cancel.clone(); cc.keep.take() }
+                                None => None,
+                            };
+                            normal_keep = tree_tmp;
+                            norm = match normal_keep.as_ref() {
+                                Some(k) => self.normal_list_from_tree(v, &k.0, cp_opt.as_ref(), Some(k.1), crate::cands::CAND_K),
+                                None => match m_prod { Some(m) => vec![crate::cands::move_cand(v, &m, CandMode::Normal, None, cp_opt.as_ref(), 0.0)], None => Vec::new() },
+                            };
+                        }
+                        let tree_ref = if rule_start { tree_clone.as_ref() } else { normal_keep.as_ref().map(|b| &b.0) };
+                        if scope == "mode" && norm.len() > 1 { norm.truncate(1); }
+                        out.append(&mut norm);
+                        if self.mode == Mode::Normal && scope != "normal" {
+                            let k = cand_env_usize("V3_CAND_STACK_K", 2);
+                            let well = self.cand_start_well(v);
+                            let budget = if rule_start { if timed { self.stack.nodes.min(TIMED_STACK_NODES) } else { self.stack.nodes } } else { cand_env_usize("V3_CAND_STACK_NODES", 6000) };
+                            if let Some((s, plan, chosen)) = self.stack_search_capped(v, well, budget) {
+                                if rule_start && plan.as_ref().map_or(false, |pl| pl.fire) {
+                                    let raw = s.candidates();
+                                    let rf = s.root_fire();
+                                    let fire_now = raw.is_empty() || (rf > v3core::ccsearch::NO_FIRE && rf >= raw[0].1);
+                                    start_fire_stats = Some((fire_now, (raw.len() as u32, rf, raw.first().map_or(v3core::ccsearch::NO_FIRE, |c| c.1))));
+                                }
+                                out.extend(self.stack_cands_from_tree(v, &s, plan.as_ref(), CandMode::StartStack, k, chosen, crate::cands::CAND_STACK_SCALE));
+                            }
+                            if let Some(pl) = crate::pc::plan_now(v.me, v.now) {
+                                out.push(crate::cands::move_cand(v, &pl.first, CandMode::Pc, None, None, 1.0 / pl.pieces.max(1) as f32));
+                                pc_plan = Some(pl);
+                            }
+                        }
+                        if wait_on {
+                            match self.wake_ctx.clone() {
+                                None => crate::waitcand::add_turn_waits(v, tree_ref, &mut out),
+                                Some((w, r)) => {
+                                    crate::waitcand::restrict_to_r(v, &r, &mut out);
+                                    crate::waitcand::add_wake_waits(v, &w, &r, tree_ref, &mut out);
+                                }
+                            }
+                        }
+                        // restore the retained Normal tree (only the non-rule-start direct path touched self.normal)
+                        if !rule_start {
+                            if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+                                cc.reuse = normal_old_reuse;
+                                cc.keep = if normal_old_reuse { normal_keep.take() } else { None };
+                            }
+                        }
+                        crate::waitcand::fill_all_plain(v, &mut out);
+                        if rule_start {
+                            rule = out.iter().position(|c| c.1.mode == CandMode::StartStack).unwrap_or(0);
+                        } else {
+                            rule = 0;
+                        }
+                        if self.mode == Mode::Done { restore_mode = Some(Mode::Done); }
+                        let _ = me;
+                        break;
+                    }
+                    Br::Stack => {
+                        let me = v.me;
+                        let raw_well = self.stack.w.st_well as i32;
+                        let well = if (0..=6).contains(&raw_well) { raw_well } else { self.cand_start_well(v) };
+                        let p = v3core::features::plan_floor(&me.board, 4, Some(well));
+                        // V3_DEADMAX: broken stack -> Normal play (no start trigger on this decision)
+                        if let Some(dk) = v3core::cfg::var("V3_DEADMAX").ok().and_then(|x| x.parse::<i32>().ok()) {
+                            let dead = me.board.height_max() as i32 - p.ftop;
+                            if dead > dk {
+                                self.mode = Mode::Normal; self.last_end = (self.n + 1).max(1);
+                                stack_kind = 3; allow_trigger = false; normal_timed = timed; todo = Br::Normal;
+                                continue;
+                            }
+                        }
+                        // piece cap reached -> transition to REN
+                        if self.sp >= self.max_pieces {
+                            let mut i = self.info.lock().unwrap();
+                            i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = 3;
+                            drop(i);
+                            self.mode = Mode::Ren;
+                            stack_kind = 2;
+                            todo = Br::Ren;
+                            continue;
+                        }
+                        // V3_SABORT: abort to normal play if too little fuel, else fire
+                        let mut abort_ren = false;
+                        if let Some(ab) = v3core::cfg::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
+                            if self.sp >= 2 && self.sp % 2 == 0 {
+                                let k: f32 = v3core::cfg::var("V3_OSIM_K").ok().and_then(|x| x.parse().ok()).unwrap_or(15.0);
+                                let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
+                                let ko = ((k - self.sp as f32).max(4.0) * avg(me) / avg(v.opp).max(1.0)).round().clamp(4.0, 40.0) as usize;
+                                let smp: usize = v3core::cfg::var("V3_OSIM_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2);
+                                let threat = opp_forecast(v, ko, smp, v.now as u64 ^ 0xab07) + (me.total_incoming() + me.pending) as f32;
+                                if threat > ab {
+                                    let fmin: i32 = v3core::cfg::var("V3_SABORT_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(6);
+                                    if p.hf >= fmin { abort_ren = true; } else {
+                                        self.mode = Mode::Normal; self.last_end = (self.n + 1).max(1);
+                                        stack_kind = 3; allow_trigger = false; normal_timed = timed; todo = Br::Normal;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        // V3_SURV=2 / V3_SURV=1 / survival fork
+                        let mut surv_fire = false;
+                        if self.surv_left >= 0 {
+                            surv_fire = self.surv_left == 0;
+                            self.surv_left -= 1;
+                        } else if self.surv_off {
+                        } else if v3core::cfg::var("V3_SURV").map_or(false, |x| x == "2") && p.hf >= 1 {
+                            let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+                            let next = self.surv_fork(v, v3core::cfg::var("V3_SURV_FIRST").ok().and_then(|x| x.parse().ok()).unwrap_or(1));
+                            surv_fire = next > cap;
+                            let mut now_d = -1;
+                            if surv_fire && v3core::cfg::var("V3_SURV_CMP").map_or(false, |x| x == "1") {
+                                now_d = self.surv_fork(v, 0);
+                                surv_fire = now_d <= next;
+                            }
+                            if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("SURV2 n{} well {} fuel {} top {} next {} now {} cap {} fire {}", self.n, self.stack.w.st_well, p.hf, me.board.height_max(), next, now_d, cap, surv_fire); }
+                        }
+                        if !self.surv_off && self.surv_left < 0 && v3core::cfg::var("V3_SURV").map_or(false, |x| x == "1") && p.hf >= 1 {
+                            let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+                            let pm = if me.last_pieces_ms.is_empty() { 250 } else { me.last_pieces_ms.iter().sum::<u32>() / me.last_pieces_ms.len() as u32 };
+                            let next = self.ren_survival_top(v, p.hf + 1, pm, 1, self.stack.w.st_well as i32);
+                            surv_fire = next > cap;
+                            if v3core::cfg::var("V3_DUMP").is_ok() { eprintln!("SURV n{} well {} fuel {} top {} next {} cap {} fire {}", self.n, self.stack.w.st_well, p.hf, me.board.height_max(), next, cap, surv_fire); }
+                        }
+                        let h = me.board.height_max() as i32 + if v3core::cfg::var("V3_STOPALL").map_or(false, |x| x == "1") { me.total_incoming() } else { me.pending } as i32;
+                        let stop_inc: u32 = v3core::cfg::var("V3_STOP_INC").ok().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
+                        let floor_max: i32 = v3core::cfg::var("V3_FLOORMAX").ok().and_then(|x| x.parse().ok()).unwrap_or(99);
+                        let min_fuel: i32 = v3core::cfg::var("V3_MIN_FUEL").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+                        let egoal: f32 = v3core::cfg::var("V3_EGOAL").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
+                        let edrop: f32 = v3core::cfg::var("V3_EDROP").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
+                        let emin: f32 = v3core::cfg::var("V3_EMIN").ok().and_then(|x| x.parse().ok()).unwrap_or(8.0);
+                        let e = if egoal < 99.0 || edrop < 99.0 || v3core::cfg::var("V3_ELOG").is_ok() { ren_exec_best(v, well).map_or(0.0, |b| b.0) } else { 0.0 };
+                        if e > self.e_max { self.e_max = e; }
+                        let fire_on = v3core::cfg::var("V3_FIRE").map_or(false, |x| x == "1");
+                        let mut fire = false;
+                        let mut flat_restore: Option<(i32, i32, i32)> = None;
+                        if fire_on {
+                            let gap: f32 = v3core::cfg::var("V3_FIREGAP").ok().and_then(|x| x.parse().ok()).unwrap_or(3.0);
+                            let margin: f32 = v3core::cfg::var("V3_FLATMARGIN").ok().and_then(|x| x.parse().ok()).unwrap_or(3.0);
+                            let avg = |p: &v3core::game::PlayerState| if p.last_pieces_ms.is_empty() { 250.0 } else { p.last_pieces_ms.iter().sum::<u32>() as f32 / p.last_pieces_ms.len() as f32 };
+                            let ko = (gap * avg(me) / avg(v.opp).max(1.0)).round().clamp(1.0, 40.0) as usize;
+                            let fc = opp_forecast(v, ko, 2, v.now as u64 ^ 0xf17e);
+                            let hh = me.board.heights();
+                            let side_max = (0..10).filter(|&x| x < well || x >= well + 4).map(|x| hh[x as usize]).max().unwrap_or(0);
+                            let proj = side_max as f32 + me.total_incoming() as f32 + fc + (gap * 4.0 / 6.0).ceil();
+                            let hc = v3core::features::garbage_hole(&me.board, me.gmask, well);
+                            let flat = v3core::features::sides_flat_rule_kept(&me.board, well, hc);
+                            let flatten = proj >= self.max_h as f32 - margin;
+                            if flatten && self.info.lock().unwrap().flat_save.is_none() {
+                                let fs = (self.stack.w.bumpiness, self.stack.w.bumpiness_sq, self.stack.w.st_balance);
+                                self.info.lock().unwrap().flat_save = Some(fs);
+                                let fb: i32 = v3core::cfg::var("V3_FLATW").ok().and_then(|x| x.parse().ok()).unwrap_or(4);
+                                self.stack.w.bumpiness *= fb; self.stack.w.bumpiness_sq *= fb;
+                                self.stack.w.st_balance = -v3core::cfg::var("V3_FLATBAL").ok().and_then(|x| x.parse().ok()).unwrap_or(300);
+                                self.stack.keep = None;
+                            }
+                            fire = p.hf >= 1 && flat && proj >= self.max_h as f32;
+                        }
+                        let _ = flat_restore.take();
+                        let mut reason = if abort_ren { 10 } else if surv_fire { 12 } else if fire { 11 } else if e >= egoal { 8 } else if self.e_max >= emin && self.e_max - e >= edrop { 9 } else if p.hf >= self.target { 1 } else if h >= self.max_h { 2 } else if self.sp >= self.max_pieces { 3 }
+                            else if me.total_incoming() + me.pending >= stop_inc && p.hf >= min_fuel { 4 }
+                            else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
+                            else if self.force_stop == Some(self.info.lock().unwrap().stack_pieces) { 7 } else { 0 };
+                        let plan_on = v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1");
+                        reason = if plan_on { if reason == 3 || reason == 12 { reason } else { 0 } } else { reason };
+                        let mut stack_tree: Option<CcSearch> = None;
+                        let mut stack_plan_opt: Option<StackPlan> = None;
+                        let mut chosen: Option<Move> = None;
+                        if reason != 0 {
+                            // production transitions to REN without a stacker search; evaluation state matches production
+                            if let Some((b1, b2, bal)) = self.info.lock().unwrap().flat_save.take() {
+                                self.stack.w.bumpiness = b1; self.stack.w.bumpiness_sq = b2; self.stack.w.st_balance = bal; self.stack.keep = None;
+                            }
+                            {
+                                let mut i = self.info.lock().unwrap();
+                                i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = reason;
+                                let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                                let queued: u32 = me.incoming.iter().map(|g| g.lines).sum();
+                                let mut f = [0f32; NF];
+                                let bag = v3core::ccsearch::root_from_view(v).bag;
+                                features_full(&me.board, Some(me.current), &me.queue, bag, me.b2b, me.ren, me.hold, me.pending, queued, &me.queue, &opp, &mut f);
+                                i.stop_f = f.to_vec();
+                            }
+                            stack_kind = 2;
+                            stop_restore_fire = Some((p.hf, p.hf, 0, v.now, reason));
+                            // stacker search for the non-rule Stack alternatives (clone: production runs no stack search here)
+                            let cap = cand_env_usize("V3_CAND_STACK_NODES", 6000)
+                                .min(if timed { self.stack.nodes.min(TIMED_STACK_NODES) } else { self.stack.nodes });
+                            if let Some((s, pl, ch)) = self.stack_search_capped(v, well, cap) {
+                                stack_plan_opt = pl.clone();
+                                chosen = ch;
+                                stack_tree = Some(s);
+                            }
+                            let mut stack_cands = match stack_tree.as_ref() {
+                                Some(s) => self.stack_cands_from_tree(v, s, stack_plan_opt.as_ref(), CandMode::Stack, cand_env_usize("V3_CAND_STACK_K", 4), chosen, crate::cands::CAND_STACK_SCALE),
+                                None => Vec::new(),
+                            };
+                            if surv_fire { for c in stack_cands.iter_mut() { c.1.dies = true; } }
+                            out.extend(stack_cands);
+                            if let Some(c) = self.fire_cand(v, well, stack_tree.as_ref(), stack_plan_opt.as_ref()) { out.push(c); }
+                            if let Some(c) = self.normal_one_clone(v, cand_env_usize("V3_CAND_ABORT_NODES", 6000), CandMode::Abort) { out.push(c); }
+                            crate::waitcand::fill_all_plain(v, &mut out);
+                            rule = out.iter().position(|c| c.1.mode == CandMode::Fire).unwrap_or(0);
+                            break;
+                        }
+                        // reason == 0: count the stacking piece and run the stacker search directly on self.stack
+                        let next_seed = self.stack.seed.wrapping_add(1);
+                        let g0 = v3core::features::well_floor(&me.board, well);
+                        let h0 = v3core::features::side_holes_from(&me.board, well, g0);
+                        let hc = v3core::features::garbage_hole(&me.board, me.gmask, well).map_or(-1, |x| x as i8);
+                        if h0 != self.stack.w.st_h0 || hc != self.stack.w.st_hc || g0 != self.stack.w.st_g0 { self.stack.keep = None; }
+                        self.stack.w.st_well = well as i8;
+                        self.stack.w.st_h0 = h0; self.stack.w.st_hc = hc; self.stack.w.st_g0 = g0;
+                        self.stack.plan = if plan_on { Some(build_plan(v, well)) } else { None };
+                        let cap = if timed { self.stack.nodes.min(TIMED_STACK_NODES) } else { self.stack.nodes };
+                        let stack_old_reuse = self.stack.reuse;
+                        let mut stack_keep_saved: Option<Box<(CcSearch, Move)>> = None;
+                        if plan_on {
+                            let mut w = self.stack.w.clone();
+                            let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
+                            w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
+                            let mut s = CcSearch::new_with_cap(v3core::ccsearch::root_from_view(v), w, next_seed, cap.min(1 << 17));
+                            s.plan = self.stack.plan.clone();
+                            s.root_allow = self.wake_allow.clone();
+                            if let Some(m) = &self.stack.mlp {
+                                let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                                s.nn = Some(v3core::ccsearch::NnCtx { mlp: m.clone(), scale: self.stack.nn_scale, opp, root_pending: me.pending });
+                            }
+                            let mut fails = 0;
+                            while s.node_count() < cap.min(1 << 17) && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+                            let raw = s.candidates();
+                            let rf = s.root_fire();
+                            self.stack.seed = next_seed;
+                            self.stack.fire_now = false;
+                            if self.stack.plan.as_ref().map_or(false, |pl| pl.fire) {
+                                self.stack.fire_now = raw.is_empty() || (rf > v3core::ccsearch::NO_FIRE && rf >= raw[0].1);
+                                self.stack.pdiag = (raw.len() as u32, rf, raw.first().map_or(v3core::ccsearch::NO_FIRE, |c| c.1));
+                            }
+                            self.stack.keep = None;
+                            self.stack.last = None;
+                            chosen = raw.first().map(|c| c.0);
+                            stack_tree = Some(s);
+                        } else {
+                            self.stack.reuse = true;
+                            let m = if timed { self.stack.choose_capped(v, TIMED_STACK_NODES) } else { self.stack.choose(v) };
+                            self.stack.reuse = stack_old_reuse;
+                            chosen = m;
+                            stack_keep_saved = self.stack.keep.take();
+                            stack_tree = stack_keep_saved.as_ref().map(|b| b.0.clone());
+                        }
+                        stack_next_seed = Some(next_seed);
+                        stack_kind = 1;
+                        stack_plan_opt = self.stack.plan.clone();
+                        let mut stack_cands = match stack_tree.as_ref() {
+                            Some(s) => self.stack_cands_from_tree(v, s, stack_plan_opt.as_ref(), CandMode::Stack, cand_env_usize("V3_CAND_STACK_K", 4), chosen, crate::cands::CAND_STACK_SCALE),
+                            None => Vec::new(),
+                        };
+                        out.extend(std::mem::take(&mut stack_cands));
+                        if let Some(c) = self.fire_cand(v, well, stack_tree.as_ref(), stack_plan_opt.as_ref()) { out.push(c); }
+                        self.stack.keep = if stack_old_reuse { stack_keep_saved.take() } else { None };
+                        let mut rule_mode = CandMode::Stack;
+                        // production stack_tail: V3_ABORT model / abort_at, plan.fire_now, V3_STRICT
+                        if plan_on {
+                            let d = self.n;
+                            let mut af = self.abort_feats(v, &p);
+                            if af.len() > 2 { af[1] += 1.0; af[2] += 1.0; } // production n and sp are one higher here
+                            let model_abort = abort_model().map_or(false, |am| {
+                                let thr: f32 = v3core::cfg::var("V3_ABORT_THR").ok().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                                am.predict(&af) >= thr
+                            });
+                            let forced = self.abort_at.contains(&d);
+                            self.info.lock().unwrap().sdec.push((d, v.now, af));
+                            if forced || model_abort {
+                                rule_mode = CandMode::Abort;
+                            } else if self.stack.fire_now {
+                                rule_mode = CandMode::Fire;
+                            }
+                        }
+                        if rule_mode != CandMode::Abort && v3core::cfg::var("V3_STRICT").map_or(false, |x| x == "1") {
+                            if let Some(mv) = &chosen {
+                                let mut st = me.clone();
+                                v3core::game::apply_move(&mut st, mv, v.now);
+                                if self.stack.strict_fail {
+                                    let can = ren_exec_best(v, well).map_or(false, |b| b.0 >= 1.0);
+                                    if can {
+                                        rule_mode = CandMode::Fire; fire_keep_stacked = true;
+                                        stop_restore_fire = Some((p.hf, p.hf, 0, v.now, 12));
+                                    } else {
+                                        rule_mode = CandMode::Abort; abort_keep_stacked = true; suppress_aborts = true;
+                                    }
+                                }
+                            }
+                        }
+                        if rule_mode == CandMode::Abort {
+                            // production normal_move on this decision: full nodes directly on self.normal
+                            let m_ab = self.normal_move(v, spec, timed);
+                            let (cp_ab, tree_ab) = match self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+                                Some(cc) => { let cp = cc.cancel.clone(); let k = cc.keep.take(); (cp, k) }
+                                None => (None, None),
+                            };
+                            if let Some(m) = m_ab {
+                                let tree_ref = tree_ab.as_ref().map(|b| &b.0);
+                                let c_ab = tree_ref.and_then(|s| crate::cands::cand_for_move(s, cp_ab.as_ref(), &m, CandMode::Abort, crate::cands::CAND_SCALE))
+                                    .unwrap_or_else(|| crate::cands::move_cand(v, &m, CandMode::Abort, None, cp_ab.as_ref(), 0.0));
+                                out.push(c_ab);
+                            }
+                            if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) { cc.keep = tree_ab; }
+                            rule = out.iter().position(|c| c.1.mode == CandMode::Abort).unwrap_or(0);
+                        } else {
+                            if !out.iter().any(|x| x.1.mode == CandMode::Abort) {
+                                if let Some(c) = self.normal_one_clone(v, cand_env_usize("V3_CAND_ABORT_NODES", 6000), CandMode::Abort) { out.push(c); }
+                            }
+                            rule = match rule_mode {
+                                CandMode::Fire => out.iter().position(|c| c.1.mode == CandMode::Fire).unwrap_or(0),
+                                _ => out.iter().position(|c| c.1.mode == CandMode::Stack).unwrap_or(0),
+                            };
+                        }
+                        crate::waitcand::fill_all_plain(v, &mut out);
+                        break;
+                    }
+                    Br::Ren => {
+                        let me = v.me;
+                        let well = { let w = self.stack.w.st_well as i32; if (0..=6).contains(&w) { w } else { self.cand_start_well(v) } };
+                        if me.ren > self.rmax { self.rmax = me.ren; }
+                        if me.ren >= 0 { self.ren_started = true; }
+                        let max_restarts: u32 = v3core::cfg::var("V3_RESTARTS").ok().and_then(|x| x.parse().ok()).unwrap_or(3);
+                        if self.ren_started && me.ren < 0 && self.restarts < max_restarts
+                            && v3core::features::plan_floor(&me.board, 4, Some(self.stack.w.st_well as i32)).hf >= 3 {
+                            self.restarts += 1; self.ren_started = false; self.ren_wait = 0;
+                        }
+                        if (self.ren_started && me.ren < 0) || (!self.ren_started && self.ren_wait >= 6) {
+                            self.mode = Mode::Done;
+                            { let mut i = self.info.lock().unwrap(); i.ren_end_t = v.now; i.ren_end_max = self.rmax; }
+                            if v3core::cfg::var("V3_RETRIG").is_ok() {
+                                self.mode = Mode::Normal; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0;
+                                self.last_end = (self.n + 1).max(1);
+                                restore_mode = None;
+                            } else {
+                                restore_mode = Some(Mode::Done);
+                            }
+                            allow_trigger = false; normal_timed = false; todo = Br::Normal;
+                            if stack_kind == 2 { stack_kind = 0; stop_restore_fire = None; }
+                            continue;
+                        }
+                        // still REN: production ren_wait is incremented in ren_move; the apply step does it for a Ren
+                        // candidate, and we add it for a Normal candidate. A V3_REND exit plays a Normal move without
+                        // leaving Mode::Ren in production, so keep the mode Ren after applying a Normal candidate.
+                        ren_extra_for_normal = true;
+                        restore_mode = Some(Mode::Ren);
+                        let rexec = v3core::cfg::var("V3_REXEC").map_or(true, |x| x != "0");
+                        let rend: Option<f32> = v3core::cfg::var("V3_REND").ok().and_then(|x| x.parse().ok());
+                        let mut exiting = false;
+                        let mut ren_choice: Option<(Move, f32)> = None;
+                        if rexec {
+                            match ren_exec_best(v, well) {
+                                Some((val, m)) => {
+                                    if let (Some(th), true) = (rend, me.ren >= 0) {
+                                        if val - 1.0 < th { exiting = true; } else { ren_choice = Some((m, val)); }
+                                    } else { ren_choice = Some((m, val)); }
+                                }
+                                None => if rend.is_some() && me.ren >= 0 { exiting = true; }
+                            }
+                        }
+                        if !exiting && ren_choice.is_none() {
+                            let mut rn = self.renner.clone();
+                            if let Some(m) = rn.choose(v) { ren_choice = Some((m, 1.0)); }
+                        }
+                        if !exiting {
+                            if let Some((mv, val)) = ren_choice {
+                                let plan = if v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1") { Some(build_plan(v, well)) } else { None };
+                                out.push(crate::cands::move_cand(v, &mv, CandMode::Ren, plan.as_ref(), None, val / crate::cands::CAND_REN_SCALE));
+                            }
+                        }
+                        if exiting {
+                            // V3_REND: production plays normal_move (timed = false) directly
+                            let m_n = self.normal_move(v, spec, false);
+                            let (cp_n, tree_n) = match self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) {
+                                Some(cc) => { let cp = cc.cancel.clone(); let k = cc.keep.take(); (cp, k) }
+                                None => (None, None),
+                            };
+                            if let Some(m) = m_n {
+                                let tree_ref = tree_n.as_ref().map(|b| &b.0);
+                                let c = match self.normal.as_any().and_then(|a| a.downcast_ref::<CcStyleBot>()) {
+                                    Some(cc) => self.normal_single_cand(v, cc, tree_ref, m, CandMode::Normal),
+                                    None => crate::cands::move_cand(v, &m, CandMode::Normal, None, cp_n.as_ref(), 0.0),
+                                };
+                                out.push(c);
+                            }
+                            if let Some(cc) = self.normal.as_any_mut().and_then(|a| a.downcast_mut::<CcStyleBot>()) { cc.keep = tree_n; }
+                        } else if let Some(c) = self.normal_one_clone(v, cand_env_usize("V3_CAND_ABORT_NODES", 6000), CandMode::Normal) {
+                            out.push(c);
+                        }
+                        crate::waitcand::fill_all_plain(v, &mut out);
+                        if exiting {
+                            rule = out.iter().position(|c| c.1.mode == CandMode::Normal).unwrap_or(0);
+                        } else {
+                            rule = out.iter().position(|c| c.1.mode == CandMode::Ren).unwrap_or(0);
+                        }
+                        break;
+                    }
+                }
+            }
+            if out.is_empty() {
+                self.n += 1;
+                return None;
+            }
+            let wake_feat = v3core::encode::WakeFeat::default();
+            let tools = self.encode_tools_with_pc(v, wake_feat, pc_plan.as_ref());
+            let idx = self.chooser.as_mut().and_then(|c| c.choose_candidate(v, &tools, self.n, &out, rule)).filter(|&i| i < out.len()).unwrap_or(rule);
+            let chosen_mode = out[idx].1.mode;
+            let chosen_mv = out[idx].0;
+            if ren_extra_for_normal && chosen_mode != CandMode::Ren { self.ren_wait = self.ren_wait.saturating_add(1); }
+            let keep_saved = if stack_kind == 1 && chosen_mode == CandMode::Stack { self.stack.keep.take() } else { None };
+            self.picked_wait = out[idx].1.plan.clone();
+            let r = self.apply_candidate(v, chosen_mv, chosen_mode);
+            if stack_kind == 1 && chosen_mode == CandMode::Stack {
+                if let Some(seed) = stack_next_seed { self.stack.seed = seed; }
+                if keep_saved.is_some() { self.stack.keep = keep_saved; }
+            }
+            if chosen_mode == CandMode::StartStack {
+                if let Some((fire_now, pdiag)) = start_fire_stats {
+                    self.stack.fire_now = fire_now; self.stack.pdiag = pdiag; self.stack.last = None;
+                }
+            }
+            if chosen_mode == CandMode::Fire {
+                if stack_kind == 1 {
+                    let inc = if fire_keep_stacked { 1u32 } else { 0u32 };
+                    self.sp = sp_before + inc;
+                    self.info.lock().unwrap().stack_pieces = pieces_before + inc;
+                    if let Some(stop) = stop_restore_fire {
+                        let mut i = self.info.lock().unwrap();
+                        i.fuel_reached = stop.0; self.fuel0 = stop.1; self.rmax = stop.2; i.stack_end_t = stop.3; i.stop_reason = stop.4;
+                    }
+                } else if stack_kind == 2 {
+                    self.sp = sp_before;
+                    self.info.lock().unwrap().stack_pieces = pieces_before;
+                    if let Some(stop) = stop_restore_fire {
+                        let mut i = self.info.lock().unwrap();
+                        i.fuel_reached = stop.0; self.fuel0 = stop.1; self.rmax = stop.2; i.stack_end_t = stop.3; i.stop_reason = stop.4;
+                    }
+                }
+            }
+            if chosen_mode == CandMode::Abort && stack_kind == 1 {
+                let inc = if abort_keep_stacked { 1u32 } else { 0u32 };
+                self.sp = sp_before + inc;
+                self.info.lock().unwrap().stack_pieces = pieces_before + inc;
+                if suppress_aborts { self.info.lock().unwrap().aborts = aborts_before; }
+            }
+            if let Some(mode) = restore_mode { self.mode = mode; }
+            r
+        }
+
         fn choose_impl(&mut self, v: &View, precomputed_ofc: Option<f32>, spec: Option<NormalSpec>) -> Option<Move> {
             let pm = self.mode;
             let r = self.choose_impl_mode(v, precomputed_ofc, spec, false);
@@ -2028,16 +2919,10 @@ pub mod switch {
         }
 
         fn choose_impl_mode(&mut self, v: &View, precomputed_ofc: Option<f32>, mut spec: Option<NormalSpec>, timed: bool) -> Option<Move> {
-            // P2-3: a chooser that wants candidate indices picks from the full candidate list at this decision
+            // P2-3/P5: a chooser that wants candidate indices picks from the full candidate list at this decision.
+            // With wants_candidates() == false (production!) the original code path below runs untouched.
             if self.chooser.as_ref().map_or(false, |c| c.wants_candidates()) {
-                let pick = {
-                    let cands = self.candidates(v);
-                    match self.chooser.as_mut().and_then(|c| c.choose_candidate(v, self.n, &cands, 0)) {
-                        Some(i) => cands.get(i).map(|c| (c.0, c.1.mode, c.1.plan.clone())),
-                        None => None,
-                    }
-                };
-                if let Some((mv, cmode, plan)) = pick { self.picked_wait = plan; return self.apply_candidate(v, mv, cmode); }
+                return self.choose_with_candidates(v, precomputed_ofc, &mut spec, timed);
             }
             let me = v.me;
             // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision

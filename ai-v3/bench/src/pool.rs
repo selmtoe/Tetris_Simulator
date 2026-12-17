@@ -115,6 +115,15 @@ impl Bot for MixBot {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
 }
 
+/// Production `Switch` for the benchmark opponent: same spec/budget as the production opponent, and explicitly
+/// `chooser = None` so `V3_VNET` never leaks onto the benchmark opponent.
+pub fn make_prod_switch() -> crate::switch::Switch {
+    let max_h: i32 = v3core::cfg::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+    let (mut sw, _info) = crate::switch::make_switch(&prod_spec(), 600, 99, None, max_h);
+    sw.chooser = None;
+    sw
+}
+
 /// Forced early REN: the production base in a Switch that starts stacking at decision 0
 /// (bypassing the predictor veto) and fires when the stacker's rules stop it.
 pub fn make_openren() -> Box<dyn Bot> {
@@ -136,6 +145,7 @@ pub fn make(tail: &str) -> Box<dyn Bot> {
             Box::new(b)
         }
         "openren" => make_openren(),
+        "switch" => Box::new(make_prod_switch()),
         "pc" => Box::new(PcBot { inner: Box::new(crate::make_own(&prod_body(30))) }),
         "fast" => Box::new(crate::make_own(&prod_body(2))),
         "strong" => Box::new(crate::make_own(&prod_body(120))),
@@ -179,6 +189,24 @@ mod tests {
         assert_eq!(s.at, Some(0));
         assert!(s.chooser.is_none());
         assert!(s.skip_at.is_empty());
+    }
+
+    #[test]
+    fn pool_switch_ignores_vnet_env() {
+        let _g = crate::cfg_lock();
+        let saved = v3core::cfg::var("V3_VNET").ok();
+        let dir = std::env::temp_dir().join(format!("v3az_pool_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("random.az");
+        std::fs::write(&path, crate::chooser::random_weights_bytes(13)).unwrap();
+        v3core::cfg::set("V3_VNET", Some(path.to_str().unwrap()));
+        let sw = make_prod_switch();
+        assert!(sw.chooser.is_none(), "pool:switch must never install a V3_VNET chooser");
+        let mut b = make("switch");
+        let s = b.as_any_mut().and_then(|a| a.downcast_mut::<crate::switch::Switch>()).expect("pool:switch is a Switch");
+        assert!(s.chooser.is_none());
+        v3core::cfg::set("V3_VNET", saved.as_deref());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

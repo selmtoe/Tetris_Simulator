@@ -8,7 +8,7 @@ cp Cargo.lock "$d/" 2>/dev/null || true
 for x in core bench train; do mkdir -p "$d/$x"; (cd $x && tar --exclude=target --exclude='__pycache__' -cf - .) | (cd "$d/$x" && tar xf -); done
 for x in ds-pcfind ds-stall-algo; do mkdir -p "$d/$x"; (cd $x && tar --exclude=target --exclude=run.log -cf - .) | (cd "$d/$x" && tar xf -); done
 mkdir -p "$d/models/az" "$d/runs/az" "$d/runs/long1" "$d/runs/tune5"
-cp models/az/layout.json "$d/models/az/" 2>/dev/null || true
+mkdir -p "$d/models"; cp models/oracle_pred_r1.txt models/abort_a1.txt "$d/models/"; cp models/az/layout.json "$d/models/az/" 2>/dev/null || true
 cp runs/az/* "$d/runs/az/" 2>/dev/null || true
 cp runs/long1/env.sh "$d/runs/long1/"; cp runs/tune5/theta_snap_0850.json "$d/runs/tune5/"
 cp AZ-DESIGN.md WAIT-THEORY.md "$d/" 2>/dev/null || true

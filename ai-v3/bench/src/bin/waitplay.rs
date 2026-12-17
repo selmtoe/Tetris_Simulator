@@ -13,7 +13,7 @@ struct RandWait { rng: Rng, st: Arc<Mutex<Stats>>, last_n: Option<u32> }
 impl ModeChooser for RandWait {
     fn choose_mode(&mut self, _v: &View, _at: ModeAt, _n: u32, rule: Mode) -> Mode { rule }
     fn wants_candidates(&self) -> bool { true }
-    fn choose_candidate(&mut self, _v: &View, n: u32, cands: &[Cand], _rule: usize) -> Option<usize> {
+    fn choose_candidate(&mut self, _v: &View, _tools: &v3core::encode::Tools, n: u32, cands: &[Cand], _rule: usize) -> Option<usize> {
         let mut st = self.st.lock().unwrap();
         let waits: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].1.plan.is_some()).collect();
         let woken = self.last_n == Some(n);

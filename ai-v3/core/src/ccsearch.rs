@@ -1625,6 +1625,7 @@ pub fn root_from_view(v: &View) -> SB {
 impl Bot for CcStyleBot {
     fn box_clone(&self) -> Box<dyn Bot> { Box::new(self.clone()) }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
+    fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
     fn name(&self) -> String { self.label.clone() }
     fn seed_game(&mut self, seed: u64) { self.seed = seed; self.keep = None; }
     fn reset(&mut self) { self.keep = None; }

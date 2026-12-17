@@ -182,6 +182,15 @@ pub fn fill_plain(v: &View, out: &mut [(Move, CandInfo)], fc: &[(u32, u32)]) {
     }
 }
 
+/// Fill every plain candidate (no wait plan) with its "garbage confirming by the lock" and "opponent forecast
+/// attack until the lock", using one gross forecast over the longest plain lock time from now (at least 1000 ms).
+/// Call AFTER all candidates (including mode and PC candidates) have been added.
+pub fn fill_all_plain(v: &View, out: &mut [(Move, CandInfo)]) {
+    let horizon = out.iter().map(|c| c.1.time_ms).max().unwrap_or(0).max(1000);
+    let fc = crate::switch::forecast_gross_cached(v, horizon);
+    fill_plain(v, out, &fc);
+}
+
 fn line_of(s: Option<&CcSearch>, mv: &Move) -> Vec<Move> { s.and_then(|s| s.pv_line_moves(mv)).unwrap_or_else(|| vec![*mv]) }
 
 /// Normal turn (`v.now` = the piece's spawn): the waits of the top `WAIT_TOP` plain Normal candidates, appended.
@@ -202,7 +211,8 @@ fn add_turn_waits_impl(v: &View, s: Option<&CcSearch>, out: &mut Vec<(Move, Cand
         let Some(r) = route_for(&routes, &mv) else { continue };
         for (p, k) in make_waits(v, v.now, r, &mv, v.now + mv.time_ms, &rules) { made.push((j, p, k)); }
     }
-    let horizon = made.iter().map(|m| m.1.lt).max().unwrap_or(v.now).saturating_sub(v.now).max(1);
+    let max_plain_ms = out.iter().map(|c| c.1.time_ms).max().unwrap_or(0);
+    let horizon = made.iter().map(|m| m.1.lt).max().unwrap_or(v.now).saturating_sub(v.now).max(max_plain_ms).max(1000);
     let fc = crate::switch::forecast_gross_cached(v, horizon);
     fill_plain(v, out, &fc);
     for (j, plan, kind) in made {
@@ -302,7 +312,8 @@ pub fn add_wake_waits(v: &View, w: &WakeInfo, r: &[((u64, bool), u32)], s: Optio
         }
     };
     let waits = make_waits(v, w.started_at, &route, &p, l_lt, &rules);
-    let horizon = waits.iter().map(|m| m.0.lt).max().unwrap_or(v.now).saturating_sub(v.now).max(1);
+    let max_plain_ms = out.iter().map(|c| c.1.time_ms).max().unwrap_or(0);
+    let horizon = waits.iter().map(|m| m.0.lt).max().unwrap_or(v.now).saturating_sub(v.now).max(max_plain_ms).max(1000);
     let fc = crate::switch::forecast_gross_cached(v, horizon);
     fill_plain(v, out, &fc);
     let moves = line_of(s, &p);
@@ -348,6 +359,35 @@ mod tests {
         assert!(d2.iter().all(|x| x.0 > 500 && x.0 <= 3000));
         assert!(d2.contains(&(1500 - ell - 1, WaitKind::BeforeConfirm)));
         assert!(!d2.iter().any(|x| x.0 == 900 - ell - 1)); // before now
+    }
+
+    #[test]
+    fn fill_plain_runs_without_waits() {
+        crate::test_theta();
+        let _g = crate::cfg_lock();
+        let now = 12_000;
+        // the opponent has a 1-wide well with the I piece available: its forecast sends garbage
+        let me = PlayerState::new(11, 5);
+        let mut op = PlayerState::new(12, 5);
+        for y in 0..4 { op.board.rows[y] = 1023 ^ (1 << 3); }
+        op.current = v3core::piece::Piece::I;
+        op.queue = vec![v3core::piece::Piece::O, v3core::piece::Piece::T, v3core::piece::Piece::L, v3core::piece::Piece::J, v3core::piece::Piece::S];
+        op.seen = vec![v3core::piece::Piece::I, v3core::piece::Piece::O, v3core::piece::Piece::T, v3core::piece::Piece::L, v3core::piece::Piece::J, v3core::piece::Piece::S, v3core::piece::Piece::Z];
+        op.hold = None; op.b2b = false; op.ren = -1; op.pieces = 20; op.ready_at = now; op.last_lock = now;
+        let v = view(&me, &op, now);
+        // plain Normal candidates only: no wait candidate is generated (the old add_turn_waits horizon=1 path)
+        let mut ms = Vec::new();
+        gen_moves(&me.board, me.current, me.hold, me.queue.first().copied(), true, &mut ms);
+        let mut out: Vec<(Move, CandInfo)> = ms.iter().take(4).enumerate()
+            .map(|(i, m)| crate::cands::move_cand(&v, m, CandMode::Normal, None, None, i as f32 * 0.1)).collect();
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|c| c.1.plan.is_none()));
+        for c in out.iter_mut() { c.1.time_ms = 1500; }
+        fill_all_plain(&v, &mut out);
+        assert!(out.iter().all(|c| c.1.plan.is_none()), "no wait candidates are generated");
+        assert!(out.iter().any(|c| c.1.opp_wait_attack > 0.0), "plain Normal candidates get the opponent forecast attack: {:?}",
+            out.iter().map(|c| c.1.opp_wait_attack).collect::<Vec<_>>());
+        assert!(out.iter().all(|c| c.1.opp_wait_attack > 0.0));
     }
 
     #[test]

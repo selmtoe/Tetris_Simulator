@@ -168,6 +168,8 @@ pub trait Bot: Send {
     fn box_clone(&self) -> Box<dyn Bot> { panic!("{} cannot be cloned", self.name()) }
     /// Downcast hook (e.g. to reach a forked bot's settings).
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { None }
+    /// Shared downcast hook (inspection without mutating the bot).
+    fn as_any(&self) -> Option<&dyn std::any::Any> { None }
     /// The move for me.current as an action: lock at a fixed time, or wait (WAIT-THEORY 7). None = give up (death).
     /// Default: `choose` locked as fast as possible.
     fn choose_action(&mut self, v: &View) -> Option<Action> {
