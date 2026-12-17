@@ -70,7 +70,6 @@ pub mod chooser;
 pub mod forecast;
 pub mod pc;
 pub mod pool;
-pub mod wait;
 pub mod waitcand;
 
 /// Test setup shared by the cancel-plan tests: inline tuned theta (no file system / cwd needed) and the
@@ -747,6 +746,8 @@ pub mod switch {
         /// WAIT-THEORY 8: at a wake, the reachable set R (`movegen::place_key`, hold) the candidate searches are
         /// restricted to (None at a normal turn)
         pub wake_allow: Option<Vec<(u64, bool)>>,
+        /// at a wake: the wake and R with the earliest lock times
+        pub wake_ctx: Option<(v3core::game::WakeInfo, Vec<((u64, bool), u32)>)>,
         /// the wait plan of the candidate the chooser just picked (taken by `choose_action`)
         pub picked_wait: Option<v3core::game::WaitPlan>,
     }
@@ -757,6 +758,15 @@ pub mod switch {
         fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
         fn reset(&mut self) { self.normal.reset(); self.stack.reset(); self.renner.reset(); self.mode = Mode::Normal; self.n = 0; self.ren_started = false; self.ren_wait = 0; self.restarts = 0; self.e_max = 0.0; self.last_end = 0; self.sp = 0; self.oatt.clear(); self.otl = None; self.clear_bg(); }
         fn seed_game(&mut self, s: u64) { self.gseed = s; self.normal.seed_game(s); self.stack.seed_game(s ^ 0x5151); self.renner.seed_game(s ^ 0x7373); self.clear_bg(); }
+        fn choose_action(&mut self, v: &View) -> Option<v3core::game::Action> {
+            self.picked_wait = None;
+            let m = self.choose(v)?;
+            Some(match self.picked_wait.take() {
+                Some(p) if p.mv == m => v3core::game::Action::Wait(p),
+                _ => v3core::game::Action::Lock { mv: m, lt: v.now + m.time_ms, base_time_ms: m.time_ms },
+            })
+        }
+        fn on_wake(&mut self, v: &View, w: &v3core::game::WakeInfo) -> v3core::game::Action { self.wake_action(v, w) }
         fn choose(&mut self, v: &View) -> Option<Move> {
             if self.oatt.last().map_or(true, |l| l.0 != v.now) { self.oatt.push((v.now, v.opp.attack_total)); }
             if v3core::cfg::var("V3_SURV_DBG").is_ok() { eprintln!("SURVOBS now {} opp_pieces {} opp_atk {} opp_sent {} last_lock {}", v.now, v.opp.pieces, v.opp.attack_total, v.opp.sent, v.opp.last_lock); }
@@ -790,7 +800,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, picked_wait: None }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, wake_ctx: None, picked_wait: None }
         }
         /// V3_SURV opponent timeline: the opponent is played on from its real board, hold and preview (unknown pieces
         /// from its 7-bag, V3_SURV_SAMPLES continuations, V3_SURV_NODES per move with the opponent-forecast weights) at
@@ -1340,7 +1350,38 @@ pub mod switch {
                     out.insert(0, crate::cands::move_cand(v, &m, CandMode::Normal, None, cp_info.as_ref(), 0.0));
                 }
             }
+            // WAIT-THEORY 5, 8: wait candidates (a normal turn: the top Normal moves; a wake: keep waiting on p)
+            match self.wake_ctx.clone() {
+                None => crate::waitcand::add_turn_waits(v, tree.as_ref(), &mut out),
+                Some((w, r)) => {
+                    crate::waitcand::restrict_to_r(v, &r, &mut out);
+                    crate::waitcand::add_wake_waits(v, &w, &r, tree.as_ref(), &mut out);
+                }
+            }
             out
+        }
+
+        /// WAIT-THEORY 8: the turn of a woken waiting piece. R = what the piece can still lock from its state on the
+        /// original route; the candidate searches are restricted to R (fresh trees), every candidate's time is its
+        /// earliest lock from now, and "keep waiting" on the original placement is added. The chooser picks (the
+        /// rule path: the restricted production move, i.e. the first candidate).
+        pub fn wake_action(&mut self, v: &View, w: &v3core::game::WakeInfo) -> v3core::game::Action {
+            let r = crate::waitcand::reachable(v, w, &crate::waitcand::stall_rules());
+            if r.is_empty() {
+                // cannot rebuild the piece's state (should not happen): keep the plan
+                return v3core::game::Action::Wait(w.plan.clone());
+            }
+            self.wake_allow = Some(r.iter().map(|e| e.0).collect());
+            self.wake_ctx = Some((w.clone(), r.clone()));
+            let mut cands = self.candidates(v);
+            self.wake_allow = None;
+            self.wake_ctx = None;
+            crate::waitcand::restrict_to_r(v, &r, &mut cands);
+            if cands.is_empty() { return v3core::game::Action::Wait(w.plan.clone()); }
+            let i = self.chooser.as_mut().and_then(|c| c.choose_candidate(v, self.n, &cands, 0)).filter(|&i| i < cands.len()).unwrap_or(0);
+            let c = cands[i].clone();
+            let _ = self.apply_candidate(v, c.0, c.1.mode);
+            crate::waitcand::action_of(v, &c)
         }
 
         /// A stacker search at this position with the given well: reuse a matching `bg_stack` tree,
@@ -1962,7 +2003,6 @@ pub mod switch {
         fn choose_impl(&mut self, v: &View, precomputed_ofc: Option<f32>, spec: Option<NormalSpec>) -> Option<Move> {
             let pm = self.mode;
             let r = self.choose_impl_mode(v, precomputed_ofc, spec, false);
-            let r = if self.surv_off { r } else { crate::wait::apply_debug_wait(v.me, r) };
             // V3_STARTLOG: one line per mode change (stack start, fire, REN end) with the state at that decision
             if self.mode != pm && !self.quiet && v3core::cfg::var("V3_STARTLOG").is_ok() {
                 let (me, op) = (v.me, v.opp);
@@ -2490,7 +2530,7 @@ pub mod switch {
         };
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, picked_wait: None }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, wake_ctx: None, picked_wait: None }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

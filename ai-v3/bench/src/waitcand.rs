@@ -74,6 +74,187 @@ pub fn dies_at(me: &PlayerState, mv: &Move, lt: u32) -> bool {
 /// A wait locking at `lt` passes the safety check unless it dies by the rules while the plain lock at `l_lt` does not.
 pub fn wait_safe(me: &PlayerState, mv: &Move, lt: u32, l_lt: u32) -> bool { !dies_at(me, mv, lt) || dies_at(me, mv, l_lt) }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wait candidates (WAIT-THEORY 5, 6, 9) and the woken turn (8)
+// ---------------------------------------------------------------------------------------------------------------
+use stall_algo::{simulate, stall_routes, wake, StallRoute, StallRules};
+use v3core::ccsearch::CcSearch;
+use v3core::encode::{CandInfo, CandMode};
+use v3core::game::{Action, WaitPlan, WakeInfo};
+use v3core::movegen::place_key;
+
+/// Wait variants are made for this many top Normal candidates.
+pub const WAIT_TOP: usize = 3;
+
+pub fn stall_rules() -> StallRules { StallRules::default() }
+
+/// The piece an empty HOLD brings out (the `next` of `stall-algo`).
+fn next_of(me: &PlayerState) -> Option<v3core::piece::Piece> { me.queue.first().copied() }
+
+/// The longest-stall route of exactly this move (cells, piece, spin, hold use).
+pub fn route_for<'a>(routes: &'a [StallRoute], m: &Move) -> Option<&'a StallRoute> {
+    let k = place_key(&m.pl);
+    routes.iter().find(|r| r.used_hold == m.hold && place_key(&r.placement) == k)
+}
+
+/// The waits W(p, δ) of placement `mv` whose longest route `max_route` started at `spawn` (absolute), decided at
+/// `v.now`, given the plain lock time `l_lt` (absolute) at this turn: one per deadline that `lock_by` can meet with a
+/// lock later than `l_lt`, that passes the rule-level safety check; same (t_b, lt) only once.
+pub fn make_waits(v: &View, spawn: u32, max_route: &StallRoute, mv: &Move, l_lt: u32, rules: &StallRules) -> Vec<(WaitPlan, WaitKind)> {
+    let me = v.me;
+    let d_max = spawn + max_route.lock_at_ms;
+    let clears = { let mut b = me.board; b.place(mv.pl.piece, mv.pl.rot, mv.pl.x as i32, mv.pl.y as i32) > 0 };
+    let max_inputs = max_route.to_inputs(rules);
+    let mut out: Vec<(WaitPlan, WaitKind)> = Vec::new();
+    for (delta, kind) in deadlines(v, d_max, clears) {
+        let Some((tb, lt, route)) = wake::lock_by(&me.board, me.current, me.hold, next_of(me), max_route, delta - spawn, v.now - spawn, rules) else { continue };
+        let (t_b, lt) = (spawn + tb, spawn + lt);
+        if t_b <= v.now || lt <= l_lt || lt > delta || t_b > lt { continue; }
+        if out.iter().any(|(p, _)| p.t_b == t_b && p.lt == lt) { continue; }
+        if !wait_safe(me, mv, lt, l_lt) { continue; }
+        let inputs = route.to_inputs(rules);
+        let finish = if inputs == max_inputs { None } else { Some(inputs) };
+        out.push((WaitPlan { mv: *mv, deadline: delta, t_b, lt, base_time_ms: mv.time_ms, max_route: max_inputs.clone(), finish }, kind));
+    }
+    out
+}
+
+/// The candidate info of a wait from the plain candidate `base` of the same move: the line replayed with the first
+/// lock at `lt` (`moves` = the plain candidate's search line), times from now, own garbage confirming by the lock,
+/// the opponent's forecast attack until the lock.
+fn wait_info(v: &View, base: &CandInfo, moves: &[Move], plan: &WaitPlan, kind: WaitKind, fc: &[(u32, u32)]) -> CandInfo {
+    let me = v.me;
+    let (after, placed, rose, dies) = super::cands::replay_line_waited(me, moves, plan.lt);
+    let (_, by_lock, _, _) = rise_at_lock(me, &plan.mv, plan.lt);
+    let opp: f32 = fc.iter().filter(|&&(t, _)| t > v.now && t <= plan.lt).map(|&(_, l)| l as f32).sum();
+    CandInfo { mode: CandMode::Normal, hold: plan.mv.hold, time_ms: plan.lt - v.now, lines: base.lines, attack: base.attack,
+               after, line_len: placed.max(1), rose, dies, search_value: base.search_value,
+               wait: kind, tb_ms: plan.t_b - v.now, confirm_by_lock: by_lock, opp_wait_attack: opp, plan: Some(plan.clone()) }
+}
+
+/// Fill the plain candidates' "garbage confirming by the lock" and "opponent attack until the lock" (lock = now +
+/// time_ms) so plain and wait candidates carry the same fields.
+pub fn fill_plain(v: &View, out: &mut [(Move, CandInfo)], fc: &[(u32, u32)]) {
+    for (mv, ci) in out.iter_mut() {
+        if ci.plan.is_some() { continue; }
+        let lt = v.now + ci.time_ms;
+        ci.confirm_by_lock = rise_at_lock(v.me, mv, lt).1;
+        ci.opp_wait_attack = fc.iter().filter(|&&(t, _)| t > v.now && t <= lt).map(|&(_, l)| l as f32).sum();
+    }
+}
+
+fn line_of(s: Option<&CcSearch>, mv: &Move) -> Vec<Move> { s.and_then(|s| s.pv_line_moves(mv)).unwrap_or_else(|| vec![*mv]) }
+
+/// Normal turn (`v.now` = the piece's spawn): the waits of the top `WAIT_TOP` plain Normal candidates, appended.
+pub fn add_turn_waits(v: &View, s: Option<&CcSearch>, out: &mut Vec<(Move, CandInfo)>) {
+    let me = v.me;
+    let rules = stall_rules();
+    let tops: Vec<usize> = (0..out.len()).filter(|&i| out[i].1.mode == CandMode::Normal && out[i].1.plan.is_none()).take(WAIT_TOP).collect();
+    if tops.is_empty() { return; }
+    let routes = stall_routes(&me.board, me.current, me.hold, next_of(me), &rules);
+    let mut made: Vec<(usize, WaitPlan, WaitKind)> = Vec::new();
+    for j in tops {
+        let mv = out[j].0;
+        let Some(r) = route_for(&routes, &mv) else { continue };
+        for (p, k) in make_waits(v, v.now, r, &mv, v.now + mv.time_ms, &rules) { made.push((j, p, k)); }
+    }
+    let horizon = made.iter().map(|m| m.1.lt).max().unwrap_or(v.now).saturating_sub(v.now).max(1);
+    let fc = crate::switch::forecast_gross_cached(v, horizon);
+    fill_plain(v, out, &fc);
+    for (j, plan, kind) in made {
+        let moves = line_of(s, &out[j].0);
+        let info = wait_info(v, &out[j].1, &moves, &plan, kind, &fc);
+        out.push((plan.mv, info));
+    }
+}
+
+/// The original route of a wait as a `StallRoute` (placement, hold use and lock time from replaying it).
+pub fn plan_route(me: &PlayerState, plan: &WaitPlan, rules: &StallRules) -> Option<StallRoute> {
+    let steps = stall_algo::inputs_to_steps(&plan.max_route, rules).ok()?;
+    let used_hold = steps.iter().any(|s| s.action == stall_algo::Action::HOLD);
+    let mut r = StallRoute { placement: plan.mv.pl, used_hold, lock_at_ms: 0, steps, min_lock_at_ms: 0, min_steps: Vec::new() };
+    let (pl, t) = simulate(&me.board, me.current, me.hold, &r, rules).ok()?;
+    if place_key(&pl) != place_key(&plan.mv.pl) { return None; }
+    r.lock_at_ms = t;
+    Some(r)
+}
+
+/// The reachable set R at a wake: every placement of the current piece (and the hold piece, if HOLD is still
+/// unused) that the piece can still lock from its state on the original route at `v.now`, with its earliest
+/// absolute lock time. Keyed by (`movegen::place_key`, hold). Always contains the original placement.
+pub fn reachable(v: &View, w: &WakeInfo, rules: &StallRules) -> Vec<((u64, bool), u32)> {
+    let me = v.me;
+    let spawn = w.started_at;
+    let Some(route) = plan_route(me, &w.plan, rules) else { return Vec::new() };
+    let Ok(Some(now)) = wake::state_at(&me.board, me.current, me.hold, next_of(me), &route, v.now - spawn, rules) else { return Vec::new() };
+    let mut ms = Vec::new();
+    v3core::movegen::gen_moves(&me.board, me.current, me.hold, next_of(me), true, &mut ms);
+    let targets: Vec<(v3core::board::Placement, bool)> = ms.iter().map(|m| (m.pl, m.hold)).collect();
+    let res = wake::finish_from(&me.board, me.current, me.hold, next_of(me), &route, &now, &targets, None, rules);
+    let mut out: Vec<((u64, bool), u32)> = Vec::new();
+    for (_, (r, lt)) in res.iter() {
+        let k = (place_key(&r.placement), r.used_hold);
+        let t = spawn + *lt;
+        if t <= v.now { continue; }
+        match out.iter_mut().find(|e| e.0 == k) { Some(e) => e.1 = e.1.min(t), None => out.push((k, t)) }
+    }
+    out
+}
+
+/// Woken turn, step 1: restrict `out` (candidates made with the searches' roots restricted to R) to R and set each
+/// one's time to its earliest lock from now. Candidates whose placement is not in R are dropped.
+pub fn restrict_to_r(v: &View, r: &[((u64, bool), u32)], out: &mut Vec<(Move, CandInfo)>) {
+    out.retain_mut(|(mv, ci)| {
+        if ci.plan.is_some() { return true; }
+        match r.iter().find(|e| e.0 == (place_key(&mv.pl), mv.hold)) {
+            Some(e) => { ci.time_ms = e.1 - v.now; true }
+            None => false,
+        }
+    });
+}
+
+/// Woken turn, step 2: "keep waiting" candidates W(p, δ') for the original placement p from the original route
+/// (deadlines rebuilt from now), appended; `s` = the restricted Normal search (for p's line), if p is in it.
+pub fn add_wake_waits(v: &View, w: &WakeInfo, r: &[((u64, bool), u32)], s: Option<&CcSearch>, out: &mut Vec<(Move, CandInfo)>) {
+    let rules = stall_rules();
+    let me = v.me;
+    let p = w.plan.mv;
+    let Some(&(_, l_lt)) = r.iter().find(|e| e.0 == (place_key(&p.pl), p.hold)) else { return };
+    let Some(route) = plan_route(me, &w.plan, &rules) else { return };
+    // p's plain candidate (it is always in R: the original route's remainder reaches it)
+    let base = match out.iter().find(|c| c.1.plan.is_none() && c.1.mode == CandMode::Normal && c.0 == p) {
+        Some(c) => c.1.clone(),
+        None => {
+            let c = match s.and_then(|s| super::cands::cand_for_move(s, None, &p, CandMode::Normal, super::cands::CAND_SCALE)) {
+                Some(c) => c,
+                None => super::cands::move_cand(v, &p, CandMode::Normal, None, None, 0.0),
+            };
+            let mut c = c;
+            c.1.time_ms = l_lt - v.now;
+            out.push(c.clone());
+            c.1
+        }
+    };
+    let waits = make_waits(v, w.started_at, &route, &p, l_lt, &rules);
+    let horizon = waits.iter().map(|m| m.0.lt).max().unwrap_or(v.now).saturating_sub(v.now).max(1);
+    let fc = crate::switch::forecast_gross_cached(v, horizon);
+    fill_plain(v, out, &fc);
+    let moves = line_of(s, &p);
+    for (plan, kind) in waits {
+        let info = wait_info(v, &base, &moves, &plan, kind, &fc);
+        out.push((plan.mv, info));
+    }
+}
+
+/// The action of playing candidate `c` at `v.now`: its wait plan, or a lock at now + its time.
+pub fn action_of(v: &View, c: &(Move, CandInfo)) -> Action {
+    match &c.1.plan {
+        Some(p) => Action::Wait(p.clone()),
+        None => Action::Lock { mv: c.0, lt: v.now + c.1.time_ms.max(1), base_time_ms: c.0.time_ms },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

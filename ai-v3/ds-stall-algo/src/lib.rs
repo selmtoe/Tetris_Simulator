@@ -79,15 +79,62 @@ impl StallRules {
             gravity_frames,
         }
     }
-    /// Convert a 1-based frame number to an integer `at_ms` whose first elapsed frame is that frame.
-    fn frame_to_ms(&self, frame: u32) -> u32 {
-        let dt = self.frame_ms.max(0.001);
+    /// Convert a 1-based frame number to the legacy `Step::at_ms` representation.
+    /// For frame >= 2 this equals `tau_s(frame)`; frame 1 is the legacy 0 marker.
+    pub fn frame_to_ms(&self, frame: u32) -> u32 {
         if frame <= 1 {
             0
         } else {
-            (((frame - 1) as f64 * dt) + 1e-6).floor() as u32 + 1
+            tau_s(self, frame)
         }
     }
+    #[inline]
+    pub fn tau_s(&self, frame: u32) -> u32 { tau_s(self, frame) }
+    #[inline]
+    pub fn tau_e(&self, frame: u32) -> u32 { tau_e(self, frame) }
+    #[inline]
+    pub fn frame_at(&self, t_ms: u32) -> u32 { frame_at(self, t_ms) }
+}
+
+/// End time of 1-based frame `frame`: `floor(frame * dt + 1e-9)` (spawn time is 0 inside the crate).
+#[inline]
+pub fn tau_e(rules: &StallRules, frame: u32) -> u32 {
+    let dt = rules.frame_ms.max(0.001);
+    (frame as f64 * dt + 1e-9).floor() as u32
+}
+
+/// Start time of 1-based frame `frame`: `tau_e(frame - 1) + 1`, so `tau_s(1) = 1` and `tau_s(0) = 0`.
+#[inline]
+pub fn tau_s(rules: &StallRules, frame: u32) -> u32 {
+    if frame == 0 {
+        0
+    } else {
+        tau_e(rules, frame - 1) + 1
+    }
+}
+
+/// The frame `f` containing time `t`: `tau_s(f) <= t <= tau_e(f)`; `frame_at(0) = 0`.
+pub fn frame_at(rules: &StallRules, t_ms: u32) -> u32 {
+    if t_ms == 0 {
+        return 0;
+    }
+    let dt = rules.frame_ms.max(0.001);
+    // Start near the analytic answer, then correct so the result is exact by the definition.
+    let mut f = (((t_ms as f64) / dt - 1e-9).ceil() as i64).max(1) as u32;
+    while f > 1 && tau_s(rules, f) > t_ms {
+        f -= 1;
+    }
+    while tau_e(rules, f) < t_ms {
+        f += 1;
+    }
+    f
+}
+
+/// The frame that a `Step::at_ms` denotes. `at_ms = 0` is the legacy marker for frame 1;
+/// every positive time is mapped by `frame_at`.
+#[inline]
+pub fn step_frame(rules: &StallRules, at_ms: u32) -> u32 {
+    if at_ms == 0 { 1 } else { frame_at(rules, at_ms) }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,7 +169,7 @@ impl Action {
             Action::HARD => "HARD",
         }
     }
-    fn idx(self) -> u8 {
+    pub fn idx(self) -> u8 {
         match self {
             Action::L => 0,
             Action::R => 1,
@@ -133,7 +180,7 @@ impl Action {
             Action::HARD => 6,
         }
     }
-    fn from_idx(i: u8) -> Action {
+    pub fn from_idx(i: u8) -> Action {
         match i {
             0 => Action::L,
             1 => Action::R,
@@ -143,6 +190,23 @@ impl Action {
             5 => Action::HOLD,
             _ => Action::HARD,
         }
+    }
+    /// Parse the textual action names used by fixtures (`"L"`, `"SOFT1"`, ...).
+    pub fn from_str(s: &str) -> Option<Action> {
+        Some(match s {
+            "L" => Action::L,
+            "R" => Action::R,
+            "CW" => Action::CW,
+            "CCW" => Action::CCW,
+            "SOFT1" => Action::SOFT1,
+            "HOLD" => Action::HOLD,
+            "HARD" => Action::HARD,
+            _ => return None,
+        })
+    }
+    /// Parse a `u8` input index (0..=6, same as `idx`).
+    pub fn from_u8(i: u8) -> Option<Action> {
+        if i <= 6 { Some(Action::from_idx(i)) } else { None }
     }
 }
 
@@ -161,6 +225,46 @@ pub struct StallRoute {
     /// Minimum-time route for comparison.
     pub min_lock_at_ms: u32,
     pub min_steps: Vec<Step>,
+}
+
+/// Convert `Step`s to `(frame, input index)` pairs. `input index` is `Action::idx` (0..=6).
+pub fn steps_to_inputs(steps: &[Step], rules: &StallRules) -> Vec<(u32, u8)> {
+    steps.iter().map(|s| (step_frame(rules, s.at_ms), s.action.idx())).collect()
+}
+
+/// Convert `(frame, input index)` pairs to `Step`s. Frame 1 uses the legacy `at_ms = 0`.
+pub fn inputs_to_steps(inputs: &[(u32, u8)], rules: &StallRules) -> Result<Vec<Step>, String> {
+    let mut out = Vec::with_capacity(inputs.len());
+    for &(frame, input) in inputs {
+        let action = Action::from_u8(input).ok_or_else(|| format!("invalid input index {input}"))?;
+        if frame == 0 {
+            return Err("input frame must be >= 1".into());
+        }
+        out.push(Step { at_ms: rules.frame_to_ms(frame), action });
+    }
+    Ok(out)
+}
+
+/// Input plan equivalent to `route.steps`: `Vec<(frame, input index)>`.
+pub fn route_to_inputs(route: &StallRoute, rules: &StallRules) -> Vec<(u32, u8)> {
+    steps_to_inputs(&route.steps, rules)
+}
+
+/// Clone `route` and replace its steps with the plan `inputs`, setting `used_hold` to
+/// "the route has a HOLD step" (chapter 6).
+pub fn route_from_inputs(route: &StallRoute, inputs: &[(u32, u8)], rules: &StallRules) -> Result<StallRoute, String> {
+    let steps = inputs_to_steps(inputs, rules)?;
+    let mut r = route.clone();
+    r.used_hold = steps.iter().any(|s| s.action == Action::HOLD);
+    r.steps = steps;
+    Ok(r)
+}
+
+impl StallRoute {
+    pub fn to_inputs(&self, rules: &StallRules) -> Vec<(u32, u8)> { route_to_inputs(self, rules) }
+    pub fn from_inputs(&self, inputs: &[(u32, u8)], rules: &StallRules) -> Result<StallRoute, String> {
+        route_from_inputs(self, inputs, rules)
+    }
 }
 
 #[inline]
@@ -191,7 +295,7 @@ fn grounded_at(board: &Board, p: Piece, rot: u8, x: i32, y: i32) -> bool {
 }
 
 #[inline]
-fn place_key(pl: &Placement) -> u64 {
+pub fn place_key(pl: &Placement) -> u64 {
     // Same dedupe key as v3core::movegen: sorted final cells + piece + spin status.
     let mut cs = [0u64; 4];
     for (i, &(dx, dy)) in CELLS.get(pl.piece, pl.rot).iter().enumerate() {
@@ -318,7 +422,7 @@ pub fn simulate<R: RouteRef + ?Sized, RB: Borrow<StallRules>>(
     route: &R,
     rules: RB,
 ) -> Result<(Placement, u32), String> {
-    match sim_core(board, piece, hold, route, rules.borrow(), None)? {
+    match sim_core(board, piece, hold, None, route, rules.borrow(), None, None)? {
         SimEnd::Locked(pl, t) => Ok((pl, t)),
         SimEnd::At(_) => Err("internal: stopped without a stop frame".into()),
     }
@@ -351,18 +455,21 @@ pub(crate) fn sim_core<R: RouteRef + ?Sized>(
     board: &Board,
     piece: Piece,
     hold: Option<Piece>,
+    next: Option<Piece>,
     route: &R,
     rules: &StallRules,
+    mut collect: Option<&mut Vec<PieceNow>>,
     stop_frame: Option<u32>,
 ) -> Result<SimEnd, String> {
     let der = rules.derived();
     let dt = der.dt;
     let steps = route.steps();
-    // Convert steps to frames (first frame with elapsed >= at_ms), enforce input interval.
+    // Convert steps to frames (`frame_at`; at_ms = 0 is the legacy frame-1 marker),
+    // enforce input interval.
     let mut acts: Vec<(u32, Action)> = Vec::with_capacity(steps.len());
     let mut prev_frame = 0u32;
     for (i, s) in steps.iter().enumerate() {
-        let f = ((((s.at_ms as f64) / dt - 1e-9).ceil() as i64).max(1)) as u32;
+        let f = step_frame(rules, s.at_ms);
         if i > 0 {
             if f <= prev_frame || ((f - prev_frame) as f64 * dt + 1e-6 < rules.input_ms as f64) {
                 return Err(format!(
@@ -394,6 +501,17 @@ pub(crate) fn sim_core<R: RouteRef + ?Sized>(
     let mut used_hold = false;
     let mut ai = 0usize;
     let mut last_input: Option<u32> = None;
+    let initial = PieceNow {
+        frame: 0, piece: sim.p, x: sim.x, y: sim.y, rot: sim.rot, last: sim.last,
+        lock_timer: sim.lock_timer, resets: sim.resets, lowest: sim.lowest,
+        gravity_rem: sim.gravity_rem, last_input_frame: None, used_hold,
+    };
+    if let Some(v) = collect.as_deref_mut() {
+        v.push(initial.clone());
+    }
+    if stop_frame == Some(0) {
+        return Ok(SimEnd::At(initial));
+    }
     let max_frames = 200_000u32;
     for frame in 1..=max_frames {
         // actions due at this frame
@@ -452,7 +570,7 @@ pub(crate) fn sim_core<R: RouteRef + ?Sized>(
                     }
                     sim.y = gy;
                     let pl = sim.lock_placement();
-                    return Ok(SimEnd::Locked(pl, ((frame as f64) * dt).round() as u32));
+                    return Ok(SimEnd::Locked(pl, tau_e(rules, frame)));
                 }
                 Action::HOLD => {
                     if !can_hold {
@@ -461,8 +579,7 @@ pub(crate) fn sim_core<R: RouteRef + ?Sized>(
                     let alt = if let Some(h) = hold_piece {
                         h
                     } else {
-                        route
-                            .hold_target_piece()
+                        next.or_else(|| route.hold_target_piece())
                             .ok_or_else(|| "HOLD with empty hold needs the target piece".to_string())?
                     };
                     if alt == sim.p {
@@ -489,7 +606,7 @@ pub(crate) fn sim_core<R: RouteRef + ?Sized>(
             // Immediately grounded with exhausted reset budget: locks when the action finishes.
             let gnow = grounded_at(&board, sim.p, sim.rot, sim.x, sim.y);
             if gnow && sim.resets >= rules.max_resets {
-                return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                return Ok(SimEnd::Locked(sim.lock_placement(), tau_e(rules, frame)));
             }
         }
         if ai < acts.len() && acts[ai].0 < frame {
@@ -499,11 +616,11 @@ pub(crate) fn sim_core<R: RouteRef + ?Sized>(
         let gnd = grounded_at(&board, sim.p, sim.rot, sim.x, sim.y);
         if gnd {
             if sim.resets >= rules.max_resets {
-                return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                return Ok(SimEnd::Locked(sim.lock_placement(), tau_e(rules, frame)));
             }
             sim.lock_timer += dt;
             if sim.lock_timer >= rules.lock_ms as f64 - 1e-9 {
-                return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                return Ok(SimEnd::Locked(sim.lock_placement(), tau_e(rules, frame)));
             }
         } else {
             sim.lock_timer = 0.0;
@@ -520,7 +637,7 @@ pub(crate) fn sim_core<R: RouteRef + ?Sized>(
                     if grounded_at(&board, sim.p, sim.rot, sim.x, sim.y)
                         && sim.resets >= rules.max_resets
                     {
-                        return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                        return Ok(SimEnd::Locked(sim.lock_placement(), tau_e(rules, frame)));
                     }
                 }
             } else {
@@ -539,21 +656,43 @@ pub(crate) fn sim_core<R: RouteRef + ?Sized>(
                         if grounded_at(&board, sim.p, sim.rot, sim.x, sim.y)
                             && sim.resets >= rules.max_resets
                         {
-                            return Ok(SimEnd::Locked(sim.lock_placement(), ((frame as f64) * dt).round() as u32));
+                            return Ok(SimEnd::Locked(sim.lock_placement(), tau_e(rules, frame)));
                         }
                     }
                 }
             }
-        if stop_frame == Some(frame) {
-            return Ok(SimEnd::At(PieceNow {
+        if collect.is_some() || stop_frame == Some(frame) {
+            let pn = PieceNow {
                 frame, piece: sim.p, x: sim.x, y: sim.y, rot: sim.rot, last: sim.last, lock_timer: sim.lock_timer,
                 resets: sim.resets, lowest: sim.lowest, gravity_rem: sim.gravity_rem, last_input_frame: last_input,
                 used_hold,
-            }));
+            };
+            if let Some(v) = collect.as_deref_mut() {
+                v.push(pn.clone());
+            }
+            if stop_frame == Some(frame) {
+                return Ok(SimEnd::At(pn));
+            }
         }
     }
     let _ = used_hold;
     Err("route did not lock within frame limit".into())
+}
+
+/// Replay `route` and collect the state right after every alive frame (`states[0]` is frame 0).
+/// States at/after the lock frame are absent.  Used by `wake::lock_by` to get `state_at(f)` for
+/// many frames from one replay instead of replaying from spawn once per frame.
+pub(crate) fn sim_states<R: RouteRef + ?Sized>(
+    board: &Board,
+    piece: Piece,
+    hold: Option<Piece>,
+    next: Option<Piece>,
+    route: &R,
+    rules: &StallRules,
+) -> Result<Vec<PieceNow>, String> {
+    let mut out: Vec<PieceNow> = Vec::new();
+    sim_core(board, piece, hold, next, route, rules, Some(&mut out), None)?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1893,24 +2032,20 @@ pub fn stall_routes<RB: Borrow<StallRules>>(
         for (k, (pl, rec)) in max_by_key.into_iter() {
             let acts = trace_actions(&mx, rec.state, rec.tail_start, rec.tail_len);
             let steps = to_steps(rules, &acts);
-            let max_lock = rec.frame as f64 * der.dt;
+            let max_lock = tau_e(rules, rec.frame);
             let (min_lock, min_acts) = match mn
                 .get(&place_exact_key(&pl))
                 .or_else(|| mn.values().find(|(mpl, _, _)| place_key(mpl) == k))
             {
-                Some((_, f, a)) => (*f as f64 * der.dt, a.clone()),
-                None => (f64::INFINITY, Vec::new()),
+                Some((_, f, a)) => (tau_e(rules, *f), a.clone()),
+                None => (0, Vec::new()),
             };
             out.push(StallRoute {
                 placement: pl,
                 used_hold: false,
-                lock_at_ms: max_lock.round() as u32,
+                lock_at_ms: max_lock,
                 steps,
-                min_lock_at_ms: if min_lock.is_finite() {
-                    min_lock.round() as u32
-                } else {
-                    0
-                },
+                min_lock_at_ms: min_lock,
                 min_steps: to_steps(rules, &min_acts),
             });
         }
@@ -1950,7 +2085,7 @@ pub fn stall_routes<RB: Borrow<StallRules>>(
                             acts.push((h_frame + f - 1, a));
                         }
                         let steps = to_steps(rules, &acts);
-                        let max_lock = abs_lock_frame as f64 * der.dt;
+                        let max_lock = tau_e(rules, abs_lock_frame);
                         let min_info = alt_min
                             .get(&place_exact_key(&pl))
                             .or_else(|| alt_min.values().find(|(mpl, _, _)| place_key(mpl) == k))
@@ -1958,22 +2093,18 @@ pub fn stall_routes<RB: Borrow<StallRules>>(
                             // HOLD as the first input at frame 1, alt relative frames unchanged
                             let mut all = vec![(1u32, Action::HOLD)];
                             all.extend(a.iter().copied());
-                            (*f as f64 * der.dt, all)
+                            (tau_e(rules, *f), all)
                         });
                         let (min_lock, min_acts) = match min_info {
                             Some((f, a)) => (f, a),
-                            None => (f64::INFINITY, Vec::new()),
+                            None => (0, Vec::new()),
                         };
                         out.push(StallRoute {
                             placement: pl,
                             used_hold: true,
-                            lock_at_ms: max_lock.round() as u32,
+                            lock_at_ms: max_lock,
                             steps,
-                            min_lock_at_ms: if min_lock.is_finite() {
-                                min_lock.round() as u32
-                            } else {
-                                0
-                            },
+                            min_lock_at_ms: min_lock,
                             min_steps: to_steps(rules, &min_acts),
                         });
                     }

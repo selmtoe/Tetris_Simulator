@@ -6,7 +6,6 @@
 //! as it falls due. Order is deterministic: value descending, ties by the move's placement key.
 //! Mode candidates (start stacking / fire / abort) are added by the switch (they come from the other searches).
 use v3core::ccsearch::{advance_board, root_from_view, CancelPlan, CcSearch, StackPlan};
-use stall_algo::StallRules;
 use v3core::board::Board;
 use v3core::encode::{CandInfo, CandMode, WaitKind};
 use v3core::game::{Incoming, PlayerState, View};
@@ -120,45 +119,7 @@ pub fn search_cands(s: &CcSearch, cp: Option<&CancelPlan>, k: usize, scale: f32,
 pub fn normal_cands(v: &View, elapsed_slots: u8, s: &CcSearch, cp: Option<&CancelPlan>, k: usize, scale: f32) -> Vec<(Move, CandInfo)> {
     let owned = if cp.is_none() { Some(crate::switch::build_cancel_plan_at(v, elapsed_slots)) } else { None };
     let mut out = search_cands(s, cp.or(owned.as_ref()), k, scale, CandMode::Normal, true);
-    add_wait_cands(v, s, k, &mut out);
     out
-}
-
-/// P6-3: waiting variants of the top `k` Normal candidates, appended after the plain ones: the same placement
-/// locked as late as the lock-down rules allow (`WaitKind::Max`) and locked just before the next incoming garbage
-/// packet confirms (`WaitKind::BeforeConfirm`). `after`/`rose` replay the same best line with the known
-/// pending/incoming garbage confirming during the delayed locks; `opp_wait_attack` is the opponent's forecast gross
-/// attack locking in the extra waited window (plain lock, wait lock].
-fn add_wait_cands(v: &View, s: &CcSearch, k: usize, out: &mut Vec<(Move, CandInfo)>) {
-    let me = v.me;
-    let top_n = k.min(out.len());
-    if top_n == 0 { return; }
-    let rules = StallRules::default();
-    // one stall-route search per position covers every top candidate's placement
-    let routes = stall_algo::stall_routes(&me.board, me.current, me.hold, me.queue.first().copied(), &rules);
-    let mut found: Vec<(usize, crate::wait::WaitOption)> = Vec::new();
-    for j in 0..top_n {
-        let base_mv = out[j].0;
-        for o in crate::wait::wait_options(me, &base_mv, &routes, &rules) { found.push((j, o)); }
-    }
-    if found.is_empty() { return; }
-    let max_abs = found.iter().map(|(_, o)| me.ready_at.saturating_add(o.mv.time_ms)).max().unwrap_or(me.ready_at);
-    let horizon = max_abs.saturating_sub(v.now);
-    let fc = crate::switch::forecast_gross_cached(v, horizon);
-    for (j, o) in found {
-        let base_mv = out[j].0;
-        let base = out[j].1.clone();
-        let moves = s.pv_line_moves(&base_mv).unwrap_or_else(|| vec![base_mv]);
-        let (after, _placed, rose, dies) = replay_line_waited(me, &moves, me.ready_at + o.mv.time_ms);
-        let alive = !dies;
-        let lo = me.ready_at.saturating_add(base_mv.time_ms);
-        let hi = me.ready_at.saturating_add(o.mv.time_ms);
-        let opp_atk: f32 = fc.iter().filter(|&&(t, _)| t > lo && t <= hi).map(|&(_, l)| l as f32).sum();
-        let info = CandInfo { mode: CandMode::Normal, hold: o.mv.hold, time_ms: o.mv.time_ms, lines: base.lines, attack: base.attack,
-                              after, line_len: base.line_len, rose, dies: !alive, search_value: base.search_value,
-                              wait: o.kind, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: opp_atk, plan: None };
-        out.push((o.mv, info));
-    }
 }
 
 /// Candidate info for one root move of a finished search (None when the move is not a live root edge).
@@ -340,54 +301,6 @@ mod tests {
 
     /// Waiting candidates for the top Normal moves: both variants replay to the same placement at their stated
     /// time, never lock earlier than the plain move, and account for the known incoming garbage in `after`/`rose`.
-    #[test]
-    fn wait_candidates_replay_and_account_for_garbage() {
-        let rules = StallRules::default();
-        let mut me = PlayerState::new(5, 5);
-        me.current = Piece::O;
-        me.ready_at = 0;
-        me.incoming.push(Incoming { lines: 1, confirm_at: 1000 });
-        let op = PlayerState::new(6, 5);
-        let v = View { me: &me, opp: &op, now: 0 };
-        let mut s = CcSearch::new(v3core::ccsearch::root_from_view(&v), StdW::default(), 3);
-        for _ in 0..3000 { s.think_once(); }
-        let cands = normal_cands(&v, 0, &s, None, 8, 600.0);
-        let routes = stall_algo::stall_routes(&me.board, me.current, me.hold, me.queue.first().copied(), &rules);
-        let mut max_seen = 0;
-        let mut before_seen = 0;
-        for (mv, info) in &cands {
-            if info.wait == WaitKind::None { continue; }
-            let base = cands.iter().find(|(bm, bi)| bi.wait == WaitKind::None && key(bm) == key(mv)).expect("plain base");
-            assert!(info.time_ms >= base.1.time_ms, "wait {} < plain {}", info.time_ms, base.1.time_ms);
-
-            assert!(info.opp_wait_attack >= 0.0);
-            let base_mv = base.0;
-            let opts = crate::wait::wait_options(&me, &base_mv, &routes, &rules);
-            let o = opts.iter().find(|o| o.kind == info.wait && o.mv.time_ms == info.time_ms).expect("wait option");
-            let (pl, t) = stall_algo::simulate(&me.board, me.current,
-                if mv.hold { me.hold.or(me.queue.first().copied()) } else { None }, &o.route, &rules).unwrap();
-            assert_eq!(key(&Move { pl, ..*mv }), key(mv), "route placement differs");
-            assert!(t.abs_diff(info.time_ms) <= 1, "route lock {t} vs candidate {}", info.time_ms);
-            if info.wait == WaitKind::BeforeConfirm {
-                assert!(me.ready_at + info.time_ms < 1000, "before-garbage lock {} not before confirm", info.time_ms);
-                before_seen += 1;
-            }
-            if info.wait == WaitKind::Max { max_seen += 1; }
-        }
-        assert!(max_seen > 0 && before_seen > 0, "max {max_seen}, before {before_seen}");
-        // single-move replay: Max locks after the packet confirms (1 solid row rises), BeforeGarbage before it
-        let base_mv = cands.iter().find(|(_, ci)| ci.wait == WaitKind::None).unwrap().0;
-        let tmax = cands.iter().filter(|(_, ci)| ci.wait == WaitKind::Max).map(|(_, ci)| ci.time_ms).max().unwrap();
-        let (bmax, _, rose_max, dies_max) = replay_line_waited(&me, &[base_mv], me.ready_at + tmax); let alive = !dies_max;
-        assert_eq!(rose_max, 1);
-        assert!(alive);
-        assert_eq!(bmax.rows[0], v3core::board::FULL);
-        let tbefore = cands.iter().filter(|(_, ci)| ci.wait == WaitKind::BeforeConfirm).map(|(_, ci)| ci.time_ms).min().unwrap();
-        let (bb, _, rose_before, _) = replay_line_waited(&me, &[base_mv], me.ready_at + tbefore);
-        assert_eq!(rose_before, 0);
-        assert!(bb.rows.iter().all(|&r| r != v3core::board::FULL));
-    }
-
     #[test]
     fn equalise_lines_to_visible_queue() {
         let _g = crate::cfg_lock();
