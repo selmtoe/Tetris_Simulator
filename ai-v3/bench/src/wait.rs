@@ -228,7 +228,7 @@ mod tests {
                             assert!(o.mv.time_ms >= m.time_ms);
                             before_seen += 1;
                         }
-                        WaitKind::None => panic!("plain kind in wait_options"),
+                        _ => panic!("unexpected kind in wait_options"),
                     }
                 }
             }

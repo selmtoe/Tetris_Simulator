@@ -19,28 +19,39 @@ pub const CAND_SCALE: f32 = 600.0;
 
 fn key(m: &Move) -> (u8, u8, i8, i8, u8, bool) { (m.pl.piece as u8, m.pl.rot, m.pl.x, m.pl.y, m.pl.spin as u8, m.hold) }
 
-/// Replay a candidate line with absolute times: the first move locks at `me.ready_at + first_lock_ms`, later moves
-/// at their own `time_ms` after the previous lock/clear delay. Known pending/incoming garbage confirms at each lock
-/// (and after a clearing lock's clear delay, before the next piece), the move's attack cancels pending first then
-/// unconfirmed incoming (earliest confirm first), and the rows that would rise are deferred to the end (solid rows,
-/// like `pv_line` without `cx_rise`) so the moves of the search line still fit. Returns (after board, rows risen,
-/// alive).
-fn replay_line_waited(me: &PlayerState, moves: &[Move], first_lock_ms: u32) -> (Board, u8, bool) {
+/// Replay a candidate line with absolute times (WAIT-THEORY 9): the first move locks at absolute time `lt`, later
+/// moves at their own `time_ms` after the previous lock (+ clear delay). Known pending/incoming garbage confirms at
+/// each lock (and at the end of a clearing lock's delay), the move's attack cancels pending first, then unconfirmed
+/// incoming (earliest confirm first). Confirmed garbage rises right after its lock (after the clear delay if it
+/// cleared) as rows with one open column (the top garbage row's hole, else column 0; full rows would be cleared
+/// by the next `place`), and the later moves of the line are placed that many rows higher. The replay stops at the
+/// first later move that no longer fits or locks out. Returns (board, moves placed, rows risen, dies), where dies =
+/// the first move locks out or its rise tops out.
+pub(crate) fn replay_line_waited(me: &PlayerState, moves: &[Move], lt: u32) -> (Board, u8, u8, bool) {
     let rules = v3core::rules::rules();
     let mut board = me.board;
     let (mut b2b, mut ren) = (me.b2b, me.ren);
     let mut pending = me.pending;
     let mut incoming: Vec<Incoming> = me.incoming.iter().copied().filter(|g| g.lines > 0).collect();
     incoming.sort_by_key(|g| g.confirm_at);
+    let hole = {
+        let top = (0..40).rev().find(|&y| (me.gmask >> y) & 1 == 1);
+        top.and_then(|y| (0..10).find(|&x| (me.board.rows[y] >> x) & 1 == 0)).unwrap_or(0) as u8
+    };
     let mut ready = me.ready_at;
-    let mut late = 0u32;
+    let (mut shift, mut rose_total, mut placed) = (0i32, 0u32, 0u8);
     for (i, mv) in moves.iter().enumerate() {
-        let t_lock = ready.saturating_add(if i == 0 { first_lock_ms } else { mv.time_ms });
+        let t_lock = if i == 0 { lt } else { ready.saturating_add(mv.time_ms) };
+        let y = mv.pl.y as i32 + shift;
+        let pl = v3core::board::Placement { y: y as i8, ..mv.pl };
+        if i > 0 && (!board.fits(pl.piece, pl.rot, pl.x as i32, y) || v3core::rules::lock_out(&pl)) { break; }
+        if i == 0 && v3core::rules::lock_out(&pl) { return (board, 0, 0, true); }
         let mut add = 0u32;
         incoming.retain(|g| if g.confirm_at <= t_lock { add += g.lines; false } else { true });
         pending = pending.saturating_add(add);
-        let lines = board.place(mv.pl.piece, mv.pl.rot, mv.pl.x as i32, mv.pl.y as i32);
-        let info = v3core::rules::score_lock(lines, mv.pl.spin, &board, &mut b2b, &mut ren);
+        let lines = board.place(pl.piece, pl.rot, pl.x as i32, y);
+        placed += 1;
+        let info = v3core::rules::score_lock(lines, pl.spin, &board, &mut b2b, &mut ren);
         let mut a = info.attack;
         let c = a.min(pending); pending -= c; a -= c;
         if a > 0 {
@@ -48,17 +59,20 @@ fn replay_line_waited(me: &PlayerState, moves: &[Move], first_lock_ms: u32) -> (
             incoming.retain(|g| g.lines > 0);
         }
         let t_rise = t_lock.saturating_add(if lines > 0 { rules.line_clear_ms } else { 0 });
-        if t_rise > t_lock {
+        if lines > 0 {
             let mut add2 = 0u32;
             incoming.retain(|g| if g.confirm_at <= t_rise { add2 += g.lines; false } else { true });
             pending = pending.saturating_add(add2);
         }
-        late = late.saturating_add(pending);
-        pending = 0;
+        if pending > 0 {
+            let n = pending.min(40) as usize;
+            let alive = board.rise(&vec![hole; n]);
+            rose_total += pending; shift += n as i32; pending = 0;
+            if !alive { return (board, placed, rose_total.min(255) as u8, i == 0); }
+        }
         ready = t_rise;
     }
-    let alive = board.shift_up_solid(late as usize);
-    (board, late.min(255) as u8, alive)
+    (board, placed, rose_total.min(255) as u8, false)
 }
 
 fn info_from_parts(s: &CcSearch, cp: Option<&CancelPlan>, mv: &Move, val: i32, atk: i32, after1: &v3core::board::Board, mode: CandMode, scale: f32) -> (Move, CandInfo) {
@@ -72,7 +86,7 @@ fn info_from_parts(s: &CcSearch, cp: Option<&CancelPlan>, mv: &Move, val: i32, a
     let lines = { let mut b = s.root().board; b.place(mv.pl.piece, mv.pl.rot, mv.pl.x as i32, mv.pl.y as i32) as u8 };
     (*mv, CandInfo { mode, hold: mv.hold, time_ms: mv.time_ms, lines, attack: atk.max(0) as u32,
                      after, line_len, rose, dies: !alive, search_value: val as f32 / scale,
-                     wait: WaitKind::None, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: 0.0 })
+                     wait: WaitKind::None, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: 0.0, plan: None })
 }
 
 /// Root candidates of any search (Normal or Stack with its StackPlan), best value first, ties by the
@@ -135,13 +149,14 @@ fn add_wait_cands(v: &View, s: &CcSearch, k: usize, out: &mut Vec<(Move, CandInf
         let base_mv = out[j].0;
         let base = out[j].1.clone();
         let moves = s.pv_line_moves(&base_mv).unwrap_or_else(|| vec![base_mv]);
-        let (after, rose, alive) = replay_line_waited(me, &moves, o.mv.time_ms);
+        let (after, _placed, rose, dies) = replay_line_waited(me, &moves, me.ready_at + o.mv.time_ms);
+        let alive = !dies;
         let lo = me.ready_at.saturating_add(base_mv.time_ms);
         let hi = me.ready_at.saturating_add(o.mv.time_ms);
         let opp_atk: f32 = fc.iter().filter(|&&(t, _)| t > lo && t <= hi).map(|&(_, l)| l as f32).sum();
         let info = CandInfo { mode: CandMode::Normal, hold: o.mv.hold, time_ms: o.mv.time_ms, lines: base.lines, attack: base.attack,
                               after, line_len: base.line_len, rose, dies: !alive, search_value: base.search_value,
-                              wait: o.kind, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: opp_atk };
+                              wait: o.kind, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: opp_atk, plan: None };
         out.push((o.mv, info));
     }
 }
@@ -160,7 +175,7 @@ pub fn move_cand(v: &View, mv: &Move, mode: CandMode, plan: Option<&StackPlan>, 
     let (lines, atk, after, rose, alive) = advance_board(&root, mv, plan, cp);
     (*mv, CandInfo { mode, hold: mv.hold, time_ms: mv.time_ms, lines: lines.min(4) as u8, attack: atk.max(0) as u32,
                      after, line_len: 1, rose, dies: !alive, search_value,
-                     wait: WaitKind::None, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: 0.0 })
+                     wait: WaitKind::None, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: 0.0, plan: None })
 }
 
 #[cfg(test)]
@@ -363,12 +378,12 @@ mod tests {
         // single-move replay: Max locks after the packet confirms (1 solid row rises), BeforeGarbage before it
         let base_mv = cands.iter().find(|(_, ci)| ci.wait == WaitKind::None).unwrap().0;
         let tmax = cands.iter().filter(|(_, ci)| ci.wait == WaitKind::Max).map(|(_, ci)| ci.time_ms).max().unwrap();
-        let (bmax, rose_max, alive) = replay_line_waited(&me, &[base_mv], tmax);
+        let (bmax, _, rose_max, dies_max) = replay_line_waited(&me, &[base_mv], me.ready_at + tmax); let alive = !dies_max;
         assert_eq!(rose_max, 1);
         assert!(alive);
         assert_eq!(bmax.rows[0], v3core::board::FULL);
         let tbefore = cands.iter().filter(|(_, ci)| ci.wait == WaitKind::BeforeConfirm).map(|(_, ci)| ci.time_ms).min().unwrap();
-        let (bb, rose_before, _) = replay_line_waited(&me, &[base_mv], tbefore);
+        let (bb, _, rose_before, _) = replay_line_waited(&me, &[base_mv], me.ready_at + tbefore);
         assert_eq!(rose_before, 0);
         assert!(bb.rows.iter().all(|&r| r != v3core::board::FULL));
     }

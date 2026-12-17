@@ -113,6 +113,8 @@ pub struct CandInfo {
     /// woken; 0 for a plain move); own garbage lines confirming by the lock (lock + clear delay if it clears; plain
     /// moves too); the opponent's forecast gross attack (lines) locking in (now, lock]
     pub wait: WaitKind, pub tb_ms: u32, pub confirm_by_lock: u32, pub opp_wait_attack: f32,
+    /// what playing this candidate does when it is a wait (not encoded): the plan given to `match_run`
+    pub plan: Option<crate::game::WaitPlan>,
 }
 
 pub const CAND: usize = CAND_MODES + 1 /* hold */ + 1 /* time */ + 5 /* lines one-hot */ + 1 /* attack */
@@ -286,7 +288,7 @@ mod tests {
         encode_state(&me, &opp, 1000, &Tools::default(), &mut w);
         assert_eq!(v, w);
         let c = CandInfo { mode: CandMode::Fire, hold: true, time_ms: 300, lines: 1, attack: 2, after: me.board, line_len: 6, rose: 0, dies: false, search_value: 0.5,
-                           wait: WaitKind::Max, tb_ms: 1200, confirm_by_lock: 0, opp_wait_attack: 3.0 };
+                           wait: WaitKind::Max, tb_ms: 1200, confirm_by_lock: 0, opp_wait_attack: 3.0, plan: None };
         let mut cv = Vec::new();
         encode_cand(&c, &mut cv);
         assert_eq!(cv.len(), CAND);

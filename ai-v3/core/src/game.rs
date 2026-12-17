@@ -23,6 +23,8 @@ impl Rng {
 pub mod save;
 #[cfg(test)]
 mod wait_tests;
+#[cfg(test)]
+mod boundary_tests;
 
 /// 7-bag piece stream.
 #[derive(Clone)]

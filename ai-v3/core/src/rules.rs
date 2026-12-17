@@ -60,9 +60,21 @@ impl Rules {
                 let mut a = [0u32; 5]; for i in 0..5 { a[i] = int(v[i])?; } Ok(a)
             };
             match k.as_str() {
-                "line_clear_ms" => r.line_clear_ms = int(one(&v)?)?,
-                "garbage_grace_ms" => r.garbage_grace_ms = int(one(&v)?)?,
-                "input_ms" => r.input_ms = int(one(&v)?)?,
+                "line_clear_ms" => {
+                    let x = int(one(&v)?)?;
+                    if x == 0 { return Err("line_clear_ms: must be > 0".into()); }
+                    r.line_clear_ms = x;
+                }
+                "garbage_grace_ms" => {
+                    let x = int(one(&v)?)?;
+                    if x == 0 { return Err("garbage_grace_ms: must be > 0".into()); }
+                    r.garbage_grace_ms = x;
+                }
+                "input_ms" => {
+                    let x = int(one(&v)?)?;
+                    if x == 0 { return Err("input_ms: must be > 0".into()); }
+                    r.input_ms = x;
+                }
                 "soft_row_ms" => r.soft_row_ms = int(one(&v)?)?,
                 "hole_change" => { let x = one(&v)?; if !(0.0..=1.0).contains(&x) { return Err(format!("hole_change: {x} not in 0..1")); } r.hole_change = x }
                 "ren_bonus" => { if v.is_empty() { return Err("ren_bonus: empty".into()); } r.ren_bonus = v.iter().map(|&x| int(x)).collect::<Result<_, _>>()? }
@@ -131,6 +143,9 @@ pub fn rules_in_use() -> bool { RULES.get().is_some() }
 
 /// Fix the rule set before first use. Panics if a different rule set is already in use.
 pub fn set_rules(r: Rules) {
+    if r.line_clear_ms == 0 { panic!("set_rules: line_clear_ms must be > 0"); }
+    if r.garbage_grace_ms == 0 { panic!("set_rules: garbage_grace_ms must be > 0"); }
+    if r.input_ms == 0 { panic!("set_rules: input_ms must be > 0"); }
     if let Err(r) = RULES.set(r) { assert!(rules() == &r, "rules already in use; one rule set per process"); }
 }
 
@@ -185,6 +200,38 @@ mod tests {
         assert!(Rules::from_json(r#"{"input_ms": -1}"#).is_err());
         assert!(Rules::from_json(r#"{"attack_plain": [1,2]}"#).is_err());
     }
+    #[test]
+    fn rejects_zero_timing_rules_in_json() {
+        for (key, json) in [
+            ("line_clear_ms", r#"{"line_clear_ms": 0}"#),
+            ("garbage_grace_ms", r#"{"garbage_grace_ms": 0}"#),
+            ("input_ms", r#"{"input_ms": 0}"#),
+        ] {
+            let e = Rules::from_json(json).expect_err("zero must be rejected");
+            assert!(e.contains(key) && e.contains("> 0"), "{key}: unexpected error {e:?}");
+            // positive values are still accepted
+            let ok = json.replace(": 0", ": 1");
+            assert!(Rules::from_json(&ok).is_ok(), "{key}: {ok}");
+        }
+    }
+
+    #[test]
+    fn set_rules_rejects_zero_timing_rules() {
+        let check = |key: &str, f: fn(&mut Rules)| {
+            let mut r = Rules::default();
+            f(&mut r);
+            let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| set_rules(r)))
+                .expect_err("set_rules with a zero timing rule must panic");
+            let s = if let Some(s) = msg.downcast_ref::<&str>() { (*s).to_string() }
+                    else if let Some(s) = msg.downcast_ref::<String>() { s.clone() }
+                    else { String::new() };
+            assert!(s.contains(key) && s.contains("> 0"), "{key}: unexpected panic message {s:?}");
+        };
+        check("line_clear_ms", |r| r.line_clear_ms = 0);
+        check("garbage_grace_ms", |r| r.garbage_grace_ms = 0);
+        check("input_ms", |r| r.input_ms = 0);
+    }
+
     #[test]
     fn ren_and_b2b() {
         let b = Board::from_strings(&["#........."]);

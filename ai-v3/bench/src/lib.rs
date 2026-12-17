@@ -71,6 +71,7 @@ pub mod forecast;
 pub mod pc;
 pub mod pool;
 pub mod wait;
+pub mod waitcand;
 
 /// Test setup shared by the cancel-plan tests: inline tuned theta (no file system / cwd needed) and the
 /// default forecast off (garbage schedule = our pending + incoming).
@@ -743,6 +744,11 @@ pub mod switch {
         pub surv_left: i32, pub quiet: bool, pub surv_off: bool,
         /// replaces the rule answers at the mode decisions (None = the rules; see `ModeChooser`)
         pub chooser: Option<Box<dyn ModeChooser>>,
+        /// WAIT-THEORY 8: at a wake, the reachable set R (`movegen::place_key`, hold) the candidate searches are
+        /// restricted to (None at a normal turn)
+        pub wake_allow: Option<Vec<(u64, bool)>>,
+        /// the wait plan of the candidate the chooser just picked (taken by `choose_action`)
+        pub picked_wait: Option<v3core::game::WaitPlan>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -784,7 +790,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()) }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, picked_wait: None }
         }
         /// V3_SURV opponent timeline: the opponent is played on from its real board, hold and preview (unknown pieces
         /// from its 7-bag, V3_SURV_SAMPLES continuations, V3_SURV_NODES per move with the opponent-forecast weights) at
@@ -1306,9 +1312,12 @@ pub mod switch {
             }
             cc.reuse = true; // retain the finished tree for the candidate list (does not change the search)
             let cp_info = cc.cancel.clone();
-            let bg = self.bg_next.clone();
+            // at a wake (WAIT-THEORY 8) the search is fresh and its root restricted to R (no reused / background tree)
+            if self.wake_allow.is_some() { cc.keep = None; }
+            let bg = if self.wake_allow.is_some() { None } else { self.bg_next.clone() };
             let (m_prod, tree) = {
-                let (spec, hit) = cc.spec_begin_with_bg(v, bg);
+                let (mut spec, hit) = cc.spec_begin_with_bg(v, bg);
+                if let Some(a) = &self.wake_allow { spec.s.root_allow = Some(a.clone()); }
                 let m = if hit { cc.spec_finish_now(v, spec) } else { cc.spec_finish(v, spec) };
                 (m, cc.keep.take().map(|b| b.0))
             };
@@ -1349,7 +1358,7 @@ pub mod switch {
             w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
             w.st_h0 = h0; w.st_hc = hc; w.st_g0 = g0;
             let next_seed = self.stack.seed.wrapping_add(1);
-            if let Some(bg) = self.bg_stack.as_ref() {
+            if let Some(bg) = self.bg_stack.as_ref().filter(|_| self.wake_allow.is_none()) {
                 let shape_ok = bg.well == well && bg.w.st_h0 == h0 && bg.w.st_hc == hc && bg.w.st_g0 == g0;
                 let plan_ok = matches!(&plan, Some(p) if plan_compatible(&bg.plan, p)) && self.stack.mlp.is_none();
                 if shape_ok && plan_ok {
@@ -1363,6 +1372,7 @@ pub mod switch {
             }
             let mut s = CcSearch::new_with_cap(v3core::ccsearch::root_from_view(v), w, next_seed, self.stack.nodes.min(1 << 17));
             s.plan = plan.clone();
+            s.root_allow = self.wake_allow.clone();
             if let Some(m) = &self.stack.mlp {
                 let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
                 s.nn = Some(v3core::ccsearch::NnCtx { mlp: m.clone(), scale: self.stack.nn_scale, opp, root_pending: me.pending });
@@ -1971,11 +1981,11 @@ pub mod switch {
                 let pick = {
                     let cands = self.candidates(v);
                     match self.chooser.as_mut().and_then(|c| c.choose_candidate(v, self.n, &cands, 0)) {
-                        Some(i) => cands.get(i).map(|c| (c.0, c.1.mode)),
+                        Some(i) => cands.get(i).map(|c| (c.0, c.1.mode, c.1.plan.clone())),
                         None => None,
                     }
                 };
-                if let Some((mv, cmode)) = pick { return self.apply_candidate(v, mv, cmode); }
+                if let Some((mv, cmode, plan)) = pick { self.picked_wait = plan; return self.apply_candidate(v, mv, cmode); }
             }
             let me = v.me;
             // trigger (V3_TRIG = max well floor): start stacking at a low, quiet moment instead of a fixed decision
@@ -2480,7 +2490,7 @@ pub mod switch {
         };
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, picked_wait: None }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
