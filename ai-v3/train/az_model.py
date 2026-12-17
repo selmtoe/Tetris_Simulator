@@ -39,8 +39,11 @@ class AzNet(nn.Module):
     """Dueling state-value / candidate-advantage network (weight format version 3)."""
 
     def __init__(self, L, c1=24, c2=24, hs=128, hc=64, hj=64, naux=3,
-                 variant="conv2d", channels=(16, 24, 16), strides=(2, 1, 1), pool=(4, 5)):
+                 variant="conv2d", channels=(16, 24, 16), strides=(2, 1, 1), pool=(4, 5), dropout=0.0):
         super().__init__()
+        # training-only dropout after the state / candidate / joint hidden layers (Neon check 2b); inference and the
+        # exported .az are unaffected
+        self.dropout = float(dropout)
         if variant not in ("conv1d", "conv2d"):
             raise ValueError(f"unknown variant {variant!r}")
         self.L = L
@@ -146,6 +149,8 @@ class AzNet(nn.Module):
             return hs, v_wdl, v_aux
         inp = self._state_input(st)
         hs = F.relu(self.state(inp))
+        if self.dropout > 0.0:
+            hs = F.dropout(hs, p=self.dropout, training=self.training)
         v_wdl = self.v_wdl(hs)
         v_aux = self.v_aux(hs)
         return hs, v_wdl, v_aux
@@ -163,7 +168,11 @@ class AzNet(nn.Module):
         a = self.cand_pre
         t = self.trunk(ca[:, a:a + P], ca[:, a + P:a + P + C])
         h = F.relu(self.cand(torch.cat([t, ca[:, :a], ca[:, L["CAND"] - self.cand_post:]], 1)))
+        if self.dropout > 0.0:
+            h = F.dropout(h, p=self.dropout, training=self.training)
         j = F.relu(self.joint(torch.cat([hs_rep, h], 1)))
+        if self.dropout > 0.0:
+            j = F.dropout(j, p=self.dropout, training=self.training)
         v = v_wdl_rep.detach() if detach_v else v_wdl_rep
         q_wdl = v + self.dq_wdl(j)
         pol = self.pol(j).squeeze(-1)

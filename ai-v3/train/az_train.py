@@ -452,6 +452,7 @@ def build_parser():
     ap.add_argument("--hs", type=int, default=128)
     ap.add_argument("--hc", type=int, default=64)
     ap.add_argument("--hj", type=int, default=64)
+    ap.add_argument("--dropout", type=float, default=0.0, help="training-only dropout on hidden layers")
     ap.add_argument("--val-mod", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--layout", default=os.path.join(ROOT, "models", "az", "layout.json"))
@@ -521,7 +522,7 @@ def main(argv=None):
         strides = _parse_int_tuple(args.strides)
         pool = _parse_int_tuple(args.pool)
         net = AzNet(L, c1=args.c1, c2=args.c2, hs=args.hs, hc=args.hc, hj=args.hj, naux=naux,
-                    variant=args.variant, channels=channels, strides=strides, pool=pool)
+                    variant=args.variant, channels=channels, strides=strides, pool=pool, dropout=args.dropout)
         net.to(device)
         n_params = int(sum(p.numel() for p in net.parameters()))
         print(f"model variant {args.variant} channels {channels} strides {strides} pool {pool} "
