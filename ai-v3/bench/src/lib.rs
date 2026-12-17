@@ -206,6 +206,22 @@ pub mod switch {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum Mode { Normal, Stack, Ren, Done }
 
+    /// Candidate scope of a chooser (`V3_VNET_SCOPE`): `All` = every mode's candidate list (legacy),
+    /// `Mode` = only Normal/Stack decisions and only the minimal mode-relevant candidates,
+    /// `Normal` = only Normal/Done decisions (no stack candidates).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CandScope { All, Mode, Normal }
+    impl CandScope {
+        pub fn parse(s: &str) -> Result<CandScope, String> {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "" | "all" => Ok(CandScope::All),
+                "mode" => Ok(CandScope::Mode),
+                "normal" => Ok(CandScope::Normal),
+                other => Err(format!("V3_VNET_SCOPE: expected all|mode|normal, got {other:?}")),
+            }
+        }
+    }
+
     /// Where the switch asks its mode chooser (AZ-PREP-TASKS P2-1/P2-2).
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum ModeAt {
@@ -235,6 +251,10 @@ pub mod switch {
         /// only needs the candidate path at one decision (e.g. a one-shot training fork) can return true for that
         /// `n` only, keeping the production rule path everywhere else.
         fn wants_candidates_at(&self, _n: u32) -> bool { self.wants_candidates() }
+        /// Candidate scope of this chooser (default `All`: every mode and full candidate lists).
+        fn candidate_scope(&self) -> CandScope { CandScope::All }
+        /// Mode-aware variant of `wants_candidates_at` (default: same as `wants_candidates_at`).
+        fn wants_candidates_in(&self, _mode: Mode, n: u32) -> bool { self.wants_candidates_at(n) }
         /// Exact one-shot candidate override at decision `n`: when Some((move, mode)) the switch plays that
         /// candidate (the candidate is appended to the list when the search did not produce it) instead of asking
         /// `choose_candidate`. None = normal chooser handling (the default).
@@ -477,7 +497,7 @@ pub mod switch {
             let f = FC.with(|c| {
                 let mut c = c.borrow_mut();
                 // V3_FC_THETA: the opponent weights (a path, or an inline JSON array where there is no file system)
-                let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
+                let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| include_str!("../../runs/tune5/theta_snap_0850.json").into());
                 let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
                 fc.forecast(v, 2500)
             });
@@ -497,7 +517,7 @@ pub mod switch {
         let pw = plan_w();
         FC.with(|c| {
             let mut c = c.borrow_mut();
-            let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
+            let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| include_str!("../../runs/tune5/theta_snap_0850.json").into());
             let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
             fc.forecast_gross(v, horizon_ms)
         })
@@ -508,7 +528,7 @@ pub mod switch {
         let pw = plan_w();
         FC.with(|c| {
             let mut c = c.borrow_mut();
-            let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
+            let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| include_str!("../../runs/tune5/theta_snap_0850.json").into());
             let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
             fc.forecast(v, horizon_ms)
         })
@@ -539,7 +559,7 @@ pub mod switch {
         let cx_fc = v3core::cfg::var("V3_CX_FC").map_or(false, |x| x == "1");
         let (g, f) = FC.with(|c| {
             let mut c = c.borrow_mut();
-            let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| "runs/tune5/theta_snap_0850.json".into());
+            let th = v3core::cfg::var("V3_FC_THETA").unwrap_or_else(|_| include_str!("../../runs/tune5/theta_snap_0850.json").into());
             let fc = c.get_or_insert_with(|| OppFc::new(&format!("{}#theta={th};ren=20;pc=0", pw.fc_nodes)));
             let g = fc.forecast_gross(v, 4000);
             let f = if cx_fc { fc.forecast(v, 2500) } else { Vec::new() };
@@ -1309,14 +1329,15 @@ pub mod switch {
         pub fn candidates(&mut self, v: &View) -> Vec<(Move, CandInfo)> {
             let mut out = Vec::new();
             let mut tree_opt: Option<CcSearch> = None;
-            let scope = v3core::cfg::var("V3_VNET_SCOPE").unwrap_or_else(|_| "all".into());
+            let scope = CandScope::parse(&v3core::cfg::var("V3_VNET_SCOPE").unwrap_or_default()).unwrap_or(CandScope::All);
             match self.mode {
                 Mode::Normal | Mode::Done => {
                     let (mut norm, tree) = self.cand_normal_list_tree(v);
+                    if scope == CandScope::Mode && norm.len() > 1 { norm.truncate(1); }
                     out.append(&mut norm);
                     tree_opt = tree;
-                    if self.mode == Mode::Normal && scope != "normal" {
-                        let k = cand_env_usize("V3_CAND_STACK_K", 2);
+                    if self.mode == Mode::Normal && scope != CandScope::Normal {
+                        let k = if scope == CandScope::Mode { 1 } else { cand_env_usize("V3_CAND_STACK_K", 2) };
                         let well = self.cand_start_well(v);
                         let cap = cand_env_usize("V3_CAND_STACK_NODES", 6000);
                         if let Some((s, plan, chosen)) = self.stack_search_capped(v, well, cap) {
@@ -1330,7 +1351,7 @@ pub mod switch {
                 Mode::Stack => {
                     let mut well = self.stack.w.st_well as i32;
                     if !(0..=6).contains(&well) { well = self.cand_start_well(v); }
-                    let k = cand_env_usize("V3_CAND_STACK_K", 4);
+                    let k = if scope == CandScope::Mode { 1 } else { cand_env_usize("V3_CAND_STACK_K", 4) };
                     let cap = cand_env_usize("V3_CAND_STACK_NODES", 6000);
                     let st = self.stack_search_capped(v, well, cap);
                     if let Some((s, plan, chosen)) = st.as_ref() {
@@ -1350,8 +1371,9 @@ pub mod switch {
                 }
             }
             // WAIT-THEORY 5, 8: wait candidates after all other candidates, then fill every plain candidate
+            let wait_on = self.wake_ctx.is_some() || v3core::cfg::var("V3_VNET_WAIT").map_or(true, |x| x.trim() != "0");
             match self.wake_ctx.clone() {
-                None => crate::waitcand::add_turn_waits(v, tree_opt.as_ref(), &mut out),
+                None => if wait_on { crate::waitcand::add_turn_waits(v, tree_opt.as_ref(), &mut out); },
                 Some((w, r)) => {
                     crate::waitcand::restrict_to_r(v, &r, &mut out);
                     crate::waitcand::add_wake_waits(v, &w, &r, tree_opt.as_ref(), &mut out);
@@ -1876,7 +1898,7 @@ pub mod switch {
                     None => self.choose_impl(v, None, None),
                 },
                 Mode::Stack => {
-                    if self.chooser.as_ref().map_or(false, |c| c.wants_candidates_at(self.n)) {
+                    if self.chooser.as_ref().map_or(false, |c| c.wants_candidates_in(self.mode, self.n)) {
                         // chooser candidates: route through the same blocking candidate path as the native play
                         self.choose_impl_mode(v, None, None, true)
                     } else {
@@ -2412,8 +2434,9 @@ pub mod switch {
         /// asks the chooser with the real `Tools`, and applies the chosen candidate. Never re-searches.
         fn choose_with_candidates(&mut self, v: &View, precomputed_ofc: Option<f32>, spec: &mut Option<NormalSpec>, timed: bool) -> Option<Move> {
             enum Br { Normal, Stack, Ren }
-            let scope = v3core::cfg::var("V3_VNET_SCOPE").unwrap_or_else(|_| "all".into());
+            let scope = self.chooser.as_ref().map_or(CandScope::All, |c| c.candidate_scope());
             let wait_on = v3core::cfg::var("V3_VNET_WAIT").map_or(false, |x| x == "1") || self.wake_ctx.is_some();
+            let mut pc_checked = false;
             let mut todo = match self.mode { Mode::Normal | Mode::Done => Br::Normal, Mode::Stack => Br::Stack, Mode::Ren => Br::Ren };
             let mut allow_trigger = self.mode == Mode::Normal;
             let mut normal_timed = timed;
@@ -2465,15 +2488,22 @@ pub mod switch {
                             };
                             normal_keep = tree_tmp;
                             norm = match normal_keep.as_ref() {
+                                Some(k) if scope == CandScope::Mode => {
+                                    let c = match self.normal.as_any().and_then(|a| a.downcast_ref::<CcStyleBot>()) {
+                                        Some(cc) => self.normal_single_cand(v, cc, Some(&k.0), k.1, CandMode::Normal),
+                                        None => crate::cands::move_cand(v, &k.1, CandMode::Normal, None, cp_opt.as_ref(), 0.0),
+                                    };
+                                    vec![c]
+                                }
                                 Some(k) => self.normal_list_from_tree(v, &k.0, cp_opt.as_ref(), Some(k.1), crate::cands::CAND_K),
                                 None => match m_prod { Some(m) => vec![crate::cands::move_cand(v, &m, CandMode::Normal, None, cp_opt.as_ref(), 0.0)], None => Vec::new() },
                             };
                         }
                         let tree_ref = if rule_start { tree_clone.as_ref() } else { normal_keep.as_ref().map(|b| &b.0) };
-                        if scope == "mode" && norm.len() > 1 { norm.truncate(1); }
+                        if scope == CandScope::Mode && norm.len() > 1 { norm.truncate(1); }
                         out.append(&mut norm);
-                        if self.mode == Mode::Normal && scope != "normal" {
-                            let k = cand_env_usize("V3_CAND_STACK_K", 2);
+                        if self.mode == Mode::Normal && allow_trigger && scope != CandScope::Normal {
+                            let k = if scope == CandScope::Mode { 1 } else { cand_env_usize("V3_CAND_STACK_K", 2) };
                             let well = self.cand_start_well(v);
                             let budget = if rule_start { if timed { self.stack.nodes.min(TIMED_STACK_NODES) } else { self.stack.nodes } } else { cand_env_usize("V3_CAND_STACK_NODES", 6000) };
                             if let Some((s, plan, chosen)) = self.stack_search_capped(v, well, budget) {
@@ -2485,6 +2515,7 @@ pub mod switch {
                                 }
                                 out.extend(self.stack_cands_from_tree(v, &s, plan.as_ref(), CandMode::StartStack, k, chosen, crate::cands::CAND_STACK_SCALE));
                             }
+                            pc_checked = true;
                             if let Some(pl) = crate::pc::plan_now(v.me, v.now) {
                                 out.push(crate::cands::move_cand(v, &pl.first, CandMode::Pc, None, None, 1.0 / pl.pieces.max(1) as f32));
                                 pc_plan = Some(pl);
@@ -2520,6 +2551,7 @@ pub mod switch {
                         let me = v.me;
                         let raw_well = self.stack.w.st_well as i32;
                         let well = if (0..=6).contains(&raw_well) { raw_well } else { self.cand_start_well(v) };
+                        let stack_k = if scope == CandScope::Mode { 1 } else { cand_env_usize("V3_CAND_STACK_K", 4) };
                         let p = v3core::features::plan_floor(&me.board, 4, Some(well));
                         // V3_DEADMAX: broken stack -> Normal play (no start trigger on this decision)
                         if let Some(dk) = v3core::cfg::var("V3_DEADMAX").ok().and_then(|x| x.parse::<i32>().ok()) {
@@ -2537,6 +2569,10 @@ pub mod switch {
                             drop(i);
                             self.mode = Mode::Ren;
                             stack_kind = 2;
+                            if scope == CandScope::Mode {
+                                self.n += 1;
+                                return self.ren_move(v, spec);
+                            }
                             todo = Br::Ren;
                             continue;
                         }
@@ -2653,7 +2689,7 @@ pub mod switch {
                                 stack_tree = Some(s);
                             }
                             let mut stack_cands = match stack_tree.as_ref() {
-                                Some(s) => self.stack_cands_from_tree(v, s, stack_plan_opt.as_ref(), CandMode::Stack, cand_env_usize("V3_CAND_STACK_K", 4), chosen, crate::cands::CAND_STACK_SCALE),
+                                Some(s) => self.stack_cands_from_tree(v, s, stack_plan_opt.as_ref(), CandMode::Stack, stack_k, chosen, crate::cands::CAND_STACK_SCALE),
                                 None => Vec::new(),
                             };
                             if surv_fire { for c in stack_cands.iter_mut() { c.1.dies = true; } }
@@ -2713,7 +2749,7 @@ pub mod switch {
                         stack_kind = 1;
                         stack_plan_opt = self.stack.plan.clone();
                         let mut stack_cands = match stack_tree.as_ref() {
-                            Some(s) => self.stack_cands_from_tree(v, s, stack_plan_opt.as_ref(), CandMode::Stack, cand_env_usize("V3_CAND_STACK_K", 4), chosen, crate::cands::CAND_STACK_SCALE),
+                            Some(s) => self.stack_cands_from_tree(v, s, stack_plan_opt.as_ref(), CandMode::Stack, stack_k, chosen, crate::cands::CAND_STACK_SCALE),
                             None => Vec::new(),
                         };
                         out.extend(std::mem::take(&mut stack_cands));
@@ -2874,9 +2910,11 @@ pub mod switch {
                     out.push(c);
                     out.len() - 1
                 }
+            } else if out.len() == 1 && rule == 0 {
+                0
             } else {
                 let wake_feat = v3core::encode::WakeFeat::default();
-                let tools = self.encode_tools_with_pc(v, wake_feat, pc_plan.as_ref());
+                let tools = if pc_checked { self.encode_tools_with_pc(v, wake_feat, pc_plan.as_ref()) } else { self.encode_tools(v, wake_feat) };
                 self.chooser.as_mut().and_then(|c| c.choose_candidate(v, &tools, self.n, &out, rule)).filter(|&i| i < out.len()).unwrap_or(rule)
             };
             let chosen_mode = out[idx].1.mode;
@@ -2940,7 +2978,7 @@ pub mod switch {
         fn choose_impl_mode(&mut self, v: &View, precomputed_ofc: Option<f32>, mut spec: Option<NormalSpec>, timed: bool) -> Option<Move> {
             // P2-3/P5: a chooser that wants candidate indices picks from the full candidate list at this decision.
             // With wants_candidates() == false (production!) the original code path below runs untouched.
-            if self.chooser.as_ref().map_or(false, |c| c.wants_candidates_at(self.n)) {
+            if self.chooser.as_ref().map_or(false, |c| c.wants_candidates_in(self.mode, self.n)) {
                 return self.choose_with_candidates(v, precomputed_ofc, &mut spec, timed);
             }
             let me = v.me;

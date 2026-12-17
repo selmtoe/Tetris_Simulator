@@ -9,6 +9,9 @@
 //! Settings: `V3_VNET` = weights file (enables the chooser), `V3_VNET_LAMBDA` (default 3.0),
 //! `V3_VNET_EPS` (default 0.0). Without `V3_VNET` `make_switch` installs no chooser and nothing changes.
 use crate::switch::{Cand, Mode, ModeAt, ModeChooser};
+pub use crate::switch::CandScope;
+/// Alias for [`CandScope`] (the chooser's `V3_VNET_SCOPE` setting).
+pub type VNetScope = CandScope;
 use v3core::encode::{encode_cand, encode_state, Tools, CAND, STATE};
 use v3core::game::View;
 use v3core::vnet::{wdl_probs, Scratch, VNet};
@@ -32,10 +35,12 @@ pub struct VNetChooser {
     pub pol_w: f32,
     /// loss-rate safety guard (`V3_VNET_MAX_DLOSS`, default 0.02)
     pub max_dloss: f32,
+    /// candidate scope (`V3_VNET_SCOPE`: all | mode | normal)
+    pub scope: CandScope,
 }
 
 impl Clone for VNetChooser {
-    fn clone(&self) -> Self { VNetChooser { net: self.net.clone(), scratch: Scratch::default(), lambda: self.lambda, eps: self.eps, pol_w: self.pol_w, max_dloss: self.max_dloss } }
+    fn clone(&self) -> Self { VNetChooser { net: self.net.clone(), scratch: Scratch::default(), lambda: self.lambda, eps: self.eps, pol_w: self.pol_w, max_dloss: self.max_dloss, scope: self.scope } }
 }
 
 /// Per-candidate evaluation of the chooser net (real `Tools` state input).
@@ -51,16 +56,19 @@ fn env_f32(k: &str, d: f32) -> f32 {
 
 impl VNetChooser {
     pub fn new(net: VNet, lambda: f32, eps: f32) -> VNetChooser {
-        VNetChooser { net, scratch: Scratch::default(), lambda, eps, pol_w: 0.0, max_dloss: 0.02 }
+        VNetChooser { net, scratch: Scratch::default(), lambda, eps, pol_w: 0.0, max_dloss: 0.02, scope: CandScope::All }
     }
 
-    /// Load from `V3_VNET` and read `V3_VNET_LAMBDA` / `V3_VNET_EPS` / `V3_VNET_POL_W` / `V3_VNET_MAX_DLOSS`.
+    /// Load from `V3_VNET` and read `V3_VNET_LAMBDA` / `V3_VNET_EPS` / `V3_VNET_POL_W` / `V3_VNET_MAX_DLOSS` /
+    /// `V3_VNET_SCOPE` (default `all`; invalid values panic).
     pub fn from_env() -> VNetChooser {
         let path = v3core::cfg::var("V3_VNET").unwrap_or_else(|_| panic!("V3_VNET: no weights file"));
         let net = VNet::load(path.trim()).unwrap_or_else(|e| panic!("V3_VNET: {e}"));
         let mut ch = VNetChooser::new(net, env_f32("V3_VNET_LAMBDA", 3.0), env_f32("V3_VNET_EPS", 0.0));
         ch.pol_w = env_f32("V3_VNET_POL_W", 0.0);
         ch.max_dloss = env_f32("V3_VNET_MAX_DLOSS", 0.02);
+        ch.scope = CandScope::parse(&v3core::cfg::var("V3_VNET_SCOPE").unwrap_or_else(|_| "all".into()))
+            .unwrap_or_else(|e| panic!("{e}"));
         ch
     }
 
@@ -94,7 +102,7 @@ impl VNetChooser {
 impl VNetChooser {
     /// The chooser's pick (an index into `cands`); `rule` when the net does not beat the rule choice by eps.
     pub fn pick(&mut self, v: &View, tools: &Tools, _n: u32, cands: &[Cand], rule: usize) -> usize {
-        if cands.is_empty() || rule >= cands.len() { return rule; }
+        if cands.len() <= 1 || rule >= cands.len() { return rule; }
         let evals = self.eval_cands(v, tools, cands);
         // safety gate 1: a candidate whose line dies is out while some candidate survives
         let any_survives = cands.iter().any(|(_, c)| !c.dies);
@@ -128,6 +136,16 @@ impl ModeChooser for VNetChooser {
     fn choose_mode(&mut self, _v: &View, _at: ModeAt, _n: u32, rule: Mode) -> Mode { rule }
 
     fn wants_candidates(&self) -> bool { true }
+
+    fn candidate_scope(&self) -> CandScope { self.scope }
+
+    fn wants_candidates_in(&self, mode: Mode, _n: u32) -> bool {
+        match self.scope {
+            CandScope::All => true,
+            CandScope::Mode => matches!(mode, Mode::Normal | Mode::Stack),
+            CandScope::Normal => matches!(mode, Mode::Normal | Mode::Done),
+        }
+    }
 
     fn choose_candidate(&mut self, v: &View, tools: &Tools, n: u32, cands: &[Cand], rule: usize) -> Option<usize> {
         // the rule's own choice goes through the unchanged production path
@@ -361,21 +379,30 @@ pub(crate) mod tests {
     /// Spy chooser: captures the `Tools` passed to `choose_candidate` (and optionally the candidate modes/dies).
     struct Spy {
         tools: std::sync::Arc<std::sync::Mutex<Option<Tools>>>,
-        cands: std::sync::Arc<std::sync::Mutex<Vec<(CandMode, bool)>>>,
+        cands: std::sync::Arc<std::sync::Mutex<Vec<(CandMode, bool, bool)>>>,
         rule: std::sync::Arc<std::sync::Mutex<usize>>,
         pick: Option<fn(&[Cand]) -> Option<usize>>,
+        scope: CandScope,
     }
     impl ModeChooser for Spy {
         fn choose_mode(&mut self, _v: &View, _at: ModeAt, _n: u32, rule: Mode) -> Mode { rule }
         fn wants_candidates(&self) -> bool { true }
+        fn candidate_scope(&self) -> CandScope { self.scope }
+        fn wants_candidates_in(&self, mode: Mode, _n: u32) -> bool {
+            match self.scope {
+                CandScope::All => true,
+                CandScope::Mode => matches!(mode, Mode::Normal | Mode::Stack),
+                CandScope::Normal => matches!(mode, Mode::Normal | Mode::Done),
+            }
+        }
         fn choose_candidate(&mut self, _v: &View, tools: &Tools, _n: u32, cands: &[Cand], rule: usize) -> Option<usize> {
             *self.tools.lock().unwrap() = Some(tools.clone());
-            *self.cands.lock().unwrap() = cands.iter().map(|c| (c.1.mode, c.1.dies)).collect();
+            *self.cands.lock().unwrap() = cands.iter().map(|c| (c.1.mode, c.1.dies, c.1.plan.is_some())).collect();
             *self.rule.lock().unwrap() = rule;
             (self.pick.unwrap())(cands)
         }
         fn box_clone(&self) -> Box<dyn ModeChooser> {
-            Box::new(Spy { tools: self.tools.clone(), cands: self.cands.clone(), rule: self.rule.clone(), pick: self.pick })
+            Box::new(Spy { tools: self.tools.clone(), cands: self.cands.clone(), rule: self.rule.clone(), pick: self.pick, scope: self.scope })
         }
     }
 
@@ -407,7 +434,7 @@ pub(crate) mod tests {
         let w = v3core::game::WakeInfo { plan: plan.clone(), started_at: 0, opp_locked: true, opp_rose: false, confirmed: 0 };
         let (mut sw, _) = make_switch("own1#ren=20", 600, 99, None, 20);
         let tools = std::sync::Arc::new(std::sync::Mutex::new(None));
-        sw.chooser = Some(Box::new(Spy { tools: tools.clone(), cands: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), rule: std::sync::Arc::new(std::sync::Mutex::new(0)), pick: Some(|c| Some(0.min(c.len().saturating_sub(1)))) }));
+        sw.chooser = Some(Box::new(Spy { tools: tools.clone(), cands: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), rule: std::sync::Arc::new(std::sync::Mutex::new(0)), pick: Some(|c| Some(0.min(c.len().saturating_sub(1)))), scope: CandScope::All }));
         let _a = sw.wake_action(&v, &w);
         let got = tools.lock().unwrap().clone().expect("wake_action must call choose_candidate with Tools");
         assert!(got.wake.woken, "tools.wake.woken must be true at a wake");
@@ -456,6 +483,7 @@ pub(crate) mod tests {
             tools: std::sync::Arc::new(std::sync::Mutex::new(None)),
             cands: cands_spy.clone(), rule: rule_spy.clone(),
             pick: Some(|c| c.iter().position(|x| x.1.mode == CandMode::Stack)),
+            scope: CandScope::All,
         }));
         let _ = sw1.choose(&v);
         let cands = cands_spy.lock().unwrap().clone();
@@ -508,5 +536,358 @@ pub(crate) mod tests {
         let cands = sw.candidates(&v);
         assert!(cands.iter().any(|c| c.1.mode == CandMode::Pc), "CandMode::Pc candidate must be present on a PC-able board: {:?}", cands.iter().map(|c| c.1.mode).collect::<Vec<_>>());
         for (k, val) in saved { v3core::cfg::set(&k, val.as_deref()); }
+    }
+
+    fn zero_theta_json() -> String {
+        format!("[{}]", std::iter::repeat("0").take(26).collect::<Vec<_>>().join(","))
+    }
+
+    fn save_cfg(keys: &[&str]) -> Vec<(String, Option<String>)> {
+        keys.iter().map(|k| (k.to_string(), v3core::cfg::var(k).ok())).collect()
+    }
+
+    fn restore_cfg(saved: Vec<(String, Option<String>)>) {
+        for (k, v) in saved { v3core::cfg::set(&k, v.as_deref()); }
+    }
+
+    fn spy_cands(scope: CandScope, pick: fn(&[Cand]) -> Option<usize>, rule: std::sync::Arc<std::sync::Mutex<usize>>) -> (Box<dyn ModeChooser>, std::sync::Arc<std::sync::Mutex<Vec<(CandMode, bool, bool)>>>) {
+        let cands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = Box::new(Spy {
+            tools: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            cands: cands.clone(),
+            rule,
+            pick: Some(pick),
+            scope,
+        });
+        (s, cands)
+    }
+
+    #[test]
+    fn mode_scope_normal_and_stack_candidate_sets() {
+        let zero_theta = zero_theta_json();
+        let _g = crate::cfg_lock();
+        let keys = ["V3_FC_THETA", "V3_CX_FC", "V3_VNET", "V3_VNET_EPS", "V3_VNET_SCOPE", "V3_VNET_WAIT",
+            "V3_PLAN", "V3_PLANW", "V3_SURV", "V3_SURV_CAP", "V3_SURV_FIRST", "V3_SURV_SAMPLES", "V3_SURV_NODES",
+            "V3_SURV_ME_NODES", "V3_SURV_POST", "V3_SURV_SPEC", "V3_SURV_LEAD", "V3_PRED", "V3_TRIG", "V3_RETRIG",
+            "V3_DEADMAX", "V3_SABORT", "V3_FIRE", "V3_REUSE", "V3_TIMECAP", "V3_CAND_STACK_K", "V3_CAND_STACK_NODES",
+            "V3_CAND_ABORT_NODES", "V3_PACE"];
+        let saved = save_cfg(&keys);
+        v3core::cfg::set("V3_FC_THETA", Some(&zero_theta));
+        v3core::cfg::set("V3_CX_FC", Some("0"));
+        v3core::cfg::set("V3_VNET", None);
+        v3core::cfg::set("V3_VNET_EPS", None);
+        v3core::cfg::set("V3_VNET_SCOPE", Some("mode"));
+        v3core::cfg::set("V3_VNET_WAIT", Some("0"));
+        v3core::cfg::set("V3_TIMECAP", Some("2000"));
+        for k in ["V3_PLAN", "V3_PLANW", "V3_SURV", "V3_PRED", "V3_TRIG", "V3_RETRIG", "V3_DEADMAX", "V3_SABORT",
+                  "V3_FIRE", "V3_PACE", "V3_CAND_STACK_K", "V3_CAND_STACK_NODES", "V3_CAND_ABORT_NODES"] {
+            v3core::cfg::set(k, None);
+        }
+        let me = PlayerState::new(42, 5);
+        let op = PlayerState::new(43, 5);
+
+        // ---- Mode::Normal with V3_VNET_WAIT=0: 1 Normal, <=1 StartStack, <=1 Pc, no wait candidates ----
+        {
+            let v = View { me: &me, opp: &op, now: 0 };
+            let (mut sw, _) = make_switch("own1#ren=20", 600, 99, None, 20);
+            sw.seed_game(4242);
+            let rule = std::sync::Arc::new(std::sync::Mutex::new(usize::MAX));
+            let (spy, cands_spy) = spy_cands(CandScope::Mode, |c| Some(0.min(c.len().saturating_sub(1))), rule.clone());
+            sw.chooser = Some(spy);
+            let _ = sw.choose(&v);
+            let cands = cands_spy.lock().unwrap().clone();
+            assert!(!cands.is_empty(), "Spy must see the Mode-scope Normal candidate list");
+            let count = |m: CandMode| cands.iter().filter(|c| c.0 == m).count();
+            assert_eq!(count(CandMode::Normal), 1, "Mode scope Normal must have exactly 1 Normal candidate: {cands:?}");
+            assert!(count(CandMode::StartStack) <= 1, "Mode scope Normal must have <=1 StartStack: {cands:?}");
+            assert!(count(CandMode::Pc) <= 1, "Mode scope Normal must have <=1 Pc: {cands:?}");
+            assert_eq!(cands.iter().filter(|c| c.2).count(), 0, "V3_VNET_WAIT=0 must produce no wait candidates: {cands:?}");
+            assert_eq!(count(CandMode::Normal) + count(CandMode::StartStack) + count(CandMode::Pc), cands.len(),
+                "Mode scope Normal must not contain other candidate modes: {cands:?}");
+            // the same list through Switch::candidates reads the env scope and the wait knob
+            let mut sw2 = make_switch("own1#ren=20", 600, 99, None, 20).0;
+            sw2.seed_game(4242);
+            let direct = sw2.candidates(&v);
+            assert_eq!(direct.iter().filter(|c| c.1.mode == CandMode::Normal).count(), 1, "direct Normal list: {:?}", direct.iter().map(|c| c.1.mode).collect::<Vec<_>>());
+            assert!(direct.iter().filter(|c| c.1.mode == CandMode::StartStack).count() <= 1);
+            assert!(direct.iter().filter(|c| c.1.mode == CandMode::Pc).count() <= 1);
+            assert_eq!(direct.iter().filter(|c| c.1.plan.is_some()).count(), 0, "V3_VNET_WAIT=0 must produce no waits in candidates()");
+        }
+
+        // ---- Mode::Stack: <=1 Stack, <=1 Fire, <=1 Abort, no Normal ----
+        {
+            let v = View { me: &me, opp: &op, now: 0 };
+            let (mut sw, _) = make_switch("own1#ren=20", 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Stack; sw.sp = 0; sw.stack.w.st_well = 3;
+            let rule = std::sync::Arc::new(std::sync::Mutex::new(usize::MAX));
+            let (spy, cands_spy) = spy_cands(CandScope::Mode, |c| Some(0.min(c.len().saturating_sub(1))), rule.clone());
+            sw.chooser = Some(spy);
+            let _ = sw.choose(&v);
+            let cands = cands_spy.lock().unwrap().clone();
+            assert!(!cands.is_empty(), "Spy must see the Mode-scope Stack candidate list");
+            let count = |m: CandMode| cands.iter().filter(|c| c.0 == m).count();
+            assert!(count(CandMode::Stack) <= 1, "Mode scope Stack must have <=1 Stack candidate: {cands:?}");
+            assert!(count(CandMode::Fire) <= 1, "Mode scope Stack must have <=1 Fire candidate: {cands:?}");
+            assert!(count(CandMode::Abort) <= 1, "Mode scope Stack must have <=1 Abort candidate: {cands:?}");
+            assert_eq!(count(CandMode::Normal), 0, "Mode scope Stack must have no Normal candidates: {cands:?}");
+            assert_eq!(count(CandMode::Stack) + count(CandMode::Fire) + count(CandMode::Abort), cands.len(),
+                "Mode scope Stack must not contain other candidate modes: {cands:?}");
+        }
+
+        // ---- Mode::Stack under V3_SURV=2 on the tall-danger board: Stack dies, rule = Fire, VNet still picks Fire ----
+        {
+            v3core::cfg::set("V3_SURV", Some("2"));
+            v3core::cfg::set("V3_SURV_CAP", Some("10"));
+            v3core::cfg::set("V3_SURV_FIRST", Some("1"));
+            v3core::cfg::set("V3_SURV_SAMPLES", Some("1"));
+            v3core::cfg::set("V3_SURV_NODES", Some("50"));
+            v3core::cfg::set("V3_SURV_ME_NODES", Some("100"));
+            v3core::cfg::set("V3_SURV_POST", Some("100"));
+            v3core::cfg::set("V3_SURV_SPEC", Some(&format!("2#theta={};pc=0", zero_theta)));
+            let mut md = PlayerState::new(31, 5);
+            let side_mask: u16 = (0..3).fold(0u16, |m, x| m | (1 << x)) | (0b111u16 << 7);
+            for y in 0..14 { md.board.rows[y] = side_mask; }
+            md.pending = 10;
+            md.current = Piece::O;
+            md.queue = vec![Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z];
+            let opd = PlayerState::new(32, 5);
+            let v = View { me: &md, opp: &opd, now: 1000 };
+            let make = || {
+                let (mut sw, _) = make_switch("own1#ren=20", 600, 99, None, 20);
+                sw.seed_game(4242);
+                sw.mode = Mode::Stack; sw.sp = 4; sw.stack.w.st_well = 3;
+                sw
+            };
+            let rule = std::sync::Arc::new(std::sync::Mutex::new(usize::MAX));
+            let (spy, cands_spy) = spy_cands(CandScope::Mode, |c| Some(0.min(c.len().saturating_sub(1))), rule.clone());
+            let mut sw1 = make();
+            sw1.chooser = Some(spy);
+            let _ = sw1.choose(&v);
+            let cands = cands_spy.lock().unwrap().clone();
+            let r = *rule.lock().unwrap();
+            let stack: Vec<_> = cands.iter().filter(|c| c.0 == CandMode::Stack).collect();
+            assert!(!stack.is_empty(), "Stack candidates must exist under V3_SURV=2: {cands:?}");
+            assert!(stack.iter().all(|c| c.1), "every Stack candidate must die under V3_SURV=2: {cands:?}");
+            assert!(stack.len() <= 1, "Mode scope must keep at most 1 Stack candidate: {cands:?}");
+            assert_eq!(cands.get(r).map(|c| c.0), Some(CandMode::Fire), "rule must be Fire under V3_SURV=2: {cands:?} rule {r}");
+            assert_eq!(cands.iter().filter(|c| c.0 == CandMode::Normal).count(), 0, "no Normal candidates in Mode-scope Stack: {cands:?}");
+            let mut sw2 = make();
+            let mut ch = VNetChooser::new(VNet::from_bytes(&random_weights_bytes(17)).unwrap(), 3.0, -1e6);
+            ch.scope = CandScope::Mode;
+            ch.max_dloss = 1e9;
+            sw2.chooser = Some(Box::new(ch));
+            let m2 = sw2.choose(&v);
+            assert!(m2.is_some(), "VNet must pick a legal move");
+            assert_eq!(sw2.mode, Mode::Ren, "Mode-scope VNet must select Fire (mode -> Ren), not Stack");
+        }
+
+        restore_cfg(saved);
+    }
+
+    #[test]
+    fn mode_scope_skips_ren_and_done_and_eps_huge_matches_production() {
+        // CandScope::parse
+        assert_eq!(CandScope::parse("all"), Ok(CandScope::All));
+        assert_eq!(CandScope::parse("mode"), Ok(CandScope::Mode));
+        assert_eq!(CandScope::parse("normal"), Ok(CandScope::Normal));
+        assert_eq!(CandScope::parse(""), Ok(CandScope::All));
+        assert_eq!(CandScope::parse("  MODE "), Ok(CandScope::Mode));
+        assert_eq!(CandScope::parse("Normal"), Ok(CandScope::Normal));
+        assert!(CandScope::parse("typo").is_err(), "invalid scope must be rejected");
+        assert_eq!(VNetScope::parse("mode"), Ok(VNetScope::Mode), "VNetScope alias must work");
+
+        // wants_candidates_in for Mode vs Normal vs All
+        let mut ch = VNetChooser::new(VNet::from_bytes(&random_weights_bytes(19)).unwrap(), 3.0, 0.0);
+        ch.scope = CandScope::Mode;
+        assert!(!ch.wants_candidates_in(Mode::Ren, 0), "Mode scope must skip Ren");
+        assert!(!ch.wants_candidates_in(Mode::Done, 0), "Mode scope must skip Done");
+        assert!(ch.wants_candidates_in(Mode::Normal, 0));
+        assert!(ch.wants_candidates_in(Mode::Stack, 0));
+        let mut chn = ch.clone();
+        chn.scope = CandScope::Normal;
+        assert!(chn.wants_candidates_in(Mode::Normal, 0));
+        assert!(chn.wants_candidates_in(Mode::Done, 0));
+        assert!(!chn.wants_candidates_in(Mode::Stack, 0));
+        assert!(!chn.wants_candidates_in(Mode::Ren, 0));
+        let mut cha = ch.clone();
+        cha.scope = CandScope::All;
+        for m in [Mode::Normal, Mode::Stack, Mode::Ren, Mode::Done] { assert!(cha.wants_candidates_in(m, 0)); }
+
+        // weights file for the env-driven chooser path
+        let dir = std::env::temp_dir().join(format!("v3az_mode_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("random.az");
+        std::fs::write(&path, random_weights_bytes(11)).unwrap();
+        let path_s = path.to_str().unwrap().to_string();
+
+        let _g = crate::cfg_lock();
+        let keys = ["V3_VNET", "V3_VNET_EPS", "V3_VNET_SCOPE", "V3_VNET_WAIT", "V3_REUSE", "V3_SURV", "V3_PLAN",
+            "V3_PLANW", "V3_PRED", "V3_TIMECAP", "V3_FC_THETA", "V3_THETA", "V3_CX_FC", "V3_TRIG", "V3_FIRE",
+            "V3_DEADMAX", "V3_SABORT", "V3_RESTARTS", "V3_RETRIG", "V3_REND", "V3_REXEC", "V3_STRICT", "V3_PACE"];
+        let saved = save_cfg(&keys);
+        let zero_theta = zero_theta_json();
+        v3core::cfg::set("V3_FC_THETA", Some(&zero_theta));
+        v3core::cfg::set("V3_CX_FC", Some("0"));
+        v3core::cfg::set("V3_THETA", None);
+        for k in ["V3_SURV", "V3_PLAN", "V3_PLANW", "V3_PRED", "V3_TRIG", "V3_FIRE", "V3_DEADMAX", "V3_SABORT",
+                  "V3_RETRIG", "V3_REND", "V3_PACE", "V3_STRICT"] {
+            v3core::cfg::set(k, None);
+        }
+        v3core::cfg::set("V3_TIMECAP", Some("2000"));
+        v3core::cfg::set("V3_REUSE", Some("1"));
+        v3core::cfg::set("V3_VNET_WAIT", Some("0"));
+
+        // from_env reads V3_VNET_SCOPE (and defaults to all)
+        v3core::cfg::set("V3_VNET", Some(&path_s));
+        v3core::cfg::set("V3_VNET_SCOPE", Some("mode"));
+        assert_eq!(VNetChooser::from_env().scope, CandScope::Mode, "from_env must parse V3_VNET_SCOPE=mode");
+        v3core::cfg::set("V3_VNET_SCOPE", Some("normal"));
+        assert_eq!(VNetChooser::from_env().scope, CandScope::Normal);
+        v3core::cfg::set("V3_VNET_SCOPE", Some("all"));
+        assert_eq!(VNetChooser::from_env().scope, CandScope::All);
+
+        let me_spec = "own1#ren=20";
+        let set_env = |vnet: Option<&str>| {
+            v3core::cfg::set("V3_VNET", vnet);
+            v3core::cfg::set("V3_VNET_EPS", if vnet.is_some() { Some("1000000") } else { None });
+            v3core::cfg::set("V3_VNET_SCOPE", if vnet.is_some() { Some("mode") } else { None });
+        };
+        let step = |st: &mut [PlayerState; 2], m: Option<Move>, t: u32| {
+            if let Some(mv) = m {
+                assert!(st[0].board.fits(mv.pl.piece, mv.pl.rot, mv.pl.x as i32, mv.pl.y as i32), "illegal move {mv:?}");
+                let (_, lock) = v3core::game::apply_move(&mut st[0], &mv, t * 400);
+                let mut om = Vec::new();
+                v3core::movegen::gen_moves(&st[1].board, st[1].current, st[1].hold, st[1].queue.first().copied(), true, &mut om);
+                if let Some(&o) = om.first() { v3core::game::apply_move(&mut st[1], &o, t * 400); }
+                st[0].ready_at = lock; st[1].ready_at = lock; st[0].last_lock = lock; st[1].last_lock = lock;
+            }
+        };
+
+        // ---- Normal sequence ----
+        let play = |vnet: Option<&str>| -> (Vec<Option<Move>>, Vec<Mode>) {
+            set_env(vnet);
+            let (mut sw, _) = make_switch(me_spec, 600, 99, None, 20);
+            let mut opp = crate::make_bot("own1#ren=20;pc=0");
+            sw.seed_game(4242);
+            opp.seed_game(4243);
+            let mut st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            let (mut ms, mut modes) = (Vec::new(), Vec::new());
+            for t in 0..8u32 {
+                let view = View { me: &st[0], opp: &st[1], now: t * 400 };
+                let m = sw.choose(&view);
+                ms.push(m); modes.push(sw.mode);
+                step(&mut st, m, t);
+            }
+            (ms, modes)
+        };
+        let (pm, pmodes) = play(None);
+        let (vm, vmodes) = play(Some(&path_s));
+        assert_eq!(vm, pm, "V3_VNET_SCOPE=mode + eps=1e6 must match production move-for-move in Normal mode");
+        assert_eq!(vmodes, pmodes, "V3_VNET_SCOPE=mode + eps=1e6 must match production mode-for-mode in Normal mode");
+
+        // ---- Stack sequence ----
+        let stack_run = |vnet: Option<&str>| -> (Vec<Option<Move>>, Vec<Mode>) {
+            set_env(vnet);
+            let (mut sw, _) = make_switch(me_spec, 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Stack; sw.sp = 0; sw.stack.w.st_well = 3;
+            let mut st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            let (mut ms, mut modes) = (Vec::new(), Vec::new());
+            for t in 0..6u32 {
+                let view = View { me: &st[0], opp: &st[1], now: t * 400 };
+                let m = sw.choose(&view);
+                ms.push(m); modes.push(sw.mode);
+                step(&mut st, m, t);
+            }
+            (ms, modes)
+        };
+        let (spm, spmodes) = stack_run(None);
+        let (svm, svmodes) = stack_run(Some(&path_s));
+        assert_eq!(svm, spm, "V3_VNET_SCOPE=mode + eps=1e6 must match production move-for-move in Stack mode");
+        assert_eq!(svmodes, spmodes, "V3_VNET_SCOPE=mode + eps=1e6 must match production mode-for-mode in Stack mode");
+        assert!(spmodes.iter().any(|m| *m == Mode::Stack), "Stack scenario must exercise Stack mode: {:?}", spmodes);
+
+        // ---- Ren sequence ----
+        let ren_run = |vnet: Option<&str>| -> (Vec<Option<Move>>, Vec<Mode>) {
+            set_env(vnet);
+            let (mut sw, _) = make_switch(me_spec, 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Ren; sw.ren_started = false; sw.ren_wait = 0; sw.stack.w.st_well = 3;
+            let mut st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            for y in 0..4 { st[0].board.rows[y] = 1023 ^ (1 << 3); }
+            st[0].current = Piece::I;
+            st[0].queue = vec![Piece::I, Piece::O, Piece::T, Piece::L, Piece::J];
+            st[0].seen = vec![Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z];
+            let (mut ms, mut modes) = (Vec::new(), Vec::new());
+            for t in 0..6u32 {
+                let view = View { me: &st[0], opp: &st[1], now: t * 400 };
+                let m = sw.choose(&view);
+                ms.push(m); modes.push(sw.mode);
+                step(&mut st, m, t);
+            }
+            (ms, modes)
+        };
+        let (rpm, rpmodes) = ren_run(None);
+        let (rvm, rvmodes) = ren_run(Some(&path_s));
+        assert_eq!(rvm, rpm, "V3_VNET_SCOPE=mode + eps=1e6 must match production move-for-move in Ren mode");
+        assert_eq!(rvmodes, rpmodes, "V3_VNET_SCOPE=mode + eps=1e6 must match production mode-for-mode in Ren mode");
+        assert!(rvmodes.iter().all(|m| *m != Mode::Normal), "Ren scenario must never drop to Normal: {:?}", rvmodes);
+        assert!(rvmodes.iter().any(|m| *m == Mode::Ren || *m == Mode::Done), "Ren scenario must exercise Ren mode: {:?}", rvmodes);
+
+        // ---- Stack piece-cap transition (sp >= max_pieces) under Mode scope matches production n/mode/move ----
+        let cap_run = |vnet: Option<&str>| -> (Option<Move>, Mode, u32) {
+            set_env(vnet);
+            let (mut sw, _) = make_switch(me_spec, 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Stack; sw.sp = sw.max_pieces; sw.stack.w.st_well = 3;
+            let st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            let view = View { me: &st[0], opp: &st[1], now: 0 };
+            let m = sw.choose(&view);
+            (m, sw.mode, sw.n)
+        };
+        let cp = cap_run(None);
+        let cv = cap_run(Some(&path_s));
+        assert_eq!(cv, cp, "Stack piece-cap transition under Mode scope must match production (move, mode, n)");
+
+        restore_cfg(saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vnet_wait_zero_disables_waits_in_switch_candidates() {
+        let zero_theta = zero_theta_json();
+        let _g = crate::cfg_lock();
+        let keys = ["V3_FC_THETA", "V3_CX_FC", "V3_VNET", "V3_VNET_SCOPE", "V3_VNET_WAIT", "V3_PLAN",
+            "V3_SURV", "V3_PRED", "V3_TRIG", "V3_TIMECAP", "V3_REUSE", "V3_PACE"];
+        let saved = save_cfg(&keys);
+        v3core::cfg::set("V3_FC_THETA", Some(&zero_theta));
+        v3core::cfg::set("V3_CX_FC", Some("0"));
+        v3core::cfg::set("V3_VNET", None);
+        v3core::cfg::set("V3_VNET_SCOPE", Some("all"));
+        v3core::cfg::set("V3_TIMECAP", Some("2000"));
+        for k in ["V3_PLAN", "V3_SURV", "V3_PRED", "V3_TRIG", "V3_PACE"] { v3core::cfg::set(k, None); }
+        let me = PlayerState::new(41, 5);
+        let op = PlayerState::new(42, 5);
+        let v = View { me: &me, opp: &op, now: 0 };
+
+        // V3_VNET_WAIT=0: no wait candidates (no candidate with a wait plan)
+        v3core::cfg::set("V3_VNET_WAIT", Some("0"));
+        let mut sw = make_switch("own1#ren=20", 600, 99, None, 20).0;
+        sw.seed_game(4242);
+        let cands = sw.candidates(&v);
+        assert!(!cands.is_empty(), "candidates() must still return the plain candidate list");
+        let waits: Vec<_> = cands.iter().filter(|c| c.1.plan.is_some()).collect();
+        assert!(waits.is_empty(), "V3_VNET_WAIT=0 must produce zero wait candidates (plan Some), got {}", waits.len());
+
+        // sanity: with V3_VNET_WAIT unset the same board does produce wait candidates (legacy behavior preserved)
+        v3core::cfg::set("V3_VNET_WAIT", None);
+        let mut sw_on = make_switch("own1#ren=20", 600, 99, None, 20).0;
+        sw_on.seed_game(4242);
+        let cands_on = sw_on.candidates(&v);
+        assert!(cands_on.iter().any(|c| c.1.plan.is_some()), "with V3_VNET_WAIT unset the empty board should produce at least one wait candidate");
+        assert!(cands_on.len() > cands.len() || cands_on.iter().filter(|c| c.1.plan.is_some()).count() > 0);
+
+        restore_cfg(saved);
     }
 }
