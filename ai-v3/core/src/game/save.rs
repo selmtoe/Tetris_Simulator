@@ -9,7 +9,8 @@ use crate::piece::{Spin, ALL_PIECES};
 
 const MAGIC: &[u8; 4] = b"V3MS";
 /// 3 (2026-12-17): planned locks carry base_time_ms; waiting players (WAIT-THEORY 7)
-const VERSION: u16 = 4;
+/// 5 (2026-12-17, P1): timeline ticks carry tick_max_ren
+const VERSION: u16 = 5;
 
 struct W(Vec<u8>);
 impl W {
@@ -107,7 +108,7 @@ impl MatchState {
         for ws in &self.wait { match ws { Some(x) => { w.u8(1); w.wait(x); } None => w.u8(0) } }
         match &self.tl {
             Some(v) => { w.u8(1); w.u32(v.len() as u32); for t in v.iter().flatten() {
-                w.u32(t.attack); w.u32(t.sent); w.u32(t.received); w.i32(t.max_ren); w.i32(t.ren); w.u32(t.incoming); w.u8(t.height); w.u8(t.alive as u8); } }
+                w.u32(t.attack); w.u32(t.sent); w.u32(t.received); w.i32(t.max_ren); w.i32(t.ren); w.u32(t.incoming); w.u8(t.height); w.u8(t.alive as u8); w.i32(t.tick_max_ren); } }
             None => w.u8(0),
         }
         w.0
@@ -131,7 +132,7 @@ impl MatchState {
             let mut v = Vec::with_capacity(n);
             for _ in 0..n {
                 let mut k = [Tick::default(); 2];
-                for t in k.iter_mut() { *t = Tick { attack: r.u32()?, sent: r.u32()?, received: r.u32()?, max_ren: r.i32()?, ren: r.i32()?, incoming: r.u32()?, height: r.u8()?, alive: r.bool()? }; }
+                for t in k.iter_mut() { *t = Tick { attack: r.u32()?, sent: r.u32()?, received: r.u32()?, max_ren: r.i32()?, ren: r.i32()?, incoming: r.u32()?, height: r.u8()?, alive: r.bool()?, tick_max_ren: r.i32()? }; }
                 v.push(k);
             }
             Some(v)

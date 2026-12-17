@@ -135,8 +135,8 @@ impl ActorBot {
         for (_, ci) in list { encode_cand(ci, &mut cands); sv.push(if ci.plan.is_some() { f32::NEG_INFINITY } else { ci.search_value }); }
         let policy = azdata::policy_target(&sv);
         self.out.lock().unwrap().push(Record {
-            n_cands: list.len() as u32, chosen, flags, t_ms: v.now, decision: dec, result: 0,
-            aux: [0.0; N_AUX], state, cands, policy,
+            n_cands: list.len() as u32, chosen, flags, t_ms: v.now, decision: dec, game_id: 0, result: 0,
+            aux: [0.0; N_AUX], state, cands, policy, cand_wdl: Vec::new(),
         });
     }
 }

@@ -290,20 +290,27 @@ pub struct MatchState { pub ps: [PlayerState; 2], pub rng: Rng, /// planned lock
 pub const TICK_MS: u32 = 1000;
 
 /// One player at one timeline tick (the state at that time: events at exactly the tick time are not in it yet).
+/// `tick_max_ren` is the lock-level peak REN reached during the preceding tick interval (it may be higher than
+/// `ren`, e.g. when a short REN started and broke between two ticks).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tick { pub attack: u32, pub sent: u32, pub received: u32, pub max_ren: i32, pub ren: i32, pub incoming: u32, pub height: u8, pub alive: bool }
+pub struct Tick { pub attack: u32, pub sent: u32, pub received: u32, pub max_ren: i32, pub ren: i32, pub incoming: u32, pub height: u8, pub alive: bool, pub tick_max_ren: i32 }
 
 impl Tick {
     pub fn of(p: &PlayerState) -> Tick {
         Tick { attack: p.attack_total, sent: p.sent, received: p.received, max_ren: p.max_ren, ren: p.ren, incoming: p.total_incoming(),
-               height: p.board.height_max() as u8, alive: p.alive }
+               height: p.board.height_max() as u8, alive: p.alive, tick_max_ren: p.ren }
     }
 }
 
-/// Push the ticks of all timeline times < `t` (state before the events at `t`).
-fn tick_until(tl: &mut Option<Vec<[Tick; 2]>>, ps: &[PlayerState; 2], t: u32, inclusive: bool) {
+/// Push the ticks of all timeline times < `t` (state before the events at `t`). `ren_peak[k]` is the highest REN
+/// reached by player k since the previous tick; it is reported in `tick_max_ren` and reset to the current REN.
+fn tick_until(tl: &mut Option<Vec<[Tick; 2]>>, ps: &[PlayerState; 2], ren_peak: &mut [i32; 2], t: u32, inclusive: bool) {
     if let Some(v) = tl.as_mut() {
-        while { let b = v.len() as u32 * TICK_MS; if inclusive { b <= t } else { b < t } } { v.push([Tick::of(&ps[0]), Tick::of(&ps[1])]); }
+        while { let b = v.len() as u32 * TICK_MS; if inclusive { b <= t } else { b < t } } {
+            let mut row = [Tick::of(&ps[0]), Tick::of(&ps[1])];
+            for k in 0..2 { row[k].tick_max_ren = ren_peak[k].max(ps[k].ren); ren_peak[k] = ps[k].ren; }
+            v.push(row);
+        }
     }
 }
 
@@ -327,6 +334,8 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
     let MatchState { ps, rng, planned, rise_at, reseed, tl, wait } = s;
     let mut t_death: Option<u32> = None;
     let ell = game_rules().line_clear_ms;
+    // lock-level REN peak since the last timeline tick (used only when the timeline is on)
+    let mut ren_peak = [ps[0].ren, ps[1].ren];
     loop {
         for i in 0..2 { ps[i].clear_end = rise_at[i]; }
         // plan moves for players who are ready and have nothing planned
@@ -382,7 +391,7 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
                 for g in &ps[i].incoming { if g.confirm_at > w.last_wake_at { t_next = t_next.min(g.confirm_at); } }
             }
         }
-        tick_until(tl, ps, t_next.min(cfg.time_cap_ms), false);
+        tick_until(tl, ps, &mut ren_peak, t_next.min(cfg.time_cap_ms), false);
         // (1) time cap
         if t_next >= cfg.time_cap_ms { t_death.get_or_insert(cfg.time_cap_ms); break; }
         // (2) waits whose wake window ends now become planned locks (not woken)
@@ -411,6 +420,7 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
                 if t == t_next {
                     let st = &mut ps[i];
                     let (info, _) = apply_move_at(st, &mv, t, base);
+                    ren_peak[i] = ren_peak[i].max(st.ren);
                     st.confirm(t_next);
                     if info.attack > 0 { sends[i] = st.cancel(info.attack); st.sent += sends[i]; }
                     planned[i] = None;
@@ -462,7 +472,7 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
     // timeline missed it (adversarial review 2)
     let t_end = t_death.unwrap_or_else(|| (0..2).map(|i| planned[i].map(|p| p.0).or(wait[i].as_ref().map(|w| w.plan.lt)).unwrap_or(ps[i].ready_at)).min().unwrap_or(0));
     // the final state at the ticks up to the end (a dead player shows alive = false from its death on)
-    tick_until(tl, ps, t_end.min(cfg.time_cap_ms), true);
+    tick_until(tl, ps, &mut ren_peak, t_end.min(cfg.time_cap_ms), true);
     let winner = match (ps[0].alive, ps[1].alive) { (true, false) => Some(0), (false, true) => Some(1), _ => None };
     Some(MatchResult { winner, time_ms: t_end.min(cfg.time_cap_ms), pieces: [ps[0].pieces, ps[1].pieces],
                   sent: [ps[0].sent, ps[1].sent], received: [ps[0].received, ps[1].received], attack: [ps[0].attack_total, ps[1].attack_total],
@@ -473,4 +483,64 @@ pub fn match_run(bots: &mut [Box<dyn Bot>; 2], cfg: &MatchConfig, s: &mut MatchS
 fn check_plan(p: &WaitPlan, now: u32, side: usize) {
     assert!(now < p.t_b && p.t_b <= p.lt && p.lt <= p.deadline,
             "side{side}: bad wait plan at {now}: t_b {} lt {} deadline {}", p.t_b, p.lt, p.deadline);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{Board, Placement};
+    use crate::piece::Spin;
+
+    /// A fixed-schedule bot for the tick_max_ren test: side 0 clears a fuel row with an I piece at 1100 ms
+    /// (REN 0), then breaks the REN with a non-clearing lock at 1800 ms, both strictly between the 1000 and
+    /// 2000 ms ticks.
+    struct ScriptBot { side: usize, locks: u32 }
+    impl Bot for ScriptBot {
+        fn name(&self) -> String { "script".into() }
+        fn choose(&mut self, _v: &View) -> Option<Move> { None }
+        fn choose_action(&mut self, v: &View) -> Option<Action> {
+            let (lt, piece, x, y) = if self.side == 0 {
+                match self.locks {
+                    0 => (1100, Piece::I, 4, 0),
+                    1 => (1800, Piece::I, 4, 10), // non-clearing: breaks the REN before the 2000 ms tick
+                    _ => (v.now + 500, Piece::I, 4, 10),
+                }
+            } else {
+                (v.now + 300, Piece::O, 1, 0)
+            };
+            self.locks += 1;
+            let mv = Move { pl: Placement { piece, rot: 0, x, y, spin: Spin::None }, hold: false, inputs: 1, soft_rows: 0, time_ms: 50 };
+            Some(Action::Lock { mv, lt, base_time_ms: 50 })
+        }
+    }
+
+    #[test]
+    fn tick_max_ren_captures_ren_inside_a_tick_interval() {
+        let mut bots: [Box<dyn Bot>; 2] = [Box::new(ScriptBot { side: 0, locks: 0 }), Box::new(ScriptBot { side: 1, locks: 0 })];
+        let cfg = MatchConfig { seed: 7, time_cap_ms: 2100, ..Default::default() };
+        let mut st = match_start(&mut bots, &cfg);
+        // side 0: a 4-wide well with one fuel row and I pieces only
+        st.ps[0].board = Board::from_strings(&["###....###"]);
+        st.ps[0].current = Piece::I;
+        st.ps[0].queue = vec![Piece::I; 5];
+        st.ps[0].seen = vec![Piece::I; 6];
+        // side 1: empty board with O pieces, never clears
+        st.ps[1].board = Board::default();
+        st.ps[1].current = Piece::O;
+        st.ps[1].queue = vec![Piece::O; 5];
+        st.ps[1].seen = vec![Piece::O; 6];
+        st.tl = Some(Vec::new());
+        let r = match_run(&mut bots, &cfg, &mut st, None).unwrap();
+        assert_eq!(r.time_ms, 2100);
+        let tl = st.tl.as_ref().unwrap();
+        assert_eq!(tl.len(), 3, "ticks at 0, 1000 and 2000 ms");
+        // at 1000 ms nothing has cleared yet; at 2000 ms the REN already broke (ren = -1) but reached 0 in between
+        assert_eq!(tl[1][0].ren, -1);
+        assert_eq!(tl[1][0].tick_max_ren, -1);
+        assert_eq!(tl[2][0].ren, -1);
+        assert_eq!(tl[2][0].tick_max_ren, 0);
+        assert!(tl[2][0].tick_max_ren > tl[2][0].ren);
+        // the opponent never cleared: no REN either way
+        for t in tl { assert_eq!(t[1].ren, -1); assert_eq!(t[1].tick_max_ren, -1); }
+    }
 }

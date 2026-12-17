@@ -1460,7 +1460,8 @@ pub mod switch {
         fn apply_candidate(&mut self, v: &View, mv: Move, cmode: CandMode) -> Option<Move> {
             let old = self.mode;
             match cmode {
-                CandMode::Normal => {
+                CandMode::Normal | CandMode::Pc => {
+                    // Pc (perfect-clear first move) has no switch mode of its own here: it ends/keeps Normal
                     if old == Mode::Stack {
                         self.mode = Mode::Normal;
                         self.last_end = (self.n + 1).max(1);

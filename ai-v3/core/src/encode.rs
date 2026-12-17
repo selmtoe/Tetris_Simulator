@@ -14,10 +14,9 @@ use crate::board::Board;
 use crate::game::{bag_left_kinds, PlayerState};
 use crate::piece::Piece;
 
-/// 4 (2026-12-17, WAIT-THEORY 9): wait candidates by deadline kind with t_b / own garbage confirming by the lock /
-/// opponent's forecast send until the lock; the woken-turn block (why woken, the falling piece's state); clear-delay
-/// end and garbage already due counted as confirmed.
-pub const ENCODE_VERSION: u32 = 4;
+/// 5 (2026-12-17, P1): `CandMode::Pc` (perfect-clear candidates), `Tools.ren_filled` (skip the max-REN tool when
+/// the caller already filled it), and `opp_burst` filled from `ren_feat_player(opp).exp_attack` when left zero.
+pub const ENCODE_VERSION: u32 = 5;
 
 /// Board rows given to the net (rows above are empty in any live position; the spawn zone is row 20..21).
 pub const ROWS: usize = 24;
@@ -61,6 +60,8 @@ pub struct Tools {
     pub well1: u8,
     /// woken-turn block (WAIT-THEORY 8, 9): all zero at a normal turn
     pub wake: WakeFeat,
+    /// true when the caller already populated ren_vis / ren_exp / opp_burst (not encoded)
+    pub ren_filled: bool,
 }
 
 /// A turn at which a waiting piece was woken: why, and the falling piece's state on its route (`stall-algo` PieceNow).
@@ -83,8 +84,8 @@ pub const STATE: usize = 2 * SIDE + TOOLS + GLOBAL;
 
 /// Candidate modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CandMode { Normal = 0, StartStack = 1, Stack = 2, Fire = 3, Ren = 4, Abort = 5 }
-pub const CAND_MODES: usize = 6;
+pub enum CandMode { Normal = 0, StartStack = 1, Stack = 2, Fire = 3, Ren = 4, Abort = 5, Pc = 6 }
+pub const CAND_MODES: usize = 7;
 
 /// Wait candidates by deadline (WAIT-THEORY 5): the plain move, the longest stall, just before one of own garbage
 /// packets confirms, just before the opponent's clear delay ends, just before the time cap.
@@ -190,11 +191,18 @@ fn side(p: &PlayerState, now: u32, out: &mut Vec<f32>) {
     out.push(now.saturating_sub(p.last_lock).min(5000) as f32 / 1000.0);
 }
 
-/// Max-REN tool slots for both players (`renfeat`): ([visible REN lengths], [expected REN lengths]).
-pub fn ren_tools(me: &PlayerState, opp: &PlayerState) -> ([f32; 2], [f32; 2]) {
+/// Max-REN tool slots for both players (`renfeat`): ([visible REN lengths], [expected REN lengths]), plus the
+/// opponent's expected REN burst attack (the same numbers, computed with exactly one `ren_feat_player` call per side).
+pub fn ren_tools_full(me: &PlayerState, opp: &PlayerState) -> ([f32; 2], [f32; 2], f32) {
     let a = crate::renfeat::ren_feat_player(me);
     let b = crate::renfeat::ren_feat_player(opp);
-    ([a.vis_len as f32, b.vis_len as f32], [a.exp_len, b.exp_len])
+    ([a.vis_len as f32, b.vis_len as f32], [a.exp_len, b.exp_len], b.exp_attack)
+}
+
+/// Max-REN tool slots for both players (`renfeat`): ([visible REN lengths], [expected REN lengths]).
+pub fn ren_tools(me: &PlayerState, opp: &PlayerState) -> ([f32; 2], [f32; 2]) {
+    let (v, e, _) = ren_tools_full(me, opp);
+    (v, e)
 }
 
 /// The position from `me`'s side. Appends exactly `STATE` values.
@@ -205,12 +213,15 @@ pub fn encode_state(me: &PlayerState, opp: &PlayerState, now: u32, t: &Tools, ou
     out.push(t.fc_lines / 10.0); out.push(t.fc_early / 10.0);
     for x in t.fc10_mean { out.push(x / 10.0); }
     for x in t.fc10_top { out.push(x / 10.0); }
-    out.push(t.opp_burst / 10.0);
-    // max-REN tool: compute both sides from the positions unless the caller already filled the slots
-    let (ren_vis, ren_exp) = if t.ren_vis == [0.0; 2] || t.ren_exp == [0.0; 2] {
-        let (cv, ce) = ren_tools(me, opp);
-        (if t.ren_vis == [0.0; 2] { cv } else { t.ren_vis }, if t.ren_exp == [0.0; 2] { ce } else { t.ren_exp })
+    // max-REN tool: compute both sides from the positions once unless the caller already filled the slots;
+    // `opp_burst` falls back to the opponent's expected REN burst attack from the same `renfeat` call
+    let mut opp_burst = t.opp_burst;
+    let (ren_vis, ren_exp) = if !t.ren_filled && t.ren_vis == [0.0; 2] && t.ren_exp == [0.0; 2] {
+        let (cv, ce, burst) = ren_tools_full(me, opp);
+        if opp_burst == 0.0 { opp_burst = burst; }
+        (cv, ce)
     } else { (t.ren_vis, t.ren_exp) };
+    out.push(opp_burst / 10.0);
     for x in ren_vis { out.push(x / 10.0); }
     for x in ren_exp { out.push(x / 10.0); }
     out.push(t.pc_ok as u8 as f32); out.push(t.pc_pieces / 10.0);
@@ -295,6 +306,54 @@ mod tests {
         assert_eq!(&cv[w0..w0 + WAIT_KINDS], &[0.0, 1.0, 0.0, 0.0, 0.0]);
         assert!((cv[w0 + WAIT_KINDS] - 1.2).abs() < 1e-6);
         assert!((cv[w0 + WAIT_KINDS + 2] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn layout_sizes_and_pc_mode() {
+        assert_eq!((ROWS, COLS, PLANE, COL_FEATS, COLSUM), (24, 10, 240, 3, 30));
+        assert_eq!((SIDE_SCALARS, SIDE, WAKE, TOOLS, GLOBAL), (88, 358, 18, 62, 2));
+        assert_eq!((STATE, CAND_MODES, WAIT_KINDS, CAND), (780, 7, 5, 299));
+        assert_eq!(CandMode::Pc as usize, 6);
+        let c = CandInfo { mode: CandMode::Pc, hold: false, time_ms: 50, lines: 0, attack: 0, after: Board::default(), line_len: 1, rose: 0, dies: false, search_value: 0.0,
+                           wait: WaitKind::None, tb_ms: 0, confirm_by_lock: 0, opp_wait_attack: 0.0, plan: None };
+        let mut cv = Vec::new();
+        encode_cand(&c, &mut cv);
+        assert_eq!(cv.len(), CAND);
+        assert_eq!(&cv[..CAND_MODES], &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn ren_filled_skips_recomputation_and_opp_burst_is_filled() {
+        // a 4-wide well with six I pieces: visible REN 6, expected REN 6, expected attack 14 (PC on the last clear)
+        let me = PlayerState::new(5, 5);
+        let mut opp = PlayerState::new(6, 5);
+        opp.board = Board::from_strings(&["###....###"; 6]);
+        opp.current = Piece::I;
+        opp.queue = vec![Piece::I; 5];
+        opp.seen = vec![Piece::I; 6];
+        let burst_off = 2 * SIDE + 2 + 2 * FC10_SECS;
+        let ren_off = burst_off + 1;
+        let want = crate::renfeat::ren_feat_player(&opp);
+        assert_eq!(want.vis_len, 6);
+        assert!((want.exp_attack - 14.0).abs() < 1e-6);
+        let mut v = Vec::new();
+        encode_state(&me, &opp, 1000, &Tools::default(), &mut v);
+        assert_eq!(v.len(), STATE);
+        assert!((v[burst_off] - 1.4).abs() < 1e-6, "opp_burst {}", v[burst_off]);
+        assert!((v[ren_off + 1] - 0.6).abs() < 1e-6, "opp vis {}", v[ren_off + 1]);
+        // ren_filled: caller-provided slots are used verbatim and nothing is recomputed (opp_burst stays 0)
+        let t = Tools { ren_vis: [1.0, 0.0], ren_exp: [2.0, 0.0], ren_filled: true, ..Default::default() };
+        let mut w = Vec::new();
+        encode_state(&me, &opp, 1000, &t, &mut w);
+        assert_eq!(w.len(), STATE);
+        assert_eq!(w[burst_off], 0.0);
+        assert_eq!(&w[ren_off..ren_off + 4], &[0.1, 0.0, 0.2, 0.0]);
+        // an explicit opp_burst is kept even when the REN slots are computed
+        let t2 = Tools { opp_burst: 7.0, ..Default::default() };
+        let mut u = Vec::new();
+        encode_state(&me, &opp, 1000, &t2, &mut u);
+        assert!((u[burst_off] - 0.7).abs() < 1e-6);
+        assert!((u[ren_off + 1] - 0.6).abs() < 1e-6);
     }
 
     #[test]

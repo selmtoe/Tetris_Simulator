@@ -17,34 +17,10 @@ use v3core::vnet::{wdl_probs, Scratch, VNet};
 /// k = 600, as in the other candidate tools).
 pub const SEARCH_SCALE: f32 = 600.0;
 
-/// A valid random-weights VNet file with the default model shape (`train/az_model.py` defaults), for smoke
-/// tests (`azcheck rand <out> [seed]`): every weight in [-0.01, 0.01), deterministic for a seed.
+/// A valid random-weights VNet file with the default v3 Conv2d model shape, for smoke tests: delegates to
+/// `v3core::vnet::random_v3_bytes` (deterministic for a seed, weights in [-0.02, 0.02)).
 pub fn random_weights_bytes(seed: u32) -> Vec<u8> {
-    let (c1, c2, hs, hc, hj, naux) = (32usize, 32usize, 256usize, 128usize, 128usize, 4usize);
-    let col_in = v3core::encode::ROWS + v3core::encode::COL_FEATS;
-    let cols = v3core::encode::COLS;
-    let tr = c2 * cols;
-    let side_scalars = v3core::encode::SIDE - v3core::encode::PLANE - v3core::encode::COLSUM;
-    let state_rest = v3core::encode::STATE - 2 * v3core::encode::SIDE;
-    let cand_pre = v3core::encode::CAND_MODES + 1 + 1 + 5 + 1;
-    let cand_post = v3core::encode::CAND - cand_pre - v3core::encode::PLANE - v3core::encode::COLSUM;
-    let in_s = 2 * tr + 2 * side_scalars + state_rest;
-    let in_c = tr + cand_pre + cand_post;
-    let mut b = Vec::new();
-    b.extend_from_slice(b"V3AZ");
-    for x in [1u32, v3core::encode::ENCODE_VERSION, v3core::encode::STATE as u32, v3core::encode::CAND as u32,
-              c1 as u32, c2 as u32, hs as u32, hc as u32, hj as u32, naux as u32] {
-        b.extend_from_slice(&x.to_le_bytes());
-    }
-    let n = c1 * col_in * 3 + c1 + c2 * c1 * 3 + c2 + hs * in_s + hs + hc * in_c + hc
-        + hj * (hs + hc) + hj + 3 * hj + 3 + naux * hj + naux + hj + 1;
-    let mut r = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-    for _ in 0..n {
-        r = r.wrapping_mul(1664525).wrapping_add(1013904223);
-        let x = ((r >> 8) as f32 / (1 << 24) as f32 - 0.5) * 0.02;
-        b.extend_from_slice(&x.to_le_bytes());
-    }
-    b
+    v3core::vnet::random_v3_bytes(seed)
 }
 
 pub struct VNetChooser {
