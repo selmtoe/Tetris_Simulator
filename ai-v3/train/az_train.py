@@ -46,6 +46,84 @@ from az_data import (
 from az_model import AzNet, ROOT, load_layout
 
 
+# ---------------------------------------------------------------------- near-horizon targets
+def compute_horizon_targets(ds, horizon_ms):
+    """Relabel every dataset record into the near-horizon target `WDL_H = [kill_H, alive_H, die_H]`.
+
+    Returns `(cls_h, v_valid_h)` as numpy arrays over `0..len(ds)-1`:
+      * records are grouped by the game key `(dirname(abspath(ds.paths[ds.file_idx[i]])), game_id[i])`
+        -- NEVER bare game_id, because multiple cache directories share game_id 0..N-1;
+      * `dt = max(t_ms over the game) - t_ms[i]`;
+      * kill_H (class 0) when `result > 0 and dt <= H`;
+      * die_H (class 2) when `result < 0` and (normally) `dt <= H`; for `H == 20000` an uncensored
+        record uses the exact `died20` auxiliary target `aux[:, 0] > 0.5` instead;
+      * alive_H (class 1) otherwise;
+      * time-cap draws are censored (`v_valid_h[i] = False`) when `result == 0 and dt < H`, and for
+        `H <= 20000` any record flagged `FLAG_CENSORED_20S` is censored.
+    With `horizon_ms <= 0` the legacy full-game classes `(win=0, draw=1, loss=2)` are returned with
+    every row valid (bit-compatible legacy labels).
+    """
+    H = int(horizon_ms)
+    N = len(ds)
+    result = np.asarray(ds.result, dtype=np.int64).reshape(-1)
+    flags = np.asarray(ds.flags, dtype=np.uint32).reshape(-1)
+    if N == 0:
+        return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=bool)
+    if H <= 0:
+        cls = np.where(result > 0, 0, np.where(result < 0, 2, 1)).astype(np.int64)
+        return cls, np.ones((N,), dtype=bool)
+
+    t_ms = np.asarray(ds.t_ms, dtype=np.int64).reshape(-1)
+    game_id = np.asarray(ds.game_id, dtype=np.int64).reshape(-1)
+    aux = np.asarray(ds.aux, dtype=np.float64)
+    if aux.ndim == 1:
+        aux = aux.reshape(-1, 1)
+    if aux.shape[0] != N:
+        raise ValueError(f"aux rows {aux.shape[0]} != records {N}")
+
+    # Directory ids per file path: the game key is (dirname(abspath(file)), game_id).
+    dir_ids = np.zeros(N, dtype=np.int64)
+    paths = getattr(ds, "paths", None)
+    file_idx = getattr(ds, "file_idx", None)
+    if paths is not None and file_idx is not None and len(paths) > 0:
+        fi = np.asarray(file_idx, dtype=np.int64).reshape(-1)
+        if fi.shape[0] == N and fi.min() >= 0 and fi.max() < len(paths):
+            dir_map = {}
+            per_file = np.empty(len(paths), dtype=np.int64)
+            for j, p in enumerate(paths):
+                d = os.path.dirname(os.path.abspath(p))
+                if d not in dir_map:
+                    dir_map[d] = len(dir_map)
+                per_file[j] = dir_map[d]
+            dir_ids = per_file[fi]
+    keys = np.empty(N, dtype=[("dir", np.int64), ("game", np.int64)])
+    keys["dir"] = dir_ids
+    keys["game"] = game_id
+    _uniq, inverse = np.unique(keys, return_inverse=True)
+    inverse = np.asarray(inverse, dtype=np.int64).reshape(-1)
+    t_end = np.zeros(int(inverse.max()) + 1, dtype=np.int64)
+    np.maximum.at(t_end, inverse, t_ms)
+    dt = t_end[inverse] - t_ms
+
+    r = result
+    cens20 = (flags & np.uint32(FLAG_CENSORED_20S)) != 0
+    cls_h = np.ones((N,), dtype=np.int64)
+    # r > 0 and dt <= H -> kill_H; r > 0 with dt > H -> alive_H (class 1 default).
+    cls_h[(r > 0) & (dt <= H)] = 0
+    loss = r < 0
+    if H == 20000:
+        exact = loss & (~cens20)
+        cls_h[exact] = np.where(aux[exact, 0] > 0.5, 2, 1)
+        other = loss & cens20
+        cls_h[other] = np.where(dt[other] <= H, 2, 1)
+    else:
+        cls_h[loss] = np.where(dt[loss] <= H, 2, 1)
+    # r == 0 stays alive_H (class 1).
+    censored = ((r == 0) & (dt < H)) | ((H <= 20000) & cens20)
+    v_valid_h = ~censored
+    return cls_h.astype(np.int64), v_valid_h.astype(bool)
+
+
 # ---------------------------------------------------------------------- losses
 def _policy_active_mask(policy, owner, num_positions=None):
     """Return bool [B] active positions: >=2 valid rows and sum(valid policy) > 0.5."""
@@ -126,8 +204,12 @@ def aux_loss(v_aux, aux_t, flags, d20_weight=1.0, a30_weight=1.0, r60_weight=1.0
     return total
 
 
-def q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls, fork_only=False):
-    """Per-supervised-row Q loss: fork soft CE rows + (unless fork_only) trajectory chosen-row CE rows."""
+def q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls, fork_only=False, v_valid=None):
+    """Per-supervised-row Q loss: fork soft CE rows + (unless fork_only) trajectory chosen-row CE rows.
+
+    With `v_valid` (near-horizon mode) non-fork trajectory rows whose label is censored are skipped;
+    fork rows with `cand_wdl[:, 0] >= 0` are always supervised directly by `cand_wdl`.
+    """
     M = q_wdl.shape[0]
     terms = []
     if M > 0:
@@ -138,6 +220,8 @@ def q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls, fork_only=False
     is_fork = (flags.to(torch.long) & FLAG_HAS_CAND_WDL) != 0
     ch = chosen_row.long()
     traj = (~is_fork) & (ch >= 0)
+    if v_valid is not None:
+        traj = traj & v_valid.to(torch.bool)
     if fork_only:
         traj = torch.zeros_like(traj)
     if bool(traj.any().item()):
@@ -149,10 +233,12 @@ def q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls, fork_only=False
     return torch.cat(terms)
 
 
-def q_loss(q_wdl, v_wdl, owner, cand_wdl, flags, chosen_row, cls, dq_reg=1e-4, fork_only=False):  # noqa: E501
+def q_loss(q_wdl, v_wdl, owner, cand_wdl, flags, chosen_row, cls, dq_reg=1e-4, fork_only=False,
+           v_valid=None):  # noqa: E501
     """Supervised Q loss (mean over all supervised Q rows, 0 if none) + dq regularization."""
     owner = owner.long()
-    losses = q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls, fork_only=fork_only)
+    losses = q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls, fork_only=fork_only,
+                                 v_valid=v_valid)
     if losses.numel() > 0:
         total = losses.mean()
     else:
@@ -215,20 +301,28 @@ def _pearson_r(x, y):
     return r if math.isfinite(r) else float("nan")
 
 
-def evaluate(net, ds, indices, batch_size=256, device=None, state_only=False):
+def evaluate(net, ds, indices, batch_size=256, device=None, state_only=False,
+             cls_h=None, v_valid_h=None):
     """Validate `net` over record indices of an AzDataset; returns metric dict.
 
     With state_only=True only the V branch is evaluated: candidate/fork metrics are NaN and
-    their row/position counts are 0.
+    their row/position counts are 0.  With cls_h / v_valid_h (near-horizon mode) the state
+    value metrics are computed strictly over v_valid rows using cls_h, and non-fork Q rows with
+    censored labels are skipped.
     """
     indices = np.asarray(indices, dtype=np.int64).reshape(-1)
     if device is None:
         device = next(net.parameters()).device
+    horizon = cls_h is not None
+    if horizon and v_valid_h is None:
+        v_valid_h = np.ones((int(np.asarray(cls_h).shape[0]),), dtype=bool)
     net.eval()
     v_ce_sum = 0.0
     brier_sum = 0.0
     n_positions = 0
+    n_valid = 0
     loss_scores, loss_true = [], []
+    win_scores, win_true = [], []
     d20_scores, d20_true = [], []
     q_ce_sum, q_rows = 0.0, 0
     pol_loss_sum, pol_active_pos = 0.0, 0
@@ -245,9 +339,16 @@ def evaluate(net, ds, indices, batch_size=256, device=None, state_only=False):
             batch = ds.fetch_batch(idx, state_only=bool(state_only))
             st = torch.from_numpy(np.ascontiguousarray(batch["state"], dtype=np.float32)).to(device)
             res_np = batch["result"].astype(np.int64)
-            res = torch.from_numpy(np.ascontiguousarray(res_np)).to(device)
-            cls = torch.where(res > 0, torch.zeros_like(res),
-                              torch.where(res < 0, torch.full_like(res, 2), torch.ones_like(res))).long()
+            if horizon:
+                cls_np = np.asarray(cls_h, dtype=np.int64)[idx]
+                vv_np = np.asarray(v_valid_h, dtype=bool)[idx]
+                cls = torch.from_numpy(np.ascontiguousarray(cls_np)).long().to(device)
+                vv = torch.from_numpy(np.ascontiguousarray(vv_np)).to(device)
+            else:
+                res = torch.from_numpy(np.ascontiguousarray(res_np)).to(device)
+                cls = torch.where(res > 0, torch.zeros_like(res),
+                                  torch.where(res < 0, torch.full_like(res, 2), torch.ones_like(res))).long()
+                vv = None
             flags_np = batch["flags"]
             aux_np = batch["aux"].astype(np.float32)
             if state_only:
@@ -263,13 +364,34 @@ def evaluate(net, ds, indices, batch_size=256, device=None, state_only=False):
                 v_wdl, v_aux, q_wdl, pol = net(st, ca, owner, detach_v=False)
             B = int(st.shape[0])
 
-            v_ce_sum += float(F.cross_entropy(v_wdl, cls, reduction="sum").detach().cpu())
-            probs = F.softmax(v_wdl, dim=-1)
-            onehot = F.one_hot(cls, 3).float()
-            brier_sum += float(((probs - onehot) ** 2).sum(dim=-1).sum().detach().cpu())
             n_positions += B
-            loss_scores.append(probs[:, 2].detach().cpu().numpy())
-            loss_true.append(res_np == -1)
+            if horizon:
+                # State value metrics strictly over v_valid == True rows, using cls_h.
+                if bool(vv.any().item()):
+                    v_wdl_v = v_wdl[vv]
+                    cls_v = cls[vv]
+                    v_ce_sum += float(F.cross_entropy(v_wdl_v, cls_v, reduction="sum").detach().cpu())
+                    probs_v = F.softmax(v_wdl_v, dim=-1)
+                    onehot_v = F.one_hot(cls_v, 3).float()
+                    brier_sum += float(((probs_v - onehot_v) ** 2).sum(dim=-1).sum().detach().cpu())
+                    nv = int(vv.sum().item())
+                    n_valid += nv
+                    p_v = probs_v.detach().cpu().numpy()
+                    c_v = cls_v.detach().cpu().numpy()
+                    loss_scores.append(p_v[:, 2])
+                    loss_true.append(c_v == 2)
+                    win_scores.append(p_v[:, 0])
+                    win_true.append(c_v == 0)
+            else:
+                v_ce_sum += float(F.cross_entropy(v_wdl, cls, reduction="sum").detach().cpu())
+                probs = F.softmax(v_wdl, dim=-1)
+                onehot = F.one_hot(cls, 3).float()
+                brier_sum += float(((probs - onehot) ** 2).sum(dim=-1).sum().detach().cpu())
+                p = probs.detach().cpu().numpy()
+                loss_scores.append(p[:, 2])
+                loss_true.append(res_np == -1)
+                win_scores.append(p[:, 0])
+                win_true.append(res_np > 0)
 
             unc20 = (flags_np & FLAG_CENSORED_20S) == 0
             if bool(np.any(unc20)):
@@ -280,7 +402,8 @@ def evaluate(net, ds, indices, batch_size=256, device=None, state_only=False):
             if state_only:
                 continue
 
-            ql = q_supervised_losses(q_wdl, cw_t, flags, chosen_row_t, cls)
+            ql = q_supervised_losses(q_wdl, cw_t, flags, chosen_row_t, cls,
+                                     v_valid=vv if horizon else None)
             if ql.numel() > 0:
                 q_ce_sum += float(ql.sum().detach().cpu())
                 q_rows += int(ql.numel())
@@ -362,6 +485,9 @@ def evaluate(net, ds, indices, batch_size=256, device=None, state_only=False):
 
     loss_auc = (roc_auc_mann_whitney(np.concatenate(loss_true), np.concatenate(loss_scores))
                 if loss_scores else float("nan"))
+    win_auc = (roc_auc_mann_whitney(np.concatenate(win_true), np.concatenate(win_scores))
+               if win_scores else float("nan"))
+    v_denom = n_valid if horizon else n_positions
     if d20_scores:
         died20_auc = roc_auc_mann_whitney(np.concatenate(d20_true), np.concatenate(d20_scores))
     else:
@@ -377,9 +503,10 @@ def evaluate(net, ds, indices, batch_size=256, device=None, state_only=False):
     fork_r = _pearson_r(fork_pred, fork_tgt)
     fork_top1 = float(fork_top1_hits / fork_top1_pos) if fork_top1_pos > 0 else float("nan")
     return {
-        "val_v_ce": _mean(v_ce_sum, n_positions),
-        "val_v_brier": _mean(brier_sum, n_positions),
+        "val_v_ce": _mean(v_ce_sum, v_denom),
+        "val_v_brier": _mean(brier_sum, v_denom),
         "val_loss_auc": loss_auc,
+        "val_win_auc": win_auc,
         "val_died20_auc": died20_auc,
         "val_q_ce": _mean(q_ce_sum, q_rows),
         "val_pol_ce": _mean(pol_loss_sum, pol_active_pos),
@@ -402,7 +529,7 @@ def evaluate(net, ds, indices, batch_size=256, device=None, state_only=False):
 
 
 def format_metrics(metrics):
-    keys = ["val_v_ce", "val_v_brier", "val_loss_auc", "val_died20_auc",
+    keys = ["val_v_ce", "val_v_brier", "val_loss_auc", "val_win_auc", "val_died20_auc",
             "val_q_ce", "val_pol_ce", "val_q_score_std", "val_chosen_rank"]
     parts = []
     for k in keys:
@@ -512,7 +639,8 @@ def _parse_int_tuple(s):
     return tuple(int(part.strip()) for part in s.split(",") if part.strip() != "")
 
 
-def _to_torch_batch(batch, device, pin_memory=False, non_blocking=False):
+def _to_torch_batch(batch, device, pin_memory=False, non_blocking=False,
+                    idx=None, cls_h=None, v_valid_h=None):
     def _conv(arr, dtype):
         t = torch.from_numpy(np.ascontiguousarray(arr, dtype=dtype))
         if pin_memory:
@@ -530,8 +658,18 @@ def _to_torch_batch(batch, device, pin_memory=False, non_blocking=False):
     policy = _conv(batch["policy"], np.float32)
     cand_wdl = _conv(batch["cand_wdl"], np.float32)
     chosen_row = _conv(batch["chosen_row"], np.int64)
-    return dict(st=st, ca=ca, owner=owner, flags=flags, cls=cls, aux=aux,
-                policy=policy, cand_wdl=cand_wdl, chosen_row=chosen_row)
+    out = dict(st=st, ca=ca, owner=owner, flags=flags, cls=cls, aux=aux,
+               policy=policy, cand_wdl=cand_wdl, chosen_row=chosen_row)
+    if cls_h is not None and idx is not None:
+        idx_np = np.asarray(idx, dtype=np.int64).reshape(-1)
+        cls_np = np.asarray(cls_h, dtype=np.int64)[idx_np]
+        out["cls"] = torch.from_numpy(np.ascontiguousarray(cls_np)).long().to(device)
+        if v_valid_h is not None:
+            vv_np = np.asarray(v_valid_h, dtype=bool)[idx_np]
+        else:
+            vv_np = np.ones((len(idx_np),), dtype=bool)
+        out["v_valid"] = torch.from_numpy(np.ascontiguousarray(vv_np)).to(device)
+    return out
 
 
 def _aux_kwargs(args):
@@ -561,13 +699,22 @@ def _batch_losses(net, tb, args):
     freeze_v = bool(getattr(args, "freeze_v", False))
     aux_kw = _aux_kwargs(args)
     B = int(st.shape[0])
+    v_valid = tb.get("v_valid")
+
+    def _v_ce(v_wdl):
+        if v_valid is not None:
+            vv = v_valid.to(torch.bool)
+            if bool(vv.any().item()):
+                return F.cross_entropy(v_wdl[vv], tb["cls"][vv])
+            return v_wdl.sum() * 0.0
+        if B > 0:
+            return F.cross_entropy(v_wdl, tb["cls"])
+        return v_wdl.sum() * 0.0
+
     if q_weight == 0.0 and pol_weight == 0.0:
         # V-only fast path: never execute the candidate branch.
         _, v_wdl, v_aux = net.eval_state(st)
-        if B > 0:
-            l_v = F.cross_entropy(v_wdl, tb["cls"])
-        else:
-            l_v = v_wdl.sum() * 0.0
+        l_v = _v_ce(v_wdl)
         l_aux, l_d20, l_a30, l_r60 = aux_loss(v_aux, tb["aux"], tb["flags"],
                                               return_parts=True, **aux_kw)
         total = args.wdl_weight * l_v + args.aux_weight * l_aux
@@ -593,16 +740,14 @@ def _batch_losses(net, tb, args):
         l_d20 = l_a30 = l_r60 = zero
     else:
         v_wdl, v_aux, q_wdl, pol = net(st, ca, owner, detach_v=True)
-        if B > 0:
-            l_v = F.cross_entropy(v_wdl, tb["cls"])
-        else:
-            l_v = v_wdl.sum() * 0.0
+        l_v = _v_ce(v_wdl)
         l_aux, l_d20, l_a30, l_r60 = aux_loss(v_aux, tb["aux"], tb["flags"],
                                               return_parts=True, **aux_kw)
 
     l_q = q_loss(q_wdl, v_wdl, owner, tb["cand_wdl"], tb["flags"],
                  tb["chosen_row"], tb["cls"], dq_reg=args.dq_reg,
-                 fork_only=bool(getattr(args, "q_fork_only", False)))
+                 fork_only=bool(getattr(args, "q_fork_only", False)),
+                 v_valid=v_valid)
     pol_policy = tb["policy"]
     if bool(getattr(args, "pol_fork_only", False)):
         has_fork_pos = (tb["flags"].to(torch.long) & FLAG_HAS_CAND_WDL) != 0
@@ -863,6 +1008,8 @@ def build_parser():
     ap.add_argument("--io", default=None, help="PyTorch check file (default: <out>.io)")
     ap.add_argument("--include-invalid", action="store_true", help="also train records without FLAG_LABEL_VALID")
     ap.add_argument("--wdl-weight", type=float, default=1.0)
+    ap.add_argument("--wdl-horizon-ms", type=int, default=0,
+                    help="near-horizon WDL_H targets in ms (0 = legacy full-game WDL, bit-identical)")
     ap.add_argument("--aux-weight", type=float, default=0.5)
     ap.add_argument("--q-weight", type=float, default=1.0)
     ap.add_argument("--pol-weight", type=float, default=0.0)
@@ -923,6 +1070,8 @@ def main(argv=None):
         raise SystemExit(f"--val-fold {args.val_fold} must satisfy 0 <= val_fold < val_mod ({args.val_mod})")
     if not (0.0 <= args.ema_decay < 1.0):
         raise SystemExit("--ema-decay must satisfy 0.0 <= ema_decay < 1.0")
+    if int(getattr(args, "wdl_horizon_ms", 0)) < 0:
+        raise SystemExit("--wdl-horizon-ms must be >= 0")
     for _wname in ("d20_weight", "a30_weight", "r60_weight"):
         if not (getattr(args, _wname) >= 0.0):
             raise SystemExit(f"--{_wname.replace('_', '-')} must be >= 0.0")
@@ -990,6 +1139,13 @@ def main(argv=None):
         res = ds.result.astype(np.int64)
         print(f"W/D/L share {np.mean(res > 0):.2f}/{np.mean(res == 0):.2f}/{np.mean(res < 0):.2f} "
               f"state_only {int(np.sum(ds.n_cands == 0))} val_mod {args.val_mod} val_fold {args.val_fold}")
+        cls_h = None
+        v_valid_h = None
+        if int(getattr(args, "wdl_horizon_ms", 0)) > 0:
+            cls_h, v_valid_h = compute_horizon_targets(ds, args.wdl_horizon_ms)
+            print(f"WDL_H horizon_ms={args.wdl_horizon_ms} kill/alive/die share "
+                  f"{np.mean(cls_h == 0):.2f}/{np.mean(cls_h == 1):.2f}/{np.mean(cls_h == 2):.2f} "
+                  f"v_valid {int(np.sum(v_valid_h))}/{N}")
 
         train_fork_mask = (flags_all[train_idx] & np.uint64(FLAG_HAS_CAND_WDL)) != 0
         fork_train = train_idx[train_fork_mask]
@@ -1135,11 +1291,11 @@ def main(argv=None):
         if ema is not None:
             with ema.apply_to(net):
                 metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
-                                   state_only=v_only)
+                                   state_only=v_only, cls_h=cls_h, v_valid_h=v_valid_h)
                 state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
             return metrics, state
         metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
-                           state_only=v_only)
+                           state_only=v_only, cls_h=cls_h, v_valid_h=v_valid_h)
         state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
         return metrics, state
 
@@ -1148,7 +1304,7 @@ def main(argv=None):
         # Baseline validation (reported for measurements; not a best-checkpoint candidate in epochs mode).
         if val_idx.size > 0:
             init_metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
-                                    state_only=v_only)
+                                    state_only=v_only, cls_h=cls_h, v_valid_h=v_valid_h)
             print(f"val init: {format_metrics(init_metrics)}")
 
         net.train()
@@ -1157,7 +1313,8 @@ def main(argv=None):
         if args.steps > 0:
             # exact step count; random batches with replacement-like sampling from train indices
             for step, (idx, batch) in enumerate(_batch_iter(_steps_index_iter())):
-                tb = _to_torch_batch(batch, device, pin_memory=pin, non_blocking=pin)
+                tb = _to_torch_batch(batch, device, pin_memory=pin, non_blocking=pin,
+                                     idx=idx, cls_h=cls_h, v_valid_h=v_valid_h)
                 total, l_v, l_aux, l_q, l_pol = _batch_losses(net, tb, args)
                 l_d20, l_a30, l_r60 = _get_aux_parts(args, l_aux)
                 opt.zero_grad(set_to_none=True)
@@ -1204,7 +1361,8 @@ def main(argv=None):
                         idx, batch = next(batch_it)
                     except StopIteration:
                         break
-                    tb = _to_torch_batch(batch, device, pin_memory=pin, non_blocking=pin)
+                    tb = _to_torch_batch(batch, device, pin_memory=pin, non_blocking=pin,
+                                         idx=idx, cls_h=cls_h, v_valid_h=v_valid_h)
                     fetch_t += time.perf_counter() - t_f0
                     t_s0 = time.perf_counter()
                     total, l_v, l_aux, l_q, l_pol = _batch_losses(net, tb, args)

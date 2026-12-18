@@ -84,19 +84,24 @@ impl Kinds {
 enum ScoreMode {
     Wdl,
     Near,
+    /// Pure empirical near-horizon WDL: `cand_wdl = forked_emp = [p_kill_H, p_alive_H, p_die_H]`,
+    /// `score = p_kill_H - lambda * p_die_H` (no hand-tuned proxy terms, no leaf VNet call).
+    Emp,
 }
 impl ScoreMode {
     fn parse(s: &str) -> Result<ScoreMode, String> {
         match s {
             "wdl" => Ok(ScoreMode::Wdl),
             "near" => Ok(ScoreMode::Near),
-            _ => Err(format!("--score: expected wdl|near, got {s:?}")),
+            "emp" => Ok(ScoreMode::Emp),
+            _ => Err(format!("--score: expected wdl|near|emp, got {s:?}")),
         }
     }
     fn name(self) -> &'static str {
         match self {
             ScoreMode::Wdl => "wdl",
             ScoreMode::Near => "near",
+            ScoreMode::Emp => "emp",
         }
     }
 }
@@ -133,6 +138,12 @@ struct Args {
     near_ren_w: f32,
     rollout_pred_stride: u32,
     rollout_surv_min_h: u32,
+    rollout_no_new_start: bool,
+    opp_pred_stride: u32,
+    boundary_sample: bool,
+    start_rule_limit: usize,
+    fire_rule_limit: usize,
+    stack_min_sp: u32,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -180,6 +191,12 @@ fn parse_args() -> Result<Args, String> {
         near_ren_w: 0.0,
         rollout_pred_stride: 4,
         rollout_surv_min_h: 10,
+        rollout_no_new_start: false,
+        opp_pred_stride: 1,
+        boundary_sample: false,
+        start_rule_limit: 1,
+        fire_rule_limit: 1,
+        stack_min_sp: 5,
     };
     let num = |v: &str, key: &str| -> Result<u64, String> {
         v.parse::<u64>().map_err(|_| format!("{key}: bad number {v:?}"))
@@ -200,6 +217,16 @@ fn parse_args() -> Result<Args, String> {
             }
             "--overwrite" => {
                 a.overwrite = true;
+                i += 1;
+                continue;
+            }
+            "--rollout-no-new-start" => {
+                a.rollout_no_new_start = true;
+                i += 1;
+                continue;
+            }
+            "--boundary-sample" => {
+                a.boundary_sample = true;
                 i += 1;
                 continue;
             }
@@ -233,6 +260,10 @@ fn parse_args() -> Result<Args, String> {
             "--near-ren-w" => a.near_ren_w = v.parse().map_err(|_| format!("--near-ren-w: bad value {v:?}"))?,
             "--rollout-pred-stride" => a.rollout_pred_stride = num(v, key)? as u32,
             "--rollout-surv-min-h" => a.rollout_surv_min_h = num(v, key)? as u32,
+            "--opp-pred-stride" => a.opp_pred_stride = num(v, key)? as u32,
+            "--start-rule-limit" => a.start_rule_limit = num(v, key)? as usize,
+            "--fire-rule-limit" => a.fire_rule_limit = num(v, key)? as usize,
+            "--stack-min-sp" => a.stack_min_sp = num(v, key)? as u32,
             _ => return Err(format!("unknown option {key}")),
         }
         i += 2;
@@ -270,6 +301,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.rollout_pred_stride < 1 {
         return Err("--rollout-pred-stride must be >= 1".into());
+    }
+    if a.opp_pred_stride < 1 {
+        return Err("--opp-pred-stride must be >= 1".into());
     }
     if a.normal_t_max < a.normal_t_min {
         return Err(format!(
@@ -413,6 +447,20 @@ fn clone_bots(bots: &[Box<dyn Bot>; 2]) -> [Box<dyn Bot>; 2] {
     [bots[0].box_clone(), bots[1].box_clone()]
 }
 
+/// Clone every public field of `MatchState` EXCEPT `tl` (always `None`), avoiding copying the growing
+/// per-second timeline vector. Used for the lightweight pre-decision snapshots of `--boundary-sample`.
+fn clone_match_state_no_tl(st: &MatchState) -> MatchState {
+    MatchState {
+        ps: st.ps.clone(),
+        rng: st.rng.clone(),
+        planned: st.planned,
+        rise_at: st.rise_at,
+        reseed: st.reseed,
+        tl: None,
+        wait: st.wait.clone(),
+    }
+}
+
 struct NoopBot;
 impl Bot for NoopBot {
     fn name(&self) -> String { "noop".into() }
@@ -429,6 +477,9 @@ struct RolloutSwitch {
     pred_allow_from: u32,
     pred_stride: u32,
     surv_min_h: u32,
+    /// Suppress V3_PRED on every Mode::Normal decision of the wrapped switch (no unintended new REN
+    /// starts during the rollout window). Mode::Stack keeps its V3_SURV=2 behavior intact.
+    no_new_start: bool,
 }
 impl RolloutSwitch {
     fn should_suppress_with(
@@ -436,6 +487,7 @@ impl RolloutSwitch {
         pred_allow_from: u32,
         pred_stride: u32,
         surv_min_h: u32,
+        no_new_start: bool,
         sw: &Switch,
         v: &View,
     ) -> bool {
@@ -447,6 +499,9 @@ impl RolloutSwitch {
         }
         match sw.mode {
             Mode::Normal => {
+                if no_new_start {
+                    return true;
+                }
                 if sw.skip_at.contains(&sw.n) {
                     return true;
                 }
@@ -487,6 +542,7 @@ impl RolloutSwitch {
             self.pred_allow_from,
             self.pred_stride,
             self.surv_min_h,
+            self.no_new_start,
             sw,
             v,
         )
@@ -506,11 +562,12 @@ impl RolloutSwitch {
     where
         F: FnOnce(&mut Box<dyn Bot>, &View) -> R,
     {
-        let (forced_dec, pred_allow_from, pred_stride, surv_min_h) = (
+        let (forced_dec, pred_allow_from, pred_stride, surv_min_h, no_new_start) = (
             self.forced_dec,
             self.pred_allow_from,
             self.pred_stride,
             self.surv_min_h,
+            self.no_new_start,
         );
         let (prev, suppress) = {
             let sw = self
@@ -525,6 +582,7 @@ impl RolloutSwitch {
                     pred_allow_from,
                     pred_stride,
                     surv_min_h,
+                    no_new_start,
                     sw,
                     v,
                 );
@@ -558,6 +616,7 @@ impl Bot for RolloutSwitch {
             pred_allow_from: self.pred_allow_from,
             pred_stride: self.pred_stride,
             surv_min_h: self.surv_min_h,
+            no_new_start: self.no_new_start,
         })
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
@@ -879,6 +938,23 @@ fn advantage_scores(forked: &[(usize, [f32; 3])], lambda: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Active target arrays for a score mode: `(scores, forked_targets)`.
+/// Wdl: soft leaf WDL scores/targets; Near: hand-tuned near scores with empirical targets;
+/// Emp: pure empirical near-horizon targets with S = p_kill_H - lambda * p_die_H.
+fn active_targets_for(
+    score: ScoreMode,
+    forked_wdl: &[(usize, [f32; 3])],
+    forked_emp: &[(usize, [f32; 3])],
+    near_scores: &[f32],
+    lambda: f32,
+) -> (Vec<f32>, Vec<(usize, [f32; 3])>) {
+    match score {
+        ScoreMode::Wdl => (advantage_scores(forked_wdl, lambda), forked_wdl.to_vec()),
+        ScoreMode::Near => (near_scores.to_vec(), forked_emp.to_vec()),
+        ScoreMode::Emp => (advantage_scores(forked_emp, lambda), forked_emp.to_vec()),
+    }
+}
+
 /// Boltzmann policy over explicit `(candidate_index, score)` pairs. Every entry not present in `scored` is
 /// masked with `POLICY_MASK` (-1.0).
 fn boltzmann_policy(n_cands: usize, scored: &[(usize, f32)], tau: f32) -> Vec<f32> {
@@ -983,7 +1059,11 @@ fn rollout_one(
         }));
         push_normal_skip_window(&mut sw.skip_at, sb.kind, opt.mode, sb.dec, a.normal_skip_n);
     }
-    if a.rollout_pred_stride > 1 || a.rollout_surv_min_h > 0 {
+    if a.rollout_pred_stride > 1
+        || a.rollout_surv_min_h > 0
+        || a.rollout_no_new_start
+        || a.opp_pred_stride > 1
+    {
         let allow_from = if sb.kind == Kind::NormalStart && opt.mode == CandMode::Normal {
             sb.dec.saturating_add(a.normal_skip_n)
         } else {
@@ -996,17 +1076,23 @@ fn rollout_one(
                 .is_some();
             if is_switch {
                 let old = std::mem::replace(&mut bots[idx], Box::new(NoopBot));
-                let (forced_dec, pred_allow_from) = if idx == sb.side {
-                    (Some(sb.dec), allow_from)
+                let (forced_dec, pred_allow_from, pred_stride, no_new_start) = if idx == sb.side {
+                    (
+                        Some(sb.dec),
+                        allow_from,
+                        a.rollout_pred_stride,
+                        a.rollout_no_new_start,
+                    )
                 } else {
-                    (None, 0)
+                    (None, 0, a.opp_pred_stride, false)
                 };
                 bots[idx] = Box::new(RolloutSwitch {
                     inner: old,
                     forced_dec,
                     pred_allow_from,
-                    pred_stride: a.rollout_pred_stride,
+                    pred_stride,
                     surv_min_h: a.rollout_surv_min_h,
+                    no_new_start,
                 });
             }
         }
@@ -1109,6 +1195,10 @@ struct PosStat {
     t: u32,
     side: usize,
     kind: Kind,
+    /// Observed production rule mode of this decision. Legacy sampling defaults to Normal for
+    /// NormalStart and Stack for StackStep; `--boundary-sample` stores the exact observed rule
+    /// (Normal/StartStack for Normal decisions, Stack/Fire/Abort for Stack decisions).
+    rule_mode: CandMode,
     sp: u32,
     has_pc: bool,
     pc_follow_hits: u64,
@@ -1127,6 +1217,11 @@ struct PosStat {
     near_me_danger_sum: f64,
     near_opp_danger_sum: f64,
     near_max_ren_sum: f64,
+    /// Pass-0 per-option empirical counts aligned with the option order: [kills, dies, alive]
+    /// (alive includes both-alive-at-horizon and simultaneous death).
+    opt_emp: Vec<[u64; 3]>,
+    /// Parallel option names (e.g. "normal", "start_stack", "pc", "stack", "fire", "abort").
+    opt_names: Vec<&'static str>,
 }
 
 struct GameEval {
@@ -1154,6 +1249,9 @@ fn evaluate_sample(
         match a.score {
             ScoreMode::Near if net.is_some() => Some(ScoreMode::Wdl),
             ScoreMode::Wdl => Some(ScoreMode::Near),
+            // Emp control: Wdl when a VNet leaf was evaluated, otherwise Near on the exact same rollouts.
+            ScoreMode::Emp if net.is_some() => Some(ScoreMode::Wdl),
+            ScoreMode::Emp => Some(ScoreMode::Near),
             _ => None,
         }
     } else {
@@ -1162,6 +1260,7 @@ fn evaluate_sample(
     let mut recs: Vec<Record> = Vec::new();
     let mut scores_by_pass: Vec<Vec<f32>> = Vec::new();
     let mut ctrl_scores_by_pass: Vec<Vec<f32>> = Vec::new();
+    let mut opt_emp_pass0: Vec<[u64; 3]> = Vec::new();
     let mut leaf_total = 0u64;
     let mut futures_total = 0u64;
     let mut pc_follow_total = 0u64;
@@ -1234,19 +1333,33 @@ fn evaluate_sample(
             .map(|o| (sum_near[o.ci] * inv) as f32)
             .collect();
         let wdl_scores = advantage_scores(&forked_wdl, a.lambda);
-        let (active_scores, active_wdls) = match a.score {
-            ScoreMode::Wdl => (wdl_scores.clone(), forked_wdl.clone()),
-            ScoreMode::Near => (near_scores.clone(), forked_emp.clone()),
-        };
+        let emp_scores = advantage_scores(&forked_emp, a.lambda);
+        let (active_scores, active_wdls) = active_targets_for(
+            a.score,
+            &forked_wdl,
+            &forked_emp,
+            &near_scores,
+            a.lambda,
+        );
         scores_by_pass.push(active_scores.clone());
         if let Some(cm) = ctrl_mode {
             let cs = match cm {
                 ScoreMode::Wdl => wdl_scores.clone(),
                 ScoreMode::Near => near_scores.clone(),
+                ScoreMode::Emp => emp_scores.clone(),
             };
             ctrl_scores_by_pass.push(cs);
         }
         if pass == 0 {
+            opt_emp_pass0 = sb
+                .opts
+                .iter()
+                .map(|o| {
+                    let m = sum_emp[o.ci];
+                    // sum_emp accumulates o.emp_wdl = [kill, alive, die]; store [kills, dies, alive].
+                    [m[0].round() as u64, m[2].round() as u64, m[1].round() as u64]
+                })
+                .collect();
             let scored: Vec<(usize, f32)> = sb
                 .opts
                 .iter()
@@ -1300,6 +1413,10 @@ fn evaluate_sample(
             t: sb.t,
             side: sb.side,
             kind: sb.kind,
+            rule_mode: match sb.kind {
+                Kind::NormalStart => CandMode::Normal,
+                Kind::StackStep => CandMode::Stack,
+            },
             sp: sb.sp,
             has_pc: sb.has_pc,
             pc_follow_hits: pc_follow_total,
@@ -1318,6 +1435,8 @@ fn evaluate_sample(
             near_me_danger_sum,
             near_opp_danger_sum,
             near_max_ren_sum,
+            opt_emp: opt_emp_pass0,
+            opt_names: sb.opts.iter().map(|o| o.name).collect(),
         },
     }
 }
@@ -1501,6 +1620,200 @@ fn run_game(
 
     if a.max_per_game == 0 || (normal_limit == 0 && stack_limit == 0 && max_pc_limit == 0) {
         finished = Some(match_run(&mut bots, &cfg, &mut st, None).expect("match ends"));
+    } else if a.boundary_sample {
+        // 1-step retrospective boundary sampling: clone the main game right before a production decision,
+        // execute exactly ONE decision step on the real main game, then label the clone with the observed
+        // rule mode (Normal/StartStack for Normal decisions, Stack/Fire/Abort for Stack decisions).
+        let start_rule_cap = if a.kinds != Kinds::Stack {
+            a.start_rule_limit
+        } else {
+            0
+        };
+        let fire_rule_cap = if a.kinds != Kinds::Normal {
+            a.fire_rule_limit
+        } else {
+            0
+        };
+        let mut regular_normal_count = 0usize;
+        let mut start_rule_count = 0usize;
+        let mut regular_stack_count = 0usize;
+        let mut fire_rule_count = 0usize;
+        let mut last_start_rule_dec: Option<u32> = None;
+        let mut last_fire_rule_dec: Option<u32> = None;
+
+        if let Some(r) = match_run(&mut bots, &cfg, &mut st, Some(0)) {
+            finished = Some(r);
+        }
+        while finished.is_none() {
+            let pend = pending_players(&st);
+            if pend.is_empty() {
+                finished = Some(match_run(&mut bots, &cfg, &mut st, None).expect("match ends"));
+                break;
+            }
+            let t_min = pend.iter().map(|p| p.1).min().unwrap_or(0);
+            let our_pending_t = if st.ps[side].alive
+                && st.planned[side].is_none()
+                && st.rise_at[side].is_none()
+                && st.wait[side].is_none()
+            {
+                Some(st.ps[side].ready_at)
+            } else {
+                None
+            };
+            let mut step_res: Option<MatchResult> = None;
+            if let Some(t_dec) = our_pending_t {
+                if t_dec == t_min && t_dec.saturating_add(a.horizon_ms) <= cfg.time_cap_ms {
+                    let (mode, n_dec, sp) = {
+                        let s = sw_of(&mut bots[side]);
+                        (s.mode, s.n, s.sp)
+                    };
+                    // Opportunistic PC bonus (same defensiveness as the legacy sampler: V3_PC never
+                    // runs in Normal rollouts, but the candidate list may still contain a Pc plan).
+                    let pc_bonus_eligible = a.kinds != Kinds::Stack
+                        && mode == Mode::Normal
+                        && pc_count < max_pc_limit
+                        && last_pc_dec.map_or(true, |d| n_dec >= d + 6)
+                        && bench::pc::plan_now(&st.ps[side], t_dec).is_some();
+                    let normal_snap = mode == Mode::Normal
+                        && (pc_bonus_eligible
+                            || (start_rule_count < start_rule_cap
+                                && t_dec >= a.normal_t_min
+                                && t_dec <= a.normal_t_max
+                                && last_start_rule_dec.map_or(true, |d| n_dec >= d + 6))
+                            || (regular_normal_count < normal_limit
+                                && regular_normal_count < plan.normal_targets.len()
+                                && t_dec >= plan.normal_targets[regular_normal_count]
+                                && last_normal.map_or(true, |d| n_dec >= d + 12)));
+                    let stack_snap = mode == Mode::Stack
+                        && sp >= 2
+                        && (fire_rule_count < fire_rule_cap
+                            || regular_stack_count < stack_limit);
+                    let pre_snap: Option<Pre> = if normal_snap || stack_snap {
+                        Some((clone_bots(&bots), clone_match_state_no_tl(&st)))
+                    } else {
+                        None
+                    };
+                    // Exactly one main-game decision step.
+                    step_res = match_run(&mut bots, &cfg, &mut st, Some(t_min.saturating_add(1)));
+                    let mode_after = sw_of(&mut bots[side]).mode;
+                    if let Some(mut pre) = pre_snap {
+                        // (kind, observed rule_mode, is_pc_bonus)
+                        let mut take: Option<(Kind, CandMode, bool)> = None;
+                        if mode == Mode::Normal {
+                            let rule_mode = if mode_after == Mode::Stack {
+                                CandMode::StartStack
+                            } else {
+                                CandMode::Normal
+                            };
+                            if pc_bonus_eligible {
+                                take = Some((Kind::NormalStart, rule_mode, true));
+                            } else if rule_mode == CandMode::StartStack
+                                && start_rule_count < start_rule_cap
+                                && last_start_rule_dec.map_or(true, |d| n_dec >= d + 6)
+                            {
+                                take = Some((Kind::NormalStart, rule_mode, false));
+                            } else if rule_mode == CandMode::Normal
+                                && regular_normal_count < normal_limit
+                                && regular_normal_count < plan.normal_targets.len()
+                                && t_dec >= plan.normal_targets[regular_normal_count]
+                                && last_normal.map_or(true, |d| n_dec >= d + 12)
+                            {
+                                take = Some((Kind::NormalStart, rule_mode, false));
+                            }
+                        } else {
+                            let rule_mode = match mode_after {
+                                Mode::Ren => CandMode::Fire,
+                                Mode::Normal | Mode::Done => CandMode::Abort,
+                                Mode::Stack => CandMode::Stack,
+                            };
+                            let well = sw_of(&mut pre.0[side]).stack.w.st_well as i32;
+                            let hf = v3core::features::plan_floor(
+                                &pre.1.ps[side].board,
+                                4,
+                                Some(well),
+                            )
+                            .hf;
+                            let me_h = pre.1.ps[side].board.height_max();
+                            // total_incoming() ALREADY includes pending; never add pending again.
+                            let me_inc = pre.1.ps[side].total_incoming();
+                            if matches!(rule_mode, CandMode::Fire | CandMode::Abort)
+                                && fire_rule_count < fire_rule_cap
+                                && last_fire_rule_dec.map_or(true, |d| n_dec >= d + 6)
+                            {
+                                take = Some((Kind::StackStep, rule_mode, false));
+                            } else if rule_mode == CandMode::Stack
+                                && regular_stack_count < stack_limit
+                                && (sp >= a.stack_min_sp || hf >= 5 || me_h >= 12 || me_inc >= 4)
+                                && last_stack_sp.map_or(true, |s| sp >= s + 3)
+                            {
+                                take = Some((Kind::StackStep, rule_mode, false));
+                            }
+                        }
+                        if let Some((kind, rule_mode, pc_bonus)) = take {
+                            if let Some(sb) = build_sample(
+                                &pre,
+                                g,
+                                seed,
+                                side,
+                                kind,
+                                t_dec,
+                                n_dec,
+                                sp,
+                                a.max_pc_per_game > 0,
+                            ) {
+                                let mut ev =
+                                    evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats);
+                                ev.stat.rule_mode = rule_mode;
+                                match kind {
+                                    Kind::NormalStart => {
+                                        if pc_bonus {
+                                            pc_count += 1;
+                                            last_pc_dec = Some(n_dec);
+                                            last_normal = Some(n_dec);
+                                        } else if rule_mode == CandMode::StartStack {
+                                            start_rule_count += 1;
+                                            last_start_rule_dec = Some(n_dec);
+                                            last_normal = Some(n_dec);
+                                        } else {
+                                            regular_normal_count += 1;
+                                            last_normal = Some(n_dec);
+                                        }
+                                    }
+                                    Kind::StackStep => {
+                                        if matches!(rule_mode, CandMode::Fire | CandMode::Abort) {
+                                            fire_rule_count += 1;
+                                            last_fire_rule_dec = Some(n_dec);
+                                            last_stack_sp = Some(sp);
+                                        } else {
+                                            regular_stack_count += 1;
+                                            last_stack_sp = Some(sp);
+                                        }
+                                    }
+                                }
+                                evals.push(ev);
+                            }
+                        }
+                    }
+                } else {
+                    step_res = match_run(&mut bots, &cfg, &mut st, Some(t_min.saturating_add(1)));
+                }
+            } else {
+                step_res = match_run(&mut bots, &cfg, &mut st, Some(t_min.saturating_add(1)));
+            }
+            if let Some(r) = step_res {
+                finished = Some(r);
+                break;
+            }
+            if regular_normal_count >= normal_limit
+                && start_rule_count >= start_rule_cap
+                && regular_stack_count >= stack_limit
+                && fire_rule_count >= fire_rule_cap
+                && pc_count >= max_pc_limit
+            {
+                finished = Some(match_run(&mut bots, &cfg, &mut st, None).expect("match ends"));
+                break;
+            }
+        }
     } else {
         // Pause before the very first decision (time 0), then step decision by decision, reusing the same prefix.
         if let Some(r) = match_run(&mut bots, &cfg, &mut st, Some(0)) {
@@ -1711,6 +2024,11 @@ fn median_u32(v: &mut [u32]) -> f64 {
 }
 
 fn run(a: &Args) -> Result<RunStats, String> {
+    run_full(a).map(|(rs, _)| rs)
+}
+
+/// Same as `run`, additionally returning the sorted per-position log (used by unit tests).
+fn run_full(a: &Args) -> Result<(RunStats, Vec<PosStat>), String> {
     check_env(a)?;
     // The modefork leaf net is passed through --vnet; V3_VNET must never override the switch rules in rollouts.
     // V3_VNET_WAIT=0 makes the candidate list match inference without wait candidates.
@@ -1868,10 +2186,12 @@ fn run(a: &Args) -> Result<RunStats, String> {
         stack_sp_max,
     );
     print_near_stats(&log);
+    print_emp_stats(&log, a.lambda);
+    print_pair_stats(&log);
     if a.agree {
-        print_agree(&log, a);
+        print_agree(&log, a, net.is_some());
     }
-    Ok(RunStats {
+    let rs = RunStats {
         games: a.games,
         positions,
         records,
@@ -1891,7 +2211,8 @@ fn run(a: &Args) -> Result<RunStats, String> {
         stack_sp_median,
         stack_sp_max,
         shard_files: files,
-    })
+    };
+    Ok((rs, log))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2037,6 +2358,196 @@ fn print_near_stats(log: &[PosStat]) {
             mean_opp_danger,
             agg.max_ren / f,
         );
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PairDevStats {
+    n: usize,
+    pos0_pct: f64,
+    neg0_pct: f64,
+    tie0_pct: f64,
+    mean_d0: f64,
+    std_d0: f64,
+}
+
+fn pair_dev_stats(d: &[f64]) -> PairDevStats {
+    let n = d.len();
+    if n == 0 {
+        return PairDevStats::default();
+    }
+    let mut pos = 0usize;
+    let mut neg = 0usize;
+    let mut tie = 0usize;
+    for &x in d {
+        if x > 0.0 {
+            pos += 1;
+        } else if x < 0.0 {
+            neg += 1;
+        } else {
+            tie += 1;
+        }
+    }
+    let mean = d.iter().sum::<f64>() / n as f64;
+    let var = d.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / n as f64;
+    PairDevStats {
+        n,
+        pos0_pct: 100.0 * pos as f64 / n as f64,
+        neg0_pct: 100.0 * neg as f64 / n as f64,
+        tie0_pct: 100.0 * tie as f64 / n as f64,
+        mean_d0: mean,
+        std_d0: var.max(0.0).sqrt(),
+    }
+}
+
+fn mode_rule_name(m: CandMode) -> &'static str {
+    match m {
+        CandMode::Normal => "Normal",
+        CandMode::StartStack => "StartStack",
+        CandMode::Stack => "Stack",
+        CandMode::Fire => "Fire",
+        CandMode::Ren => "Ren",
+        CandMode::Abort => "Abort",
+        CandMode::Pc => "Pc",
+    }
+}
+
+const NORMAL_RULE_FILTERS: [&str; 3] = ["all", "Normal", "StartStack"];
+const STACK_RULE_FILTERS: [&str; 4] = ["all", "Stack", "Fire", "Abort"];
+
+/// EMP_STATS lines: per `(kind, rule_filter)` group and per option, pass-0 empirical outcome counts.
+fn emp_stats_lines(log: &[PosStat], lambda: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for (kind, kind_name, rules) in [
+        (Kind::NormalStart, "normal_start", NORMAL_RULE_FILTERS.as_slice()),
+        (Kind::StackStep, "stack_step", STACK_RULE_FILTERS.as_slice()),
+    ] {
+        for &rule in rules {
+            let rows: Vec<&PosStat> = log
+                .iter()
+                .filter(|p| p.kind == kind && (rule == "all" || mode_rule_name(p.rule_mode) == rule))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let mut order: Vec<&'static str> = Vec::new();
+            let mut agg: HashMap<&'static str, [u64; 3]> = HashMap::new();
+            for p in &rows {
+                let n = p.opt_names.len().min(p.opt_emp.len());
+                for j in 0..n {
+                    let name = p.opt_names[j];
+                    if !agg.contains_key(name) {
+                        order.push(name);
+                    }
+                    let e = agg.entry(name).or_insert([0u64; 3]);
+                    for c in 0..3 {
+                        e[c] += p.opt_emp[j][c];
+                    }
+                }
+            }
+            for name in order {
+                let c = agg.get(name).copied().unwrap_or([0; 3]);
+                let (kills, dies, alive) = (c[0], c[1], c[2]);
+                let futures = kills + dies + alive;
+                let f = futures as f64;
+                let (kp, dp, ap) = if futures > 0 {
+                    (
+                        100.0 * kills as f64 / f,
+                        100.0 * dies as f64 / f,
+                        100.0 * alive as f64 / f,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                let mean_s = if futures > 0 {
+                    (kills as f64 - lambda as f64 * dies as f64) / f
+                } else {
+                    0.0
+                };
+                out.push(format!(
+                    "EMP_STATS kind={kind_name} rule={rule} positions={} opt={name} futures={} kill_pct={:.1} die_pct={:.1} alive_pct={:.1} mean_s={:.4}",
+                    rows.len(),
+                    futures,
+                    kp,
+                    dp,
+                    ap,
+                    mean_s
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn print_emp_stats(log: &[PosStat], lambda: f32) {
+    for line in emp_stats_lines(log, lambda) {
+        println!("{line}");
+    }
+}
+
+/// Rows for pass-0 reporting only (scores1 is not required: PAIR_STATS must work without --agree).
+fn build_pass0_kind_rows(log: &[PosStat]) -> (Vec<KindRow<'_>>, Vec<KindRow<'_>>) {
+    let normal_rows: Vec<KindRow> = log
+        .iter()
+        .filter_map(|p| {
+            let n = if p.has_pc { 3 } else { 2 };
+            if p.kind == Kind::NormalStart && p.scores0.len() >= n {
+                Some(KindRow {
+                    stat: p,
+                    scores0: p.scores0[..n].to_vec(),
+                    scores1: Vec::new(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let stack_rows: Vec<KindRow> = log
+        .iter()
+        .filter_map(|p| {
+            if p.kind == Kind::StackStep && p.scores0.len() >= 3 {
+                Some(KindRow {
+                    stat: p,
+                    scores0: p.scores0[..3].to_vec(),
+                    scores1: Vec::new(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    (normal_rows, stack_rows)
+}
+
+/// PAIR_STATS lines: pass-0 paired advantage statistics per (pair, rule_filter), unconditional (no --agree).
+fn pair_stats_lines(log: &[PosStat]) -> Vec<String> {
+    let (normal_rows, stack_rows) = build_pass0_kind_rows(log);
+    let mut out = Vec::new();
+    let groups: [(&str, &str, &[KindRow<'_>], usize, usize, &[&str]); 3] = [
+        ("Start-Normal", "normal_start", &normal_rows, 0, 1, NORMAL_RULE_FILTERS.as_slice()),
+        ("Fire-Stack", "stack_step", &stack_rows, 0, 1, &STACK_RULE_FILTERS[..3]),
+        ("Abort-Stack", "stack_step", &stack_rows, 0, 2, STACK_RULE_FILTERS.as_slice()),
+    ];
+    for (pair, _kind_name, rows, pair_a, pair_b, rules) in groups {
+        for &rule in rules {
+            let d: Vec<f64> = rows
+                .iter()
+                .filter(|r| rule == "all" || mode_rule_name(r.stat.rule_mode) == rule)
+                .map(|r| r.scores0[pair_b] as f64 - r.scores0[pair_a] as f64)
+                .collect();
+            let st = pair_dev_stats(&d);
+            out.push(format!(
+                "PAIR_STATS pair={pair} rule={rule} n={} pos0_pct={:.1} neg0_pct={:.1} tie0_pct={:.1} mean_d0={:.4} std_d0={:.4}",
+                st.n, st.pos0_pct, st.neg0_pct, st.tie0_pct, st.mean_d0, st.std_d0
+            ));
+        }
+    }
+    out
+}
+
+fn print_pair_stats(log: &[PosStat]) {
+    for line in pair_stats_lines(log) {
+        println!("{line}");
     }
 }
 
@@ -2198,6 +2709,43 @@ fn print_pair_agree(score: &str, pair: &str, rows: &[KindRow], pair_a: usize, pa
     );
 }
 
+/// Per-rule AGREE_PAIR: same key=value format as the overall AGREE_PAIR line, with the rule filter appended.
+fn print_pair_agree_rule(
+    score: &str,
+    pair: &str,
+    rule: &str,
+    rows: &[KindRow],
+    pair_a: usize,
+    pair_b: usize,
+) {
+    let filtered: Vec<&KindRow> = rows
+        .iter()
+        .filter(|r| rule == "all" || mode_rule_name(r.stat.rule_mode) == rule)
+        .collect();
+    if filtered.is_empty() {
+        return;
+    }
+    let mut d0 = Vec::with_capacity(filtered.len());
+    let mut d1 = Vec::with_capacity(filtered.len());
+    for r in filtered {
+        d0.push(r.scores0[pair_b] as f64 - r.scores0[pair_a] as f64);
+        d1.push(r.scores1[pair_b] as f64 - r.scores1[pair_a] as f64);
+    }
+    let st = pair_agree_stats(&d0, &d1);
+    println!(
+        "AGREE_PAIR score={score} pair={pair} n={} pearson_r={} spearman_rho={} sign_agree_pct={:.1} pos0_pct={:.1} margin05_n={} margin05_agree_pct={:.1} mean_d0={:.4} std_d0={:.4} rule={rule}",
+        st.n,
+        fmt_opt(st.pearson),
+        fmt_opt(st.spearman),
+        st.sign_agree_pct,
+        st.pos0_pct,
+        st.margin05_n,
+        st.margin05_agree_pct,
+        st.mean_d0,
+        st.std_d0,
+    );
+}
+
 fn print_mode_block(log: &[PosStat], a: &Args, mode: ScoreMode, ctrl: bool) {
     let (normal_rows, stack_rows, pc_rows) = build_kind_rows(log, ctrl);
     let score = mode.name();
@@ -2207,12 +2755,21 @@ fn print_mode_block(log: &[PosStat], a: &Args, mode: ScoreMode, ctrl: bool) {
     print_pair_agree(score, "Start-Normal", &normal_rows, 0, 1);
     print_pair_agree(score, "Fire-Stack", &stack_rows, 0, 1);
     print_pair_agree(score, "Abort-Stack", &stack_rows, 0, 2);
+    for rule in ["Normal", "StartStack"] {
+        print_pair_agree_rule(score, "Start-Normal", rule, &normal_rows, 0, 1);
+    }
+    for rule in ["Stack", "Fire"] {
+        print_pair_agree_rule(score, "Fire-Stack", rule, &stack_rows, 0, 1);
+    }
+    for rule in ["Stack", "Abort"] {
+        print_pair_agree_rule(score, "Abort-Stack", rule, &stack_rows, 0, 2);
+    }
     if !pc_rows.is_empty() {
         print_pair_agree(score, "Pc-Normal", &pc_rows, 0, 2);
     }
 }
 
-fn print_agree(log: &[PosStat], a: &Args) {
+fn print_agree(log: &[PosStat], a: &Args, have_net: bool) {
     print_mode_block(log, a, a.score, false);
     let have_ctrl = log
         .iter()
@@ -2221,6 +2778,14 @@ fn print_agree(log: &[PosStat], a: &Args) {
         let ctrl_mode = match a.score {
             ScoreMode::Near => ScoreMode::Wdl,
             ScoreMode::Wdl => ScoreMode::Near,
+            // Same pair as evaluate_sample: Wdl when a VNet was available (leaf control), else Near.
+            ScoreMode::Emp => {
+                if have_net {
+                    ScoreMode::Wdl
+                } else {
+                    ScoreMode::Near
+                }
+            }
         };
         print_mode_block(log, a, ctrl_mode, true);
     }
@@ -2729,6 +3294,12 @@ mod tests {
             near_ren_w: 0.0,
             rollout_pred_stride: 4,
             rollout_surv_min_h: 10,
+            rollout_no_new_start: false,
+            opp_pred_stride: 1,
+            boundary_sample: false,
+            start_rule_limit: 1,
+            fire_rule_limit: 1,
+            stack_min_sp: 5,
         };
         let r1 = run(&mk(root.clone(), false)).expect("first shard run");
         assert_eq!(r1.shards_skipped, 0);
@@ -2835,6 +3406,12 @@ mod tests {
             near_ren_w: 0.0,
             rollout_pred_stride: 1,
             rollout_surv_min_h: 0,
+            rollout_no_new_start: false,
+            opp_pred_stride: 1,
+            boundary_sample: false,
+            start_rule_limit: 1,
+            fire_rule_limit: 1,
+            stack_min_sp: 5,
         };
         let ra = run(&mk(dir_a.clone())).expect("smoke run a");
         assert!(ra.positions > 0, "no positions sampled");
@@ -2962,6 +3539,12 @@ mod tests {
             near_ren_w: 0.0,
             rollout_pred_stride: 4,
             rollout_surv_min_h: 10,
+            rollout_no_new_start: false,
+            opp_pred_stride: 1,
+            boundary_sample: false,
+            start_rule_limit: 1,
+            fire_rule_limit: 1,
+            stack_min_sp: 5,
         }
     }
 
@@ -3187,6 +3770,7 @@ mod tests {
             pred_allow_from: 10,
             pred_stride: 4,
             surv_min_h: 10,
+            no_new_start: false,
         };
         // A separate Switch is inspected by `should_suppress` so the wrapper's inner borrow does not
         // collide with the immutable `&self` call; the wrapper around the first switch is exercised below.
@@ -3355,6 +3939,459 @@ mod tests {
         let r = run(&args).expect("horizon guard run");
         assert_eq!(r.positions, 0, "truncated position was sampled");
         assert_eq!(r.records, 0, "truncated position wrote a record");
+        let _ = std::fs::remove_dir_all(&root);
+        restore_cfg(&saved);
+    }
+
+    fn kv_map(line: &str) -> HashMap<String, String> {
+        line.split_whitespace()
+            .filter_map(|tok| tok.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn emp_score_matches_kill_minus_lambda_die_and_no_leaf_vnet() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/modefork_tests")
+            .join(format!("emp_smoke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let dir_c = root.join("c");
+        let vnet_path = root.join("random_v3_s1.az");
+        std::fs::write(&vnet_path, v3core::vnet::random_v3_bytes(1)).unwrap();
+        assert_eq!(ScoreMode::parse("emp").unwrap(), ScoreMode::Emp);
+        assert_eq!(ScoreMode::Emp.name(), "emp");
+        // Synthetic non-degenerate check: Emp uses forked_emp as targets and S = p_kill - lambda*p_die.
+        let sw = vec![(0usize, [1.0, 0.0, 0.0]), (2usize, [0.0, 0.0, 1.0])];
+        let se = vec![(0usize, [0.5, 0.25, 0.25]), (2usize, [0.25, 0.25, 0.5])];
+        let sn = vec![0.1f32, 0.2f32];
+        let (scores, wdls) = active_targets_for(ScoreMode::Emp, &sw, &se, &sn, 3.0);
+        assert_eq!(wdls, se, "Emp cand_wdl must be forked_emp");
+        assert!((scores[0] - (0.5 - 3.0 * 0.25)).abs() < 1e-6, "emp score[0]={}", scores[0]);
+        assert!((scores[1] - (0.25 - 3.0 * 0.5)).abs() < 1e-6, "emp score[1]={}", scores[1]);
+        let (n_scores, n_wdls) = active_targets_for(ScoreMode::Near, &sw, &se, &sn, 3.0);
+        assert_eq!(n_scores, sn);
+        assert_eq!(n_wdls, se);
+        let (w_scores, w_wdls) = active_targets_for(ScoreMode::Wdl, &sw, &se, &sn, 3.0);
+        assert_eq!(w_wdls, sw);
+        assert!((w_scores[0] - 1.0).abs() < 1e-6 && (w_scores[1] + 3.0).abs() < 1e-6);
+
+        let mut args_a = near_test_args(dir_a.clone(), None);
+        args_a.k = 1;
+        args_a.score = ScoreMode::Emp;
+        args_a.agree = true;
+        let (ra, log) = run_full(&args_a).expect("emp agree run");
+        assert!(ra.positions > 0, "no positions sampled");
+        assert_eq!(ra.records, ra.positions, "one pass-0 record per sampled position");
+        assert_eq!(ra.forced_miss, 0, "forced candidate misses");
+        // AGREE control for emp without vnet is ScoreMode::Near on the exact same rollouts.
+        assert!(!log.is_empty());
+        for p in &log {
+            assert_eq!(
+                p.ctrl_scores0.len(),
+                p.scores0.len(),
+                "Near control block must cover every forked option"
+            );
+            assert!(!p.scores1.is_empty(), "AGREE must compute pass 1");
+        }
+        // Shard targets: cand_wdl == forked_emp and policy == softmax((p_kill - lambda*p_die)/tau).
+        for p in &shard_files(&dir_a) {
+            let b = std::fs::read(p).unwrap();
+            let mut off = azdata::HEADER_BYTES;
+            let mut nrec = 0usize;
+            while off < b.len() {
+                let n_cands = u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize;
+                let flags = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap());
+                assert!(flags & FLAG_HAS_CAND_WDL != 0);
+                off += 28 + 4 * N_AUX + 4 * STATE + 4 * n_cands * CAND;
+                let policy: Vec<f32> = (0..n_cands)
+                    .map(|i| f32::from_le_bytes(b[off + 4 * i..off + 4 * i + 4].try_into().unwrap()))
+                    .collect();
+                off += 4 * n_cands;
+                let wdl: Vec<f32> = (0..n_cands * 3)
+                    .map(|i| f32::from_le_bytes(b[off + 4 * i..off + 4 * i + 4].try_into().unwrap()))
+                    .collect();
+                off += 12 * n_cands;
+                let valid: Vec<usize> = (0..n_cands).filter(|&i| policy[i] >= 0.0).collect();
+                assert!(valid.len() >= 2, "need at least 2 forked candidates");
+                let mut scores = Vec::new();
+                for &i in &valid {
+                    let y = [wdl[3 * i], wdl[3 * i + 1], wdl[3 * i + 2]];
+                    let s = y[0] - args_a.lambda * y[2];
+                    scores.push(s as f64);
+                    assert!(
+                        (y[0] + y[1] + y[2] - 1.0).abs() < 1e-4,
+                        "forked cand_wdl row must sum to 1"
+                    );
+                }
+                let tau = args_a.tau as f64;
+                let m = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|&s| ((s - m) / tau).exp()).collect();
+                let z: f64 = exps.iter().sum();
+                for (j, &ci) in valid.iter().enumerate() {
+                    let want = (exps[j] / z) as f32;
+                    assert!(
+                        (policy[ci] - want).abs() < 1e-4,
+                        "emp policy mismatch: {} vs {}",
+                        policy[ci],
+                        want
+                    );
+                }
+                for i in 0..n_cands {
+                    if policy[i] < 0.0 {
+                        assert_eq!(&wdl[3 * i..3 * i + 3], &[-1.0, -1.0, -1.0]);
+                    }
+                }
+                nrec += 1;
+            }
+            assert!(nrec > 0);
+            assert_eq!(off, b.len());
+        }
+        // With --score emp (no --agree) the leaf VNet is not used: output must be bit-identical with or
+        // without --vnet (the leaf is only evaluated for Wdl score or the AGREE Wdl control).
+        let mut args_b = args_a.clone();
+        args_b.out_dir = dir_b.clone();
+        args_b.agree = false;
+        args_b.vnet = Some(vnet_path.clone());
+        let mut args_c = args_a.clone();
+        args_c.out_dir = dir_c.clone();
+        args_c.agree = false;
+        args_c.vnet = None;
+        let rb = run(&args_b).expect("emp vnet run");
+        let rc = run(&args_c).expect("emp no-vnet run");
+        assert_eq!(rb.positions, rc.positions);
+        assert_eq!(rb.records, rc.records);
+        assert_shards_eq(&shard_files(&dir_b), &shard_files(&dir_c));
+
+        let _ = std::fs::remove_dir_all(&root);
+        restore_cfg(&saved);
+    }
+
+    #[test]
+    fn rollout_no_new_start_blocks_normal_starts_only() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        let mk_players = |me_h: usize, me_pending: u32, opp_h: usize, opp_ren: i32| {
+            let mut me = PlayerState::new(11, 5);
+            for y in 0..me_h {
+                me.board.rows[y] = 0x3ff;
+            }
+            me.pending = me_pending;
+            let mut opp = PlayerState::new(12, 5);
+            for y in 0..opp_h {
+                opp.board.rows[y] = 0x3ff;
+            }
+            opp.ren = opp_ren;
+            (me, opp)
+        };
+        let (me, opp) = mk_players(0, 0, 0, -1);
+        let v = View { me: &me, opp: &opp, now: 1000 };
+
+        let (mut sw, _info) = make_switch("own1", 600, 99, None, 20);
+        sw.chooser = None;
+        let rs = RolloutSwitch {
+            inner: Box::new(sw),
+            forced_dec: None,
+            pred_allow_from: 0,
+            pred_stride: 1,
+            surv_min_h: 0,
+            no_new_start: true,
+        };
+        // OUR side: no_new_start suppresses every Mode::Normal decision regardless of n / skip_at / stride.
+        sw = make_switch("own1", 600, 99, None, 20).0;
+        sw.chooser = None;
+        {
+            let mut sw = sw;
+            sw.mode = Mode::Normal;
+            for n in [0u32, 1, 5, 50, 500] {
+                sw.n = n;
+                assert!(rs.should_suppress(&sw, &v), "Normal n={n} must suppress V3_PRED");
+            }
+            // surv_off always wins (returns false = no extra suppression needed).
+            sw.surv_off = true;
+            assert!(!rs.should_suppress(&sw, &v), "surv_off short-circuit must stay first");
+            sw.surv_off = false;
+            // Mode::Stack must NOT be suppressed when surv_min_h == 0 (V3_SURV=2 and V3_PLAN stay intact).
+            sw.mode = Mode::Stack;
+            for sp in [0u32, 1, 2, 3, 5, 10] {
+                sw.sp = sp;
+                sw.n = sp;
+                assert!(!rs.should_suppress(&sw, &v), "Stack sp={sp} must not be suppressed");
+            }
+        }
+        // Opponent side: no_new_start stays false and opp_pred_stride applies independently.
+        let (mut opp_sw, _info) = make_switch("own1", 600, 99, None, 20);
+        opp_sw.chooser = None;
+        let opp_rs = RolloutSwitch {
+            inner: Box::new(opp_sw),
+            forced_dec: None,
+            pred_allow_from: 0,
+            pred_stride: 3,
+            surv_min_h: 0,
+            no_new_start: false,
+        };
+        let (mut gate_sw, _info2) = make_switch("own1", 600, 99, None, 20);
+        gate_sw.chooser = None;
+        gate_sw.mode = Mode::Normal;
+        for n in 0..12u32 {
+            gate_sw.n = n;
+            let suppressed = opp_rs.should_suppress(&gate_sw, &v);
+            assert_eq!(suppressed, n % 3 != 0, "opponent stride=3 at n={n}");
+        }
+        // forced_dec still suppresses on Stack turns too (forced candidate override decision).
+        let forced_rs = RolloutSwitch {
+            inner: Box::new(make_switch("own1", 600, 99, None, 20).0),
+            forced_dec: Some(4),
+            pred_allow_from: 0,
+            pred_stride: 1,
+            surv_min_h: 0,
+            no_new_start: true,
+        };
+        gate_sw.mode = Mode::Stack;
+        gate_sw.n = 4;
+        gate_sw.surv_off = false;
+        assert!(forced_rs.should_suppress(&gate_sw, &v));
+        gate_sw.n = 5;
+        assert!(!forced_rs.should_suppress(&gate_sw, &v));
+
+        restore_cfg(&saved);
+    }
+
+    #[test]
+    fn boundary_sample_captures_rule_modes_and_preserves_main_game() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+
+        // (c) clone_match_state_no_tl drops tl while matching every other public MatchState field.
+        {
+            let mut bots: [Box<dyn Bot>; 2] = [Box::new(FirstMoveBot), Box::new(FirstMoveBot)];
+            let cfg = MatchConfig {
+                seed: 0x1234_5678,
+                preview: 5,
+                time_cap_ms: 180_000,
+                start: None,
+                reseed: None,
+            };
+            let mut st = match_start(&mut bots, &cfg);
+            st.tl = Some(Vec::new());
+            let _ = match_run(&mut bots, &cfg, &mut st, Some(2_000));
+            assert!(!st.tl.as_ref().unwrap().is_empty(), "timeline was not populated");
+            let c = clone_match_state_no_tl(&st);
+            assert!(c.tl.is_none(), "clone_match_state_no_tl must drop tl");
+            for i in 0..2 {
+                let a = &st.ps[i];
+                let b = &c.ps[i];
+                assert_eq!(a.board, b.board);
+                assert_eq!(a.current, b.current);
+                assert_eq!(a.queue, b.queue);
+                assert_eq!(a.hold, b.hold);
+                assert_eq!(a.b2b, b.b2b);
+                assert_eq!(a.ren, b.ren);
+                assert_eq!(a.pending, b.pending);
+                let ia: Vec<(u32, u32)> = a.incoming.iter().map(|x| (x.lines, x.confirm_at)).collect();
+                let ib: Vec<(u32, u32)> = b.incoming.iter().map(|x| (x.lines, x.confirm_at)).collect();
+                assert_eq!(ia, ib);
+                assert_eq!(a.ready_at, b.ready_at);
+                assert_eq!(a.last_lock, b.last_lock);
+                assert_eq!(a.alive, b.alive);
+                assert_eq!(a.pieces, b.pieces);
+                assert_eq!(a.sent, b.sent);
+                assert_eq!(a.received, b.received);
+                assert_eq!(a.cleared, b.cleared);
+                assert_eq!(a.attack_total, b.attack_total);
+                assert_eq!(a.prev_ren, b.prev_ren);
+                assert_eq!(a.max_ren, b.max_ren);
+                assert_eq!(a.tspins, b.tspins);
+                assert_eq!(a.tetrises, b.tetrises);
+                assert_eq!(a.ren_hist, b.ren_hist);
+                assert_eq!(a.last_pieces_ms, b.last_pieces_ms);
+                assert_eq!(a.last_base_ms, b.last_base_ms);
+                assert_eq!(a.seen, b.seen);
+                assert_eq!(a.gmask, b.gmask);
+                assert_eq!(a.cx_pend, b.cx_pend);
+                assert_eq!(a.cx_inc, b.cx_inc);
+                assert_eq!(a.clear_end, b.clear_end);
+                let mut ba = a.bag.clone();
+                let mut bb = b.bag.clone();
+                let sa: Vec<Piece> = (0..14).map(|_| ba.next()).collect();
+                let sb: Vec<Piece> = (0..14).map(|_| bb.next()).collect();
+                assert_eq!(sa, sb, "bag state mismatch");
+            }
+            let mut ra = st.rng.clone();
+            let mut rb = c.rng.clone();
+            for _ in 0..5 {
+                assert_eq!(ra.next_u64(), rb.next_u64(), "rng state mismatch");
+            }
+            assert_eq!(st.planned, c.planned);
+            assert_eq!(st.rise_at, c.rise_at);
+            assert_eq!(st.reseed, c.reseed);
+            assert_eq!(st.wait, c.wait);
+        }
+
+        // (a)/(b) short real multi-game boundary-sample run.
+        v3core::cfg::set("V3_TIMECAP", Some("60000"));
+        // Production-like stack trigger: start stacking at a good well floor so the run exercises both
+        // normal-start and stack-step rule modes (legacy test config has no predictor/trigger).
+        v3core::cfg::set("V3_TRIG", Some("3"));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/modefork_tests")
+            .join(format!("boundary_smoke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut args = near_test_args(root.clone(), None);
+        args.games = 2;
+        args.threads = 1;
+        args.seed0 = 7;
+        args.k = 1;
+        args.horizon_ms = 2000;
+        args.rollout_nodes = 1000;
+        args.max_per_game = 4;
+        args.normal_t_min = 0;
+        args.normal_t_max = 60000;
+        args.score = ScoreMode::Emp;
+        args.agree = false;
+        args.boundary_sample = true;
+        args.start_rule_limit = 1;
+        args.fire_rule_limit = 1;
+        args.stack_min_sp = 2;
+        args.rollout_no_new_start = true;
+        args.opp_pred_stride = 2;
+        args.rollout_pred_stride = 1;
+        args.rollout_surv_min_h = 0;
+        let (r, log) = run_full(&args).expect("boundary sample run");
+        assert!(r.positions > 0, "no boundary positions sampled");
+        assert_eq!(r.positions, r.records as u64);
+        assert_eq!(r.forced_fallback, 0, "boundary run had forced fallbacks");
+        assert_eq!(r.forced_miss, 0, "boundary run had forced misses");
+        assert!(!log.is_empty());
+        let mut n_normal = 0usize;
+        let mut n_stack = 0usize;
+        for p in &log {
+            match p.kind {
+                Kind::NormalStart => {
+                    n_normal += 1;
+                    assert!(matches!(p.rule_mode, CandMode::Normal | CandMode::StartStack));
+                }
+                Kind::StackStep => {
+                    n_stack += 1;
+                    assert!(matches!(
+                        p.rule_mode,
+                        CandMode::Stack | CandMode::Fire | CandMode::Abort
+                    ));
+                }
+            }
+            assert_eq!(p.opt_names.len(), p.opt_emp.len());
+            assert!(!p.opt_emp.is_empty());
+        }
+        assert!(n_normal > 0, "expected regular normal_start boundary samples");
+        assert!(n_stack > 0, "expected stack_step boundary samples");
+        assert!(
+            log.iter().any(|p| p.kind == Kind::NormalStart && p.rule_mode == CandMode::Normal),
+            "expected an observed Normal-rule normal_start"
+        );
+        assert!(
+            log.iter().any(|p| p.kind == Kind::NormalStart && p.rule_mode == CandMode::StartStack),
+            "expected an observed StartStack-rule normal_start"
+        );
+        assert!(
+            log.iter().any(|p| p.kind == Kind::StackStep && p.rule_mode == CandMode::Fire),
+            "expected an observed Fire-rule stack_step"
+        );
+        // (d) EMP_STATS aggregates the per-position counters exactly for rule=all.
+        let emp_lines = emp_stats_lines(&log, args.lambda);
+        for (kind_name, kind) in [
+            ("normal_start", Kind::NormalStart),
+            ("stack_step", Kind::StackStep),
+        ] {
+            let expected_pos = log.iter().filter(|p| p.kind == kind).count();
+            let expected_fut: u64 = log
+                .iter()
+                .filter(|p| p.kind == kind)
+                .map(|p| p.opt_emp.iter().map(|c| c[0] + c[1] + c[2]).sum::<u64>())
+                .sum();
+            let lines: Vec<&String> = emp_lines
+                .iter()
+                .filter(|l| {
+                    let kv = kv_map(l);
+                    kv.get("kind").map(String::as_str) == Some(kind_name)
+                        && kv.get("rule").map(String::as_str) == Some("all")
+                })
+                .collect();
+            if expected_pos == 0 {
+                assert!(lines.is_empty());
+                continue;
+            }
+            assert!(!lines.is_empty());
+            let mut got_fut = 0u64;
+            for l in &lines {
+                let kv = kv_map(l);
+                assert_eq!(kv["positions"].parse::<usize>().unwrap(), expected_pos);
+                got_fut += kv["futures"].parse::<u64>().unwrap();
+            }
+            assert_eq!(got_fut, expected_fut, "EMP_STATS futures mismatch for {kind_name}");
+        }
+        // PAIR_STATS n matches the number of positions per kind for rule=all.
+        let pair_lines = pair_stats_lines(&log);
+        let find_pair = |pair: &str, rule: &str| -> Option<HashMap<String, String>> {
+            pair_lines.iter().find_map(|l| {
+                let kv = kv_map(l);
+                if kv.get("pair").map(String::as_str) == Some(pair)
+                    && kv.get("rule").map(String::as_str) == Some(rule)
+                {
+                    Some(kv)
+                } else {
+                    None
+                }
+            })
+        };
+        let sn = find_pair("Start-Normal", "all").expect("missing Start-Normal PAIR_STATS");
+        assert_eq!(sn["n"].parse::<usize>().unwrap(), n_normal);
+        assert!((sn["pos0_pct"].parse::<f64>().unwrap()
+            + sn["neg0_pct"].parse::<f64>().unwrap()
+            + sn["tie0_pct"].parse::<f64>().unwrap()
+            - 100.0)
+            .abs() < 1e-6);
+        let fs = find_pair("Fire-Stack", "all").expect("missing Fire-Stack PAIR_STATS");
+        let as_ = find_pair("Abort-Stack", "all").expect("missing Abort-Stack PAIR_STATS");
+        assert_eq!(fs["n"].parse::<usize>().unwrap(), n_stack);
+        assert_eq!(as_["n"].parse::<usize>().unwrap(), n_stack);
+
+        // Exact aggregation math on synthetic positions.
+        let mut p1 = log[0].clone();
+        p1.kind = Kind::NormalStart;
+        p1.rule_mode = CandMode::Normal;
+        p1.has_pc = false;
+        p1.opt_names = vec!["normal", "start_stack"];
+        p1.opt_emp = vec![[2, 1, 1], [1, 2, 1]];
+        p1.scores0 = vec![0.0, 0.5];
+        p1.scores1 = vec![0.0, 0.5];
+        let mut p2 = p1.clone();
+        p2.rule_mode = CandMode::StartStack;
+        p2.opt_emp = vec![[4, 0, 0], [0, 4, 0]];
+        p2.scores0 = vec![0.2, 0.0];
+        p2.scores1 = vec![0.2, 0.0];
+        let synth = vec![p1, p2];
+        let lines = emp_stats_lines(&synth, 3.0);
+        let expect_lines = [
+            "EMP_STATS kind=normal_start rule=all positions=2 opt=normal futures=8 kill_pct=75.0 die_pct=12.5 alive_pct=12.5 mean_s=0.3750",
+            "EMP_STATS kind=normal_start rule=all positions=2 opt=start_stack futures=8 kill_pct=12.5 die_pct=75.0 alive_pct=12.5 mean_s=-2.1250",
+            "EMP_STATS kind=normal_start rule=Normal positions=1 opt=normal futures=4 kill_pct=50.0 die_pct=25.0 alive_pct=25.0 mean_s=-0.2500",
+            "EMP_STATS kind=normal_start rule=Normal positions=1 opt=start_stack futures=4 kill_pct=25.0 die_pct=50.0 alive_pct=25.0 mean_s=-1.2500",
+            "EMP_STATS kind=normal_start rule=StartStack positions=1 opt=normal futures=4 kill_pct=100.0 die_pct=0.0 alive_pct=0.0 mean_s=1.0000",
+            "EMP_STATS kind=normal_start rule=StartStack positions=1 opt=start_stack futures=4 kill_pct=0.0 die_pct=100.0 alive_pct=0.0 mean_s=-3.0000",
+        ];
+        assert_eq!(lines, expect_lines);
+        let plines = pair_stats_lines(&synth);
+        assert!(plines.iter().any(|l| l
+            == "PAIR_STATS pair=Start-Normal rule=all n=2 pos0_pct=50.0 neg0_pct=50.0 tie0_pct=0.0 mean_d0=0.1500 std_d0=0.3500"));
+        assert!(plines.iter().any(|l| l
+            == "PAIR_STATS pair=Start-Normal rule=Normal n=1 pos0_pct=100.0 neg0_pct=0.0 tie0_pct=0.0 mean_d0=0.5000 std_d0=0.0000"));
+        assert!(plines.iter().any(|l| l
+            == "PAIR_STATS pair=Start-Normal rule=StartStack n=1 pos0_pct=0.0 neg0_pct=100.0 tie0_pct=0.0 mean_d0=-0.2000 std_d0=0.0000"));
+
         let _ = std::fs::remove_dir_all(&root);
         restore_cfg(&saved);
     }

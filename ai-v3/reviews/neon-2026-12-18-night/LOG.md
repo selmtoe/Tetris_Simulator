@@ -73,3 +73,4 @@
   Start-Normal rho near 0.21 / wdl 0.39 (sign agree 58 / 63%); Fire-Stack near 0.42 / wdl 0.25 (Fire better in 1% only);
   Abort-Stack near 0.35 / wdl 0.22; cost 105 core-s/pos/pass (bar 35). Near improves stack pairs by +0.14..0.17 but
   is below the bar; Start-Normal is not reproducible with either score.
+- 23:59 check-6 Neon verdict: stop chasing per-position rho; unify V and Q on WDL_25s [kill,alive,die] (no proxy terms), unbiased multinomial CE (pol-weight 0), --score emp, --rollout-no-new-start, --opp-pred-stride, --boundary-sample; az_train/az_eval --wdl-horizon-ms; new gates V-H25, G6-A (cost/boundary), G6-B (holdout lift), then paired gate. DeepSeek N2 launched.

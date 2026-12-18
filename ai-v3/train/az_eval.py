@@ -46,6 +46,10 @@ ROOT = os.path.dirname(HERE)
 
 import az_data
 import az_model
+try:
+    from az_train import compute_horizon_targets
+except Exception:  # pragma: no cover - az_train lives next to az_eval in this workspace
+    compute_horizon_targets = None
 
 # ----------------------------------------------------------------------------------------------------------------
 # Layout / format constants (P1 v5 encoder / v3 weights / v2 data)
@@ -972,16 +976,143 @@ def _fetch_normalized(ds, indices):
     return b, st, ca, owner
 
 
-def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=False):
+FORK_LIFT_EPS_GRID = [-0.20, -0.10, -0.05, 0.0, 0.05, 0.10, 0.20]
+
+
+def _quantile_calibration(d_pred, d_emp, n_bins):
+    """Quantile calibration table of predicted vs empirical paired advantage, sorted by d_pred."""
+    d_pred = np.asarray(d_pred, dtype=np.float64).reshape(-1)
+    d_emp = np.asarray(d_emp, dtype=np.float64).reshape(-1)
+    n = int(d_pred.size)
+    if n == 0:
+        return []
+    k = int(min(max(1, n_bins), n))
+    order = np.argsort(d_pred, kind="stable")
+    rows = []
+    for b, idx in enumerate(np.array_split(order, k)):
+        if idx.size == 0:
+            continue
+        rows.append(dict(
+            bin=int(b),
+            count=int(idx.size),
+            mean_pred=float(d_pred[idx].mean()),
+            mean_actual=float(d_emp[idx].mean()),
+        ))
+    return rows
+
+
+def build_fork_lift(acc, lambda_val):
+    """Assemble section 7 (held-out fork Q calibration & unbiased policy lift) from run_evaluation accumulators."""
+    n_rows = int(acc["n_rows"])
+    if n_rows <= 0 or int(acc.get("n_pos_ge2", 0)) <= 0:
+        return None
+    lam = float(lambda_val)
+    mass = np.asarray(acc["mass"], dtype=np.float64)
+    prior = mass / float(n_rows)
+    nz = prior > 0.0
+    const_ce = float(-(prior[nz] * np.log(prior[nz])).sum())
+    q_ce = float(acc["q_ce_sum"] / n_rows)
+    v_ce = float(acc["v_ce_sum"] / n_rows)
+    out = dict(
+        lambda_val=lam,
+        n_rows=n_rows,
+        q_ce=q_ce,
+        v_only_ce=v_ce,
+        const_ce=const_ce,
+        delta_q_vs_v=float(q_ce - v_ce),
+        delta_q_vs_const=float(q_ce - const_ce),
+        prior=[float(x) for x in prior],
+    )
+
+    # ---- normal_start --------------------------------------------------------
+    normal = dict(n=int(len(acc["normal_q"])))
+    if acc["normal_q"]:
+        q = np.stack(acc["normal_q"], axis=0)      # [n, 2, 3]: Normal, StartStack
+        cw = np.stack(acc["normal_cw"], axis=0)    # [n, 2, 3]
+        s_pred = q[:, :, 0] - lam * q[:, :, 2]     # [n, 2]
+        s_emp = cw[:, :, 0] - lam * cw[:, :, 2]
+        d_pred = s_pred[:, 1] - s_pred[:, 0]
+        d_emp = s_emp[:, 1] - s_emp[:, 0]
+        take_net = s_pred[:, 1] > s_pred[:, 0]
+        mean_s_net = float(np.where(take_net, s_emp[:, 1], s_emp[:, 0]).mean())
+        sweep = []
+        for eps in FORK_LIFT_EPS_GRID:
+            take = d_pred >= float(eps)
+            n_take = int(take.sum())
+            mean_s = float(np.where(take, s_emp[:, 1], s_emp[:, 0]).mean())
+            sweep.append(dict(
+                eps=float(eps),
+                start_rate=float(take.mean()),
+                mean_S_emp=mean_s,
+                mean_d_emp_taken=(float(d_emp[take].mean()) if n_take > 0 else None),
+                n_taken=n_take,
+            ))
+        normal.update(
+            always_Normal=float(s_emp[:, 0].mean()),
+            always_StartStack=float(s_emp[:, 1].mean()),
+            net_argmax=dict(mean_S_emp=mean_s_net, start_rate=float(take_net.mean())),
+            threshold_sweep=sweep,
+            calibration=_quantile_calibration(d_pred, d_emp, 10 if len(d_pred) >= 100 else 5),
+        )
+    out["normal_start"] = normal
+
+    # ---- stack_step ----------------------------------------------------------
+    stack = dict(n=int(len(acc["stack_q"])))
+    if acc["stack_q"]:
+        q = np.stack(acc["stack_q"], axis=0)       # [n, 3, 3]: Stack, Fire, Abort
+        cw = np.stack(acc["stack_cw"], axis=0)     # [n, 3, 3]
+        s_pred = q[:, :, 0] - lam * q[:, :, 2]     # [n, 3]
+        s_emp = cw[:, :, 0] - lam * cw[:, :, 2]
+        always_stack = float(s_emp[:, 0].mean())
+        always_fire = float(s_emp[:, 1].mean())
+        always_abort = float(s_emp[:, 2].mean())
+        choice = np.argmax(s_pred, axis=1)
+        chosen_s = np.take_along_axis(s_emp, choice[:, None], axis=1).ravel()
+        stack.update(
+            always_Stack=always_stack,
+            always_Fire=always_fire,
+            always_Abort=always_abort,
+            net_argmax=dict(
+                mean_S_emp=float(chosen_s.mean()),
+                stack_pct=float(100.0 * np.mean(choice == 0)),
+                fire_pct=float(100.0 * np.mean(choice == 1)),
+                abort_pct=float(100.0 * np.mean(choice == 2)),
+            ),
+        )
+        # Pairwise Fire-Stack and Abort-Stack.
+        for key, a_idx, b_idx, a_name, b_name, rate_name in [
+            ("fire_stack", 0, 1, "Stack", "Fire", "fire_rate"),
+            ("abort_stack", 0, 2, "Stack", "Abort", "abort_rate"),
+        ]:
+            d_pred = s_pred[:, b_idx] - s_pred[:, a_idx]
+            d_emp = s_emp[:, b_idx] - s_emp[:, a_idx]
+            take = s_pred[:, b_idx] > s_pred[:, a_idx]
+            mean_s = float(np.where(take, s_emp[:, b_idx], s_emp[:, a_idx]).mean())
+            stack[key] = dict(
+                n=int(len(d_pred)),
+                net_argmax_mean_S_emp=mean_s,
+                always_Stack=always_stack,
+                **{rate_name: float(take.mean())},
+                **{f"always_{b_name}": (always_fire if b_idx == 1 else always_abort)},
+                calibration=_quantile_calibration(d_pred, d_emp, 5),
+            )
+    out["stack_step"] = stack
+    return out
+
+
+def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=False,
+                   lambda_val=3.0, results_override=None):
     """Run net over the selected evaluation positions in batches of positions; returns raw metrics artifacts.
 
     With state_only=True only the state head is evaluated (`net.eval_state`, or `net(st, empty_ca, empty_owner)`
     when `eval_state` is absent); candidate forward passes and candidate metrics are skipped.
+    `results_override` optionally supplies near-horizon signed pseudo-results (+1/-1/0) per dataset record.
     """
     eval_indices = np.asarray(eval_indices, dtype=np.int64)
     n_eval = len(eval_indices)
     flags_all = _meta(ds, "flags")
-    result_all = _meta(ds, "result")
+    result_all = (np.asarray(results_override, dtype=np.int64)
+                  if results_override is not None else _meta(ds, "result"))
     aux_all = _meta(ds, "aux")
     game_id_all = _meta(ds, "game_id")
     n_cands_all = _meta(ds, "n_cands")
@@ -996,6 +1127,10 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
     fork_ce_sum = 0.0; fork_ce_count = 0; fork_top_agree = 0; fork_top_count = 0
     fork_pred_scores, fork_targ_scores = [], []
     fork_by_kind_acc = {}
+    # Held-out fork Q calibration & unbiased policy lift accumulators (all unmasked fork rows).
+    fl_acc = dict(q_ce_sum=0.0, v_ce_sum=0.0, n_rows=0, n_pos_ge2=0,
+                  mass=np.zeros(3, dtype=np.float64),
+                  normal_q=[], normal_cw=[], stack_q=[], stack_cw=[])
     cand_positions = 0
     n_state_only = 0
 
@@ -1109,6 +1244,28 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
                     ce_rows = -(tgt[valid] * q_logp[sl][valid]).sum(axis=1)
                     fork_ce_sum += float(ce_rows.sum())
                     fork_ce_count += nv
+                    # Section 7 accumulators: q_ce vs v_only_ce vs constant prior, grouped by decoded mode.
+                    fl_acc["q_ce_sum"] += float(ce_rows.sum())
+                    fl_acc["v_ce_sum"] += float(
+                        -(tgt[valid] * v_logp_local[i]).sum(axis=1).sum())
+                    fl_acc["n_rows"] += nv
+                    if nv >= 2:
+                        fl_acc["n_pos_ge2"] += 1
+                    fl_acc["mass"] += tgt[valid].sum(axis=0)
+                    modes_fl = np.argmax(ca_np[sl][valid][:, :7], axis=1)
+                    by_mode = {}
+                    for k_m, m_v in enumerate(modes_fl):
+                        by_mode.setdefault(int(m_v), k_m)
+                    qpv = q_prob[sl][valid]
+                    cwv = tgt[valid]
+                    if 0 in by_mode and 1 in by_mode:
+                        rows2 = [by_mode[0], by_mode[1]]
+                        fl_acc["normal_q"].append(qpv[rows2].copy())
+                        fl_acc["normal_cw"].append(cwv[rows2].copy())
+                    if all(m_v in by_mode for m_v in (2, 3, 5)):
+                        rows3 = [by_mode[2], by_mode[3], by_mode[5]]
+                        fl_acc["stack_q"].append(qpv[rows3].copy())
+                        fl_acc["stack_cw"].append(cwv[rows3].copy())
                     pred_sc = qsc[valid]
                     targ_sc = tgt[valid, 0] - 3.0 * tgt[valid, 2]
                     fork_pred_scores.append(pred_sc)
@@ -1170,6 +1327,7 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
         modes=np.concatenate(modes_parts) if modes_parts else np.zeros((0,), np.int64),
         game_ids=np.concatenate(game_ids_parts) if game_ids_parts else np.zeros((0,), np.int64),
         aux_true=None,  # filled by caller from dataset metadata (eval indices)
+        fork_lift=(None if state_only else build_fork_lift(fl_acc, lambda_val)),
         candidates=dict(
             skipped_state_only=bool(state_only),
             positions_with_cands_ge2=int(cand_positions),
@@ -1535,6 +1693,11 @@ def render_report(report):
     lines.append(f"data: files={report['dataset']['n_files']} valid_records={report['dataset']['n_valid']} "
                  f"eval_records={report['dataset']['n_eval']} "
                  f"split={report['config']['split']}  baseline_fit={report['baselines']['constant']['fit_note']}")
+    hm = int(report['config'].get('wdl_horizon_ms', 0) or 0)
+    if hm > 0:
+        lines.append(f"wdl_horizon_ms: {hm}  (labels relabeled to [kill_H, alive_H, die_H]; "
+                     f"eval/baseline rows filtered to v_valid; predicted/empirical means are "
+                     f"kill_H/alive_H/die_H; AUC_loss=die_H, AUC_win=kill_H)")
     off = report["config"]["feature_offsets"]
     lines.append(f"state offsets: mode={off['mode']}..{off['mode'] + 2} (stacked at {off['mode'] + 3}), "
                  f"me_height_max={off['me_height_max']}, opp_height_max={off['opp_height_max']}, "
@@ -1696,6 +1859,62 @@ def render_report(report):
             f"  {b['label']:<10}{b['n']:>7d}{_f(b['wdl_ce'], '{:.4f}'):>9}{_f(b['roc_auc_loss'], '{:.4f}'):>8}"
             f"{b['died20_n']:>7d}{_f(b['died20_pos_rate'], '{:.3f}'):>8}{_f(b['died20_roc_auc'], '{:.4f}'):>8}"
             f"{_f(b['heur_died20_roc_auc'], '{:.4f}'):>8}")
+    fl = report.get("fork_lift")
+    if fl:
+        lines.append("")
+        lines.append("7) Held-out fork Q calibration & unbiased policy lift")
+        lines.append(
+            f"  lambda_val={_f(fl.get('lambda_val'), '{:.4f}')}  unmasked_fork_rows={fl.get('n_rows', 0)}  "
+            f"q_ce={_f(fl.get('q_ce'), '{:.4f}')}  v_only_ce={_f(fl.get('v_only_ce'), '{:.4f}')}  "
+            f"const_ce={_f(fl.get('const_ce'), '{:.4f}')}  "
+            f"delta_q_vs_v={_f(fl.get('delta_q_vs_v'), '{:+.4f}')}  "
+            f"delta_q_vs_const={_f(fl.get('delta_q_vs_const'), '{:+.4f}')}")
+        ns = fl.get("normal_start") or {}
+        na = ns.get("net_argmax") or {}
+        lines.append(
+            f"  normal_start n={ns.get('n', 0)}  "
+            f"always_Normal={_f(ns.get('always_Normal'), '{:.4f}')}  "
+            f"always_StartStack={_f(ns.get('always_StartStack'), '{:.4f}')}  "
+            f"net_argmax mean_S={_f(na.get('mean_S_emp'), '{:.4f}')}  "
+            f"start_rate={_f(na.get('start_rate'), '{:.4f}')}")
+        lines.append("    threshold sweep (Start when S_pred(Start)-S_pred(Normal) >= eps else Normal):")
+        lines.append(f"    {'eps':>7}{'start_rate':>12}{'mean_S_emp':>12}{'mean_d_emp_taken':>18}{'n_taken':>8}")
+        for sw in ns.get("threshold_sweep") or []:
+            lines.append(
+                f"    {_f(sw.get('eps'), '{:+.2f}'):>7}{_f(sw.get('start_rate'), '{:.4f}'):>12}"
+                f"{_f(sw.get('mean_S_emp'), '{:.4f}'):>12}"
+                f"{_f(sw.get('mean_d_emp_taken'), '{:+.4f}'):>18}{int(sw.get('n_taken', 0)):>8}")
+        lines.append(f"    calibration of d_pred vs d_emp ({len(ns.get('calibration') or [])} quantile bins):")
+        lines.append(f"    {'bin':>4}{'count':>8}{'mean_pred':>12}{'mean_actual':>12}")
+        for b in ns.get("calibration") or []:
+            lines.append(f"    {int(b['bin']):>4}{int(b['count']):>8}"
+                         f"{_f(b.get('mean_pred'), '{:+.4f}'):>12}{_f(b.get('mean_actual'), '{:+.4f}'):>12}")
+        ss = fl.get("stack_step") or {}
+        sa = ss.get("net_argmax") or {}
+        lines.append(
+            f"  stack_step n={ss.get('n', 0)}  always_Stack={_f(ss.get('always_Stack'), '{:.4f}')}  "
+            f"always_Fire={_f(ss.get('always_Fire'), '{:.4f}')}  "
+            f"always_Abort={_f(ss.get('always_Abort'), '{:.4f}')}  "
+            f"net_argmax mean_S={_f(sa.get('mean_S_emp'), '{:.4f}')}  "
+            f"stack%={_f(sa.get('stack_pct'), '{:.1f}')}  fire%={_f(sa.get('fire_pct'), '{:.1f}')}  "
+            f"abort%={_f(sa.get('abort_pct'), '{:.1f}')}")
+        for pair_key, pair_label, rate_key, other_key in [
+            ("fire_stack", "Fire-Stack", "fire_rate", "always_Fire"),
+            ("abort_stack", "Abort-Stack", "abort_rate", "always_Abort"),
+        ]:
+            pr = ss.get(pair_key) or {}
+            lines.append(
+                f"    {pair_label} n={pr.get('n', 0)}  "
+                f"net_argmax mean_S={_f(pr.get('net_argmax_mean_S_emp'), '{:.4f}')}  "
+                f"{rate_key}={_f(pr.get(rate_key), '{:.4f}')}  "
+                f"always_Stack={_f(pr.get('always_Stack'), '{:.4f}')}  "
+                f"{other_key}={_f(pr.get(other_key), '{:.4f}')}")
+            lines.append(f"      calibration of d_pred vs d_emp (5-quantile):")
+            lines.append(f"      {'bin':>4}{'count':>8}{'mean_pred':>12}{'mean_actual':>12}")
+            for b in pr.get("calibration") or []:
+                lines.append(f"      {int(b['bin']):>4}{int(b['count']):>8}"
+                             f"{_f(b.get('mean_pred'), '{:+.4f}'):>12}"
+                             f"{_f(b.get('mean_actual'), '{:+.4f}'):>12}")
     return "\n".join(lines)
 
 
@@ -1746,6 +1965,10 @@ def parse_args(argv=None):
                     help="evaluate only the state V(s)/aux head (skip candidate forward passes; marks candidates skipped)")
     ap.add_argument("--fail-on-g5", action="store_true", default=False,
                     help="exit with code 1 when Gate G5 checks do not pass")
+    ap.add_argument("--wdl-horizon-ms", type=int, default=0,
+                    help="near-horizon WDL_H targets in ms (0 = legacy full-game WDL)")
+    ap.add_argument("--lambda-val", type=float, default=3.0,
+                    help="lambda for the fork-lift score S = p0 - lambda * p2 (default 3.0)")
     ap.add_argument("--summary-json", nargs="+", default=None, metavar="REPORT.json",
                     help="aggregate existing JSON reports across folds (no --model/--data required)")
     args = ap.parse_args(argv)
@@ -1881,6 +2104,10 @@ def main(argv=None):
             raise EvalError("--batch must be >= 1")
         if args.val_mod < 0:
             raise EvalError("--val-mod must be >= 0")
+        if int(getattr(args, "wdl_horizon_ms", 0)) < 0:
+            raise EvalError("--wdl-horizon-ms must be >= 0")
+        if not math.isfinite(float(getattr(args, "lambda_val", 3.0))):
+            raise EvalError("--lambda-val must be finite")
         if (not args.all_records) and args.val_mod > 0:
             if not (0 <= args.val_fold < args.val_mod):
                 raise EvalError(f"--val-fold must satisfy 0 <= val_fold < val_mod "
@@ -1909,36 +2136,74 @@ def main(argv=None):
             t_ms_all = _meta(ds, "t_ms")
             if N == 0:
                 raise EvalError("no valid records in dataset")
+            wdl_h = int(getattr(args, "wdl_horizon_ms", 0))
+            valid_eff = None
+            results_override = None
+            if wdl_h > 0:
+                if compute_horizon_targets is None:
+                    raise EvalError("compute_horizon_targets unavailable (az_train.py import failed)")
+                cls_h, v_valid_h = compute_horizon_targets(ds, wdl_h)
+                results = np.where(cls_h == 0, 1,
+                                   np.where(cls_h == 2, -1, 0)).astype(np.int64)
+                results_override = results
+                valid_eff = np.asarray(v_valid_h, dtype=bool)
+                if not bool(valid_eff.any()):
+                    raise EvalError(f"--wdl-horizon-ms {wdl_h} censored all records")
             if args.all_records or args.val_mod == 0:
-                eval_mask = np.ones(N, dtype=bool)
+                split_mask = np.ones(N, dtype=bool)
                 split_desc = "all_valid" + ("" if args.all_records else " (val_mod=0)")
             else:
-                eval_mask = (game_ids % args.val_mod) == args.val_fold
+                split_mask = (game_ids % args.val_mod) == args.val_fold
                 split_desc = f"game_id % {args.val_mod} == {args.val_fold}"
+            eval_mask = split_mask
             if not eval_mask.any():
                 raise EvalError(f"validation split {split_desc} selected 0 of {N} valid records")
-            if (not args.all_records) and args.val_mod > 0 and (~eval_mask).any():
-                fit_mask = ~eval_mask
+            if (not args.all_records) and args.val_mod > 0 and (~split_mask).any():
+                fit_mask = ~split_mask
                 fit_note = "train_split"
             else:
                 fit_mask = eval_mask
                 fit_note = "eval/all"
             eval_indices = np.where(eval_mask)[0]
             n_eval = len(eval_indices)
+            # Section 1/2/3/5/6 use the v_valid subset for WDL_H (section 4/7 use the full split so
+            # fork calibration sees every fork record in the evaluation split).
+            valid_sel = (np.asarray(valid_eff[eval_indices], dtype=bool) if valid_eff is not None
+                         else np.ones(n_eval, dtype=bool))
+            if not bool(valid_sel.any()):
+                raise EvalError(f"--wdl-horizon-ms {wdl_h} censored all evaluation records")
+            eval_valid_indices = eval_indices[valid_sel]
+            n_eval_valid = len(eval_valid_indices)
+            vi = None if bool(valid_sel.all()) else np.where(valid_sel)[0]
             # Per-eval-record estimated time-to-end from max(t_ms) per unique game key (full valid dataset).
-            tte_s = compute_tte_est(ds, game_ids, t_ms_all, eval_indices)
-            # state/aux/mode evaluation
-            res = run_evaluation(net, ds, eval_indices, L, args.batch, device, state_only=args.state_only)
+            tte_s_all = compute_tte_est(ds, game_ids, t_ms_all, eval_indices)
+            tte_s = tte_s_all if vi is None else tte_s_all[vi]
+            # state/aux/mode evaluation over the full eval split (candidates / fork_lift need all records)
+            res = run_evaluation(net, ds, eval_indices, L, args.batch, device,
+                                 state_only=args.state_only, lambda_val=float(args.lambda_val),
+                                 results_override=results_override)
             res["aux_true"] = np.asarray(aux_all[eval_indices], dtype=np.float64)
-            state_overall = state_value_metrics(res["v_logits"], res["results"])
+
+            def _s(name):
+                arr = res[name]
+                return arr if vi is None else arr[vi]
+
+            s_vlogits = _s("v_logits")
+            s_vaux = _s("v_aux")
+            s_results = _s("results")
+            s_flags = _s("flags")
+            s_modes = _s("modes")
+            s_aux_true = _s("aux_true")
+            state_overall = state_value_metrics(s_vlogits, s_results)
             by_mode = {}
             for m in MODE_ORDER:
-                mm = res["modes"] == m
-                by_mode[str(m)] = state_value_metrics(res["v_logits"][mm], res["results"][mm])
+                mm = s_modes == m
+                by_mode[str(m)] = state_value_metrics(s_vlogits[mm], s_results[mm])
                 by_mode[str(m)]["name"] = MODE_NAMES[m]
-            aux_metrics = auxiliary_metrics(res["v_aux"], res["aux_true"], res["flags"])
+            aux_metrics = auxiliary_metrics(s_vaux, s_aux_true, s_flags)
 
-            # Baselines: get heuristic features for the eval rows and (when a train split exists) train rows.
+            # Baselines: heuristic features for the v_valid eval rows and (when a train split exists)
+            # the v_valid train rows; WDL targets are the horizon pseudo-results.
             def gather_states(indices):
                 indices = np.asarray(indices, dtype=np.int64)
                 try:
@@ -1954,38 +2219,39 @@ def main(argv=None):
                     parts.append(np.asarray(bb["state"], dtype=np.float32))
                 return np.concatenate(parts) if parts else np.zeros((0, L["STATE"]), np.float32)
 
-            X_eval = extract_heuristic_features(gather_states(eval_indices), L)
-            fit_indices_all = np.where(fit_mask)[0]
-            if np.array_equal(fit_indices_all, eval_indices):
-                flags2 = flags[eval_indices]
-                results2 = results[eval_indices]
-                aux2 = aux_all[eval_indices]
+            X_eval = extract_heuristic_features(gather_states(eval_valid_indices), L)
+            fit_mask_valid = (fit_mask & valid_eff) if valid_eff is not None else fit_mask
+            fit_indices_all = np.where(fit_mask_valid)[0]
+            if np.array_equal(fit_indices_all, eval_valid_indices):
+                flags2 = flags[eval_valid_indices]
+                results2 = results[eval_valid_indices]
+                aux2 = aux_all[eval_valid_indices]
                 X_all = X_eval
-                em = np.ones(n_eval, dtype=bool)
-                fm = np.ones(n_eval, dtype=bool)
+                em = np.ones(n_eval_valid, dtype=bool)
+                fm = np.ones(n_eval_valid, dtype=bool)
             else:
                 X_fit = extract_heuristic_features(gather_states(fit_indices_all), L)
                 X_all = np.concatenate([X_eval, X_fit], axis=0)
-                flags2 = np.concatenate([flags[eval_indices], flags[fit_indices_all]])
-                results2 = np.concatenate([results[eval_indices], results[fit_indices_all]])
-                aux2 = np.concatenate([aux_all[eval_indices], aux_all[fit_indices_all]])
-                em = np.zeros(len(X_all), dtype=bool); em[:n_eval] = True
-                fm = np.zeros(len(X_all), dtype=bool); fm[n_eval:] = True
+                flags2 = np.concatenate([flags[eval_valid_indices], flags[fit_indices_all]])
+                results2 = np.concatenate([results[eval_valid_indices], results[fit_indices_all]])
+                aux2 = np.concatenate([aux_all[eval_valid_indices], aux_all[fit_indices_all]])
+                em = np.zeros(len(X_all), dtype=bool); em[:n_eval_valid] = True
+                fm = np.zeros(len(X_all), dtype=bool); fm[n_eval_valid:] = True
             heur = heuristic_baseline_metrics(X_all, flags2, results2, aux2, em, fm)
             p20_eval_all = heur.pop("p20_eval_all", None)
             heur_wdl_logp = heur.pop("wdl_logp_eval_all", None)
             heur.pop("model20", None)  # fitted logistic params stay internal; p20_eval_all feeds temporal tables
             heur["constant"]["fit_note"] = fit_note
-            t_ms_eval = np.asarray(t_ms_all[eval_indices], dtype=np.int64)
+            t_ms_eval = np.asarray(t_ms_all[eval_valid_indices], dtype=np.int64)
             temporal = temporal_breakdowns(
-                res["v_logits"], res["v_aux"], res["results"], res["flags"], res["aux_true"],
+                s_vlogits, s_vaux, s_results, s_flags, s_aux_true,
                 heur["constant"].get("prior"), p20_eval_all, tte_s, t_ms_eval,
                 heur_wdl_logp=heur_wdl_logp)
             deltas, g5 = compute_deltas_and_g5(state_overall, aux_metrics, heur)
-            m_20_80 = (res["results"] != 0) & (tte_s >= 20.0) & (tte_s < 80.0)
+            m_20_80 = (s_results != 0) & (tte_s >= 20.0) & (tte_s < 80.0)
             calibration_diag = dict(
-                overall=fit_temperature(res["v_logits"], res["results"]),
-                tte_20_80s=fit_temperature(res["v_logits"][m_20_80], res["results"][m_20_80]),
+                overall=fit_temperature(s_vlogits, s_results),
+                tte_20_80s=fit_temperature(s_vlogits[m_20_80], s_results[m_20_80]),
             )
         finally:
             try:
@@ -1998,9 +2264,12 @@ def main(argv=None):
                         variant=arch["variant"], param_count=int(arch["n_params"]), device=str(device),
                         layout=dict(L), feature_offsets=off, split=split_desc, val_mod=args.val_mod,
                         val_fold=int(args.val_fold), all_records=bool(args.all_records), batch=int(args.batch),
-                        state_only=bool(args.state_only), eval_mask_count=int(n_eval)),
+                        state_only=bool(args.state_only), eval_mask_count=int(n_eval),
+                        eval_mask_valid_count=int(n_eval_valid),
+                        wdl_horizon_ms=int(getattr(args, "wdl_horizon_ms", 0)),
+                        lambda_val=float(getattr(args, "lambda_val", 3.0))),
             dataset=dict(paths=dataset_paths, n_files=len(dataset_paths),
-                         n_valid=int(N), n_eval=int(n_eval)),
+                         n_valid=int(N), n_eval=int(n_eval), n_eval_valid=int(n_eval_valid)),
             state=dict(overall=state_overall, by_mode=by_mode),
             aux=aux_metrics,
             baselines=heur,
@@ -2009,6 +2278,7 @@ def main(argv=None):
             temporal=temporal,
             calibration_diag=calibration_diag,
             candidates=res["candidates"],
+            fork_lift=res.get("fork_lift"),
             timing=dict(elapsed_s=float(time.time() - t0)),
         )
         text = render_report(report)
