@@ -4,6 +4,7 @@ Usage:
   python train/az_eval.py --model <net.az> --data <val_or_all_azd...>
        [--layout models/az/layout.json] [--val-mod 10] [--all-records] [--batch 256]
        [--device auto|cuda|cpu] [--out <report.json>] [--state-only] [--fail-on-g5]
+       [--ablate-plane none|all|me|opp|cand]
 
 What it reports:
   1. State Value V(s): WDL cross-entropy, multi-class Brier, predicted vs empirical WDL means, ROC-AUC for
@@ -652,6 +653,30 @@ def pearson_r(x, y):
     return float(np.dot(xm, ym) / den)
 
 
+def _action_wdl_stats(q_a, cw_a):
+    """Per-action kill/die stats from [n, 3] predicted probs and [n, 3] empirical WDL rows."""
+    q_a = np.asarray(q_a, dtype=np.float64)
+    cw_a = np.asarray(cw_a, dtype=np.float64)
+    if q_a.ndim != 2:
+        q_a = q_a.reshape(-1, 3)
+    if cw_a.ndim != 2:
+        cw_a = cw_a.reshape(-1, 3)
+    n = int(q_a.shape[0])
+    if n == 0:
+        return dict(n=0, pred_kill_mean=None, emp_kill_mean=None,
+                    pred_die_mean=None, emp_die_mean=None,
+                    roc_auc_kill=None, roc_auc_die=None)
+    return dict(
+        n=n,
+        pred_kill_mean=float(q_a[:, 0].mean()),
+        emp_kill_mean=float(cw_a[:, 0].mean()),
+        pred_die_mean=float(q_a[:, 2].mean()),
+        emp_die_mean=float(cw_a[:, 2].mean()),
+        roc_auc_kill=roc_auc(cw_a[:, 0] >= 0.5, q_a[:, 0]),
+        roc_auc_die=roc_auc(cw_a[:, 2] >= 0.5, q_a[:, 2]),
+    )
+
+
 def binary_bce_from_logits(logits, y):
     z = np.asarray(logits, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
@@ -1144,9 +1169,39 @@ def build_fork_lift(acc, lambda_val, max_dloss=0.02):
             net_argmax=dict(mean_S_emp=mean_s_net, start_rate=float(take_net.mean())),
             threshold_sweep=sweep,
             calibration=_quantile_calibration(d_pred, d_emp, 10 if len(d_pred) >= 100 else 5),
+            per_action={
+                "Normal": _action_wdl_stats(q[:, 0], cw[:, 0]),
+                "StartStack": _action_wdl_stats(q[:, 1], cw[:, 1]),
+            },
         )
         normal_dies = acc.get("normal_dies")
         normal_rule = acc.get("normal_rule")
+        if (normal_rule is not None
+                and len(normal_rule) == len(acc["normal_q"]) == len(acc["normal_cw"])):
+            rule_arr = np.asarray(normal_rule, dtype=np.int64).reshape(-1)
+            if rule_arr.size == len(acc["normal_q"]):
+                by_rule = {}
+                for rule_val, rule_key in ((0, "rule_Normal"), (1, "rule_StartStack")):
+                    split = rule_arr == rule_val
+                    n_split = int(split.sum())
+                    if n_split == 0:
+                        by_rule[rule_key] = dict(
+                            n=0, pred_d_mean=None, emp_d_mean=None, d_pearson_r=None,
+                            Normal=_action_wdl_stats(q[split, 0], cw[split, 0]),
+                            StartStack=_action_wdl_stats(q[split, 1], cw[split, 1]),
+                        )
+                    else:
+                        dp = d_pred[split]
+                        de = d_emp[split]
+                        by_rule[rule_key] = dict(
+                            n=n_split,
+                            pred_d_mean=float(dp.mean()),
+                            emp_d_mean=float(de.mean()),
+                            d_pearson_r=pearson_r(dp, de),
+                            Normal=_action_wdl_stats(q[split, 0], cw[split, 0]),
+                            StartStack=_action_wdl_stats(q[split, 1], cw[split, 1]),
+                        )
+                normal["by_rule"] = by_rule
         if (normal_dies is not None and normal_rule is not None
                 and len(normal_dies) > 0
                 and len(normal_dies) == len(acc["normal_q"]) == len(normal_rule)):
@@ -1156,6 +1211,19 @@ def build_fork_lift(acc, lambda_val, max_dloss=0.02):
                 lam, max_dloss, RULE_OVERRIDE_EPS_GRID)
             if ro is not None:
                 normal["rule_override"] = ro
+    else:
+        normal["per_action"] = {
+            "Normal": _action_wdl_stats([], []),
+            "StartStack": _action_wdl_stats([], []),
+        }
+        normal_rule = acc.get("normal_rule")
+        if normal_rule is not None and len(normal_rule) == 0:
+            normal["by_rule"] = {
+                key: dict(n=0, pred_d_mean=None, emp_d_mean=None, d_pearson_r=None,
+                          Normal=_action_wdl_stats([], []),
+                          StartStack=_action_wdl_stats([], []))
+                for key in ("rule_Normal", "rule_StartStack")
+            }
     out["normal_start"] = normal
 
     # ---- stack_step ----------------------------------------------------------
@@ -1209,17 +1277,26 @@ def build_fork_lift(acc, lambda_val, max_dloss=0.02):
                 **{f"always_{b_name}": (always_fire if b_idx == 1 else always_abort)},
                 calibration=_quantile_calibration(d_pred, d_emp, 5),
             )
+        stack["per_action"] = {
+            "Stack": _action_wdl_stats(q[:, 0], cw[:, 0]),
+            "Fire": _action_wdl_stats(q[:, 1], cw[:, 1]),
+            "Abort": _action_wdl_stats(q[:, 2], cw[:, 2]),
+        }
+    else:
+        stack["per_action"] = {name: _action_wdl_stats([], [])
+                               for name in ("Stack", "Fire", "Abort")}
     out["stack_step"] = stack
     return out
 
 
 def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=False,
-                   lambda_val=3.0, results_override=None, max_dloss=0.02):
+                   lambda_val=3.0, results_override=None, max_dloss=0.02, ablate_plane="none"):
     """Run net over the selected evaluation positions in batches of positions; returns raw metrics artifacts.
 
     With state_only=True only the state head is evaluated (`net.eval_state`, or `net(st, empty_ca, empty_owner)`
     when `eval_state` is absent); candidate forward passes and candidate metrics are skipped.
     `results_override` optionally supplies near-horizon signed pseudo-results (+1/-1/0) per dataset record.
+    `ablate_plane` zeroes 24x10 board-plane slices (me/opp candidate) in the net input copy only.
     """
     eval_indices = np.asarray(eval_indices, dtype=np.int64)
     n_eval = len(eval_indices)
@@ -1255,11 +1332,23 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
         B = len(idx)
         if state_only:
             b = _fetch_batch_state_only(ds, idx)
-            st_np = np.asarray(b["state"], dtype=np.float32)
+            st_np = np.array(b["state"], dtype=np.float32, copy=True)
             ca_np = np.zeros((0, int(L.get("CAND", 0))), dtype=np.float32)
             owner_np = np.zeros((0,), dtype=np.int64)
         else:
             b, st_np, ca_np, owner_np = _fetch_normalized(ds, idx)
+            st_np = np.array(st_np, dtype=np.float32, copy=True)
+            ca_np = np.array(ca_np, dtype=np.float32, copy=True)
+        # --ablate-plane diagnostic: zero exact 24x10 board-plane slices in the net input copy only.
+        plane_len = int(L["PLANE"])
+        side_len = int(L["SIDE"])
+        cand_plane_off = int(L["CAND_MODES"]) + 8
+        if ablate_plane in ("me", "all") and st_np.shape[0] > 0:
+            st_np[:, 0:plane_len] = 0.0
+        if ablate_plane in ("opp", "all") and st_np.shape[0] > 0:
+            st_np[:, side_len:side_len + plane_len] = 0.0
+        if (not state_only) and ablate_plane in ("cand", "all") and ca_np.shape[0] > 0:
+            ca_np[:, cand_plane_off:cand_plane_off + plane_len] = 0.0
         st = torch.from_numpy(np.ascontiguousarray(st_np, dtype=np.float32)).to(device)
         if state_only:
             with torch.no_grad():
@@ -1316,7 +1405,7 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
         if M > 0:
             q_logp = log_softmax_np(q_np)
             q_prob = np.exp(q_logp)
-            q_score = q_prob[:, 0] - 3.0 * q_prob[:, 2]
+            q_score = q_prob[:, 0] - float(lambda_val) * q_prob[:, 2]
         else:
             q_logp = q_prob = q_score = np.zeros((0, 3 if M == 0 else 0))
         # V CE per position for trajectory comparison.
@@ -1402,7 +1491,7 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
                         else:
                             fl_acc["stack_rule"].append(-1)
                     pred_sc = qsc[valid]
-                    targ_sc = tgt[valid, 0] - 3.0 * tgt[valid, 2]
+                    targ_sc = tgt[valid, 0] - float(lambda_val) * tgt[valid, 2]
                     fork_pred_scores.append(pred_sc)
                     fork_targ_scores.append(targ_sc)
                     if nv >= 1:
@@ -1844,9 +1933,45 @@ def _render_rule_override_lines(ro, max_dloss, indent="    "):
     return lines
 
 
+def _render_action_wdl_lines(per_action, indent="    "):
+    """Compact 1-line-per-action kill/die stats for section 7."""
+    lines = [f"{indent}per_action (predK/empK/AUC_K  predD/empD/AUC_D):"]
+    for name in per_action:
+        st = per_action.get(name) or {}
+        lines.append(
+            f"{indent}  {name:<11} predK={_f(st.get('pred_kill_mean'), '{:.4f}')} "
+            f"empK={_f(st.get('emp_kill_mean'), '{:.4f}')} "
+            f"AUC_K={_f(st.get('roc_auc_kill'), '{:.4f}')}  "
+            f"predD={_f(st.get('pred_die_mean'), '{:.4f}')} "
+            f"empD={_f(st.get('emp_die_mean'), '{:.4f}')} "
+            f"AUC_D={_f(st.get('roc_auc_die'), '{:.4f}')}")
+    return lines
+
+
+def _render_by_rule_lines(by_rule, indent="    "):
+    """Compact by_rule (production rule choice) block for normal_start."""
+    lines = [f"{indent}by_rule (production rule choice):"]
+    for key in ("rule_Normal", "rule_StartStack"):
+        if key not in by_rule:
+            continue
+        br = by_rule.get(key) or {}
+        ss = br.get("StartStack") or {}
+        lines.append(
+            f"{indent}  {key:<15} n={int(br.get('n', 0))}  "
+            f"pred_d={_f(br.get('pred_d_mean'), '{:+.4f}')}  "
+            f"emp_d={_f(br.get('emp_d_mean'), '{:+.4f}')}  "
+            f"r={_f(br.get('d_pearson_r'), '{:+.4f}')}  "
+            f"Start AUC_K={_f(ss.get('roc_auc_kill'), '{:.4f}')} "
+            f"AUC_D={_f(ss.get('roc_auc_die'), '{:.4f}')}")
+    return lines
+
+
 def render_report(report):
     lines = []
     lines.append("=== az_eval offline V/Q evaluator ===")
+    ablate_mode = report["config"].get("ablate_plane", "none") or "none"
+    if ablate_mode != "none":
+        lines.append(f"ablate_plane: {ablate_mode}  (24x10 board plane(s) zeroed in net input only)")
     lines.append(f"model: {report['config']['model']}  [{report['config']['net_impl']}, "
                  f"v3 variant={report['config']['variant']}, params={report['config']['param_count']}]")
     lines.append(f"layout: ENCODE_VERSION={report['config']['layout']['ENCODE_VERSION']} "
@@ -1940,7 +2065,13 @@ def render_report(report):
     if c.get("skipped_state_only"):
         lines.append("  (skipped: --state-only requested; candidate forward passes were not run)")
     lines.append(f"  positions with n_cands>=2: {c['positions_with_cands_ge2']}   state-only positions: {c['positions_state_only']}")
-    lines.append(f"  mean within-position std of Q_score=P_Q(W)-3*P_Q(L): {_f(c['mean_within_pos_q_score_std'], '{:.5f}')} "
+    lam_disp = report["config"].get("lambda_val", 3.0)
+    try:
+        lam_disp = float(lam_disp)
+    except (TypeError, ValueError):
+        lam_disp = 3.0
+    lines.append(f"  mean within-position std of Q_score=P_Q(W)-{lam_disp:g}*P_Q(L): "
+                 f"{_f(c['mean_within_pos_q_score_std'], '{:.5f}')} "
                  f"(over {c['mean_within_pos_std_n']} positions)")
     lines.append(f"  trajectory records (chosen < n_cands): n={c['trajectory_n']}  "
                  f"mean_rank_Q={_f(c['trajectory_mean_rank_q'], '{:.3f}')}  top1_Q={_f(c['trajectory_top1_match_q'], '{:.4f}')}  "
@@ -2056,6 +2187,10 @@ def render_report(report):
         for b in ns.get("calibration") or []:
             lines.append(f"    {int(b['bin']):>4}{int(b['count']):>8}"
                          f"{_f(b.get('mean_pred'), '{:+.4f}'):>12}{_f(b.get('mean_actual'), '{:+.4f}'):>12}")
+        if ns.get("per_action"):
+            lines.extend(_render_action_wdl_lines(ns["per_action"]))
+        if ns.get("by_rule"):
+            lines.extend(_render_by_rule_lines(ns["by_rule"]))
         if ns.get("rule_override"):
             lines.extend(_render_rule_override_lines(ns["rule_override"], fl_max_dloss))
         ss = fl.get("stack_step") or {}
@@ -2067,6 +2202,8 @@ def render_report(report):
             f"net_argmax mean_S={_f(sa.get('mean_S_emp'), '{:.4f}')}  "
             f"stack%={_f(sa.get('stack_pct'), '{:.1f}')}  fire%={_f(sa.get('fire_pct'), '{:.1f}')}  "
             f"abort%={_f(sa.get('abort_pct'), '{:.1f}')}")
+        if ss.get("per_action"):
+            lines.extend(_render_action_wdl_lines(ss["per_action"]))
         for pair_key, pair_label, rate_key, other_key in [
             ("fire_stack", "Fire-Stack", "fire_rate", "always_Fire"),
             ("abort_stack", "Abort-Stack", "abort_rate", "always_Abort"),
@@ -2142,6 +2279,8 @@ def parse_args(argv=None):
                     help="lambda for the fork-lift score S = p0 - lambda * p2 (default 3.0)")
     ap.add_argument("--max-dloss", type=float, default=0.02,
                     help="max Q loss-rate increase allowed by the simulated VNetChooser override (default 0.02)")
+    ap.add_argument("--ablate-plane", default="none", choices=["none", "all", "me", "opp", "cand"],
+                    help="zero out 24x10 board plane(s) in net inputs before forward pass to diagnose 2D board reliance")
     ap.add_argument("--summary-json", nargs="+", default=None, metavar="REPORT.json",
                     help="aggregate existing JSON reports across folds (no --model/--data required)")
     args = ap.parse_args(argv)
@@ -2357,7 +2496,8 @@ def main(argv=None):
             res = run_evaluation(net, ds, eval_indices, L, args.batch, device,
                                  state_only=args.state_only, lambda_val=float(args.lambda_val),
                                  results_override=results_override,
-                                 max_dloss=float(args.max_dloss))
+                                 max_dloss=float(args.max_dloss),
+                                 ablate_plane=str(args.ablate_plane))
             res["aux_true"] = np.asarray(aux_all[eval_indices], dtype=np.float64)
 
             def _s(name):
@@ -2444,7 +2584,8 @@ def main(argv=None):
                         eval_mask_valid_count=int(n_eval_valid),
                         wdl_horizon_ms=int(getattr(args, "wdl_horizon_ms", 0)),
                         lambda_val=float(getattr(args, "lambda_val", 3.0)),
-                        max_dloss=float(getattr(args, "max_dloss", 0.02))),
+                        max_dloss=float(getattr(args, "max_dloss", 0.02)),
+                        ablate_plane=str(getattr(args, "ablate_plane", "none"))),
             dataset=dict(paths=dataset_paths, n_files=len(dataset_paths),
                          n_valid=int(N), n_eval=int(n_eval), n_eval_valid=int(n_eval_valid)),
             state=dict(overall=state_overall, by_mode=by_mode),

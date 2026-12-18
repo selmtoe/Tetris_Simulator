@@ -11,6 +11,7 @@ import math
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -81,6 +82,211 @@ class _FakeQNet:
         q = ca[:, 10:13].to(dtype=st.dtype, device=st.device)
         pol = torch.zeros((n_c,), dtype=st.dtype, device=st.device)
         return v, aux, q, pol
+
+
+class _PlaneProbeNet:
+    """Stub net whose V logits read the me/opp board planes and Q logits the candidate board plane."""
+
+    def __init__(self, L):
+        self.L = L
+        self.plane = int(L["PLANE"])
+        self.side = int(L["SIDE"])
+        self.cand_off = int(L["CAND_MODES"]) + 8
+        self.seen = []
+        self.outputs = []
+
+    def eval(self):
+        return self
+
+    def to(self, device):
+        return self
+
+    def __call__(self, st, ca, owner):
+        n_pos = st.shape[0]
+        n_c = ca.shape[0]
+        self.seen.append((st.detach().cpu().clone(), ca.detach().cpu().clone()))
+        me = st[:, :self.plane].sum(dim=1, keepdim=True)
+        opp = st[:, self.side:self.side + self.plane].sum(dim=1, keepdim=True)
+        v = torch.cat([me, opp, torch.zeros_like(me)], dim=1).to(dtype=st.dtype, device=st.device)
+        aux = torch.zeros((n_pos, 3), dtype=st.dtype, device=st.device)
+        if n_c > 0:
+            cs = ca[:, self.cand_off:self.cand_off + self.plane].sum(dim=1, keepdim=True)
+            q = torch.cat([cs, -cs, torch.zeros_like(cs)], dim=1).to(dtype=st.dtype, device=st.device)
+        else:
+            q = torch.zeros((0, 3), dtype=st.dtype, device=st.device)
+        pol = torch.zeros((n_c,), dtype=st.dtype, device=st.device)
+        self.outputs.append((v.detach().cpu().clone(), q.detach().cpu().clone()))
+        return v, aux, q, pol
+
+
+class _CachedDs:
+    """In-memory dataset stub whose fetch_batch returns the *same* cached arrays (no hidden copy).
+
+    Used to prove run_evaluation never mutates the underlying dataset arrays when ablating planes.
+    """
+
+    def __init__(self, arrays, L):
+        self.state = np.asarray(arrays["state"], dtype=np.float32)
+        self.cands = np.asarray(arrays["cands"], dtype=np.float32)
+        self.policy = np.asarray(arrays["policy"], dtype=np.float32)
+        self.cand_wdl = np.asarray(arrays["cand_wdl"], dtype=np.float32)
+        self.flags = np.asarray(arrays["flags"], dtype=np.uint32)
+        self.result = np.asarray(arrays["result"], dtype=np.int64)
+        self.game_id = np.asarray(arrays["game_id"], dtype=np.int64)
+        self.aux = np.asarray(arrays["aux"], dtype=np.float32)
+        self.n_cands = np.asarray(arrays["n_cands"], dtype=np.int64)
+        self.chosen = np.asarray(arrays["chosen"], dtype=np.int64)
+        self.t_ms = np.asarray(arrays["t_ms"], dtype=np.int64)
+        self.decision = np.asarray(arrays["decision"], dtype=np.int64)
+        self._cand_cum = np.concatenate([[0], np.cumsum(self.n_cands)]).astype(np.int64)
+        self.L = L
+
+    def __len__(self):
+        return int(self.state.shape[0])
+
+    def fetch_batch(self, indices, state_only=False):
+        idx = np.asarray(indices, dtype=np.int64).reshape(-1)
+        contiguous = (len(idx) > 0 and np.array_equal(
+            idx, np.arange(int(idx[0]), int(idx[0]) + len(idx))))
+        if state_only:
+            st = (self.state[int(idx[0]):int(idx[0]) + len(idx)] if contiguous
+                  else self.state[idx])
+            return dict(state=st, flags=self.flags[idx], result=self.result[idx],
+                        aux=self.aux[idx], game_id=self.game_id[idx])
+        if contiguous:
+            i0 = int(idx[0])
+            st = self.state[i0:i0 + len(idx)]
+            c0, c1 = int(self._cand_cum[i0]), int(self._cand_cum[i0 + len(idx)])
+            ca = self.cands[c0:c1]
+            pol = self.policy[c0:c1]
+            cw = self.cand_wdl[c0:c1]
+        else:
+            st = self.state[idx]
+            rows = [np.arange(int(self._cand_cum[i]), int(self._cand_cum[i + 1])) for i in idx]
+            row_ids = np.concatenate(rows) if rows else np.zeros((0,), dtype=np.int64)
+            ca = self.cands[row_ids]
+            pol = self.policy[row_ids]
+            cw = self.cand_wdl[row_ids]
+        n_cands = self.n_cands[idx]
+        owner = np.repeat(np.arange(len(idx), dtype=np.int64), n_cands)
+        return dict(state=st, cands=ca, owner=owner, policy=pol,
+                    cand_wdl=cw, chosen_row=np.full((len(idx),), -1, dtype=np.int64),
+                    flags=self.flags[idx], result=self.result[idx], aux=self.aux[idx],
+                    game_id=self.game_id[idx])
+
+    def close(self):
+        pass
+
+
+def _manual_auc(y_true, score):
+    """O(n^2) rank-sum AUC with ties counted as 0.5 (independent reference for tests)."""
+    y = np.asarray(y_true, dtype=bool).ravel()
+    s = np.asarray(score, dtype=np.float64).ravel()
+    pos = np.where(y)[0]
+    neg = np.where(~y)[0]
+    if len(pos) == 0 or len(neg) == 0:
+        return None
+    wins = 0.0
+    for i in pos:
+        for j in neg:
+            if s[i] > s[j]:
+                wins += 1.0
+            elif s[i] == s[j]:
+                wins += 0.5
+    return wins / (len(pos) * len(neg))
+
+
+def _manual_pearson(x, y):
+    x = np.asarray(x, dtype=np.float64).ravel()
+    y = np.asarray(y, dtype=np.float64).ravel()
+    if len(x) < 2:
+        return None
+    xm = x - x.mean()
+    ym = y - y.mean()
+    den = math.sqrt(float(np.dot(xm, xm) * np.dot(ym, ym)))
+    if den <= 1e-15:
+        return None
+    return float(np.dot(xm, ym) / den)
+
+
+def _make_ablate_records(L):
+    """4 records with distinct non-zero me/opp/cand board planes, 2 candidates each."""
+    state_size, cand_size, n_aux = L["STATE"], L["CAND"], 3
+    plane, side = int(L["PLANE"]), int(L["SIDE"])
+    cand_off = int(L["CAND_MODES"]) + 8
+    records = []
+    results = [1, -1, 0, 1]
+    for i in range(4):
+        state = np.zeros((state_size,), dtype=np.float32)
+        state[0:plane] = np.linspace(0.01, 0.02, plane, dtype=np.float32) * (i + 1)
+        state[side:side + plane] = np.linspace(0.02, 0.03, plane, dtype=np.float32) * (i + 1)
+        cands = np.zeros((2, cand_size), dtype=np.float32)
+        cands[0, 0] = 1.0  # mode Normal
+        cands[1, 1] = 1.0  # mode StartStack
+        for c in range(2):
+            cands[c, cand_off:cand_off + plane] = (
+                np.linspace(0.001, 0.002, plane, dtype=np.float32) * (2 * i + c + 1))
+            cands[c, 14] = 0.25 + 0.1 * c
+        records.append(dict(
+            n_cands=2, chosen=i % 2,
+            flags=az_data.FLAG_LABEL_VALID,
+            t_ms=1000 * i, decision=i, game_id=i, result=results[i],
+            aux=np.zeros((n_aux,), dtype=np.float32), state=state,
+            cands=cands, policy=np.array([0.5, 0.5], dtype=np.float32)))
+    return records
+
+
+def _arrays_from_records(records, L):
+    n = len(records)
+    states = np.stack([np.asarray(r["state"], dtype=np.float32) for r in records])
+    cands = np.concatenate([np.asarray(r["cands"], dtype=np.float32).reshape(r["n_cands"], L["CAND"])
+                            for r in records], axis=0)
+    policy = np.concatenate([np.asarray(r["policy"], dtype=np.float32).reshape(r["n_cands"])
+                             for r in records], axis=0)
+    n_cands = np.asarray([r["n_cands"] for r in records], dtype=np.int64)
+    n_aux = int(np.asarray(records[0]["aux"]).size)
+    cand_wdl_rows = []
+    for r in records:
+        if int(r["flags"]) & az_data.FLAG_HAS_CAND_WDL:
+            cand_wdl_rows.append(np.asarray(r["cand_wdl"], dtype=np.float32).reshape(r["n_cands"], 3))
+        else:
+            cand_wdl_rows.append(np.full((r["n_cands"], 3), -1.0, dtype=np.float32))
+    return dict(
+        state=states, cands=cands, policy=policy,
+        cand_wdl=np.concatenate(cand_wdl_rows, axis=0),
+        flags=np.asarray([r["flags"] for r in records], dtype=np.uint32),
+        result=np.asarray([r["result"] for r in records], dtype=np.int64),
+        game_id=np.asarray([r["game_id"] for r in records], dtype=np.int64),
+        aux=np.stack([np.asarray(r["aux"], dtype=np.float32).reshape(n_aux) for r in records]),
+        n_cands=n_cands,
+        chosen=np.asarray([r["chosen"] for r in records], dtype=np.int64),
+        t_ms=np.asarray([r["t_ms"] for r in records], dtype=np.int64),
+        decision=np.asarray([r["decision"] for r in records], dtype=np.int64),
+    )
+
+
+def _make_lambda_records(L):
+    """2 fork records (2 candidates each) where lambda changes section-4/section-7 metrics."""
+    state_size, cand_size, n_aux = L["STATE"], L["CAND"], 3
+    dies_off = int(L["CAND_MODES"]) + 8 + int(L["PLANE"]) + int(L["COLSUM"]) + 2
+    probs = [np.array([0.6, 0.2, 0.2], dtype=np.float64),
+             np.array([0.2, 0.2, 0.6], dtype=np.float64)]
+    logits = np.stack([np.log(p) for p in probs]).astype(np.float32)
+    cw = np.array([[0.5, 0.1, 0.4], [0.3, 0.4, 0.3]], dtype=np.float32)
+    records = []
+    for i in range(2):
+        cands = np.zeros((2, cand_size), dtype=np.float32)
+        cands[:, 0] = 1.0
+        cands[:, 10:13] = logits
+        cands[:, dies_off] = 0.0
+        records.append(dict(
+            n_cands=2, chosen=0,
+            flags=az_data.FLAG_LABEL_VALID | az_data.FLAG_HAS_CAND_WDL,
+            t_ms=1000 * i, decision=i, game_id=i, result=1,
+            aux=np.zeros((n_aux,), dtype=np.float32),
+            state=np.zeros((state_size,), dtype=np.float32),
+            cands=cands, policy=np.array([0.5, 0.5], dtype=np.float32), cand_wdl=cw))
+    return records
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -988,6 +1194,428 @@ class TestAzEval(unittest.TestCase):
         ])
         self.assertEqual(rc_bad, 2)
         self.assertIn("max-dloss", err_bad)
+
+    # 11 ----------------------------------------------------------------
+    def test_ablate_plane_modes(self):
+        L = self.L
+        P, S = int(L["PLANE"]), int(L["SIDE"])
+        C0 = int(L["CAND_MODES"]) + 8
+        # cand_plane_off is exactly the board-plane slice before COLSUM + 2 + dies.
+        dies_off = int(L["CAND_MODES"]) + 8 + P + int(L["COLSUM"]) + 2
+        self.assertEqual(C0 + P + int(L["COLSUM"]) + 2, dies_off)
+
+        records = _make_ablate_records(L)
+        arrays = _arrays_from_records(records, L)
+        state0 = arrays["state"].copy()
+        cands0 = arrays["cands"].copy()
+        ds = _CachedDs(arrays, L)
+        idx = np.arange(len(records), dtype=np.int64)
+        net = _PlaneProbeNet(L)
+        outs, seen_st, seen_ca, seen_q = {}, {}, {}, {}
+        for mode in ("none", "me", "opp", "cand", "all"):
+            net.seen.clear()
+            net.outputs.clear()
+            out = az_eval.run_evaluation(
+                net, ds, idx, L, batch_size=2, device=torch.device("cpu"),
+                lambda_val=3.0, ablate_plane=mode)
+            outs[mode] = out
+            seen_st[mode] = torch.cat([s for s, _ in net.seen], dim=0).numpy()
+            seen_ca[mode] = torch.cat([c for _, c in net.seen], dim=0).numpy()
+            seen_q[mode] = torch.cat([q for _, q in net.outputs], dim=0).numpy()
+            # Never mutate the cached dataset arrays (fetch_batch returned views of them).
+            self.assertTrue(np.array_equal(ds.state, state0), msg=f"dataset state mutated by {mode}")
+            self.assertTrue(np.array_equal(ds.cands, cands0), msg=f"dataset cands mutated by {mode}")
+
+        # none: all three plane slices are non-zero and drive V / Q outputs.
+        self.assertTrue(np.any(seen_st["none"][:, :P] != 0.0))
+        self.assertTrue(np.any(seen_st["none"][:, S:S + P] != 0.0))
+        self.assertTrue(np.any(seen_ca["none"][:, C0:C0 + P] != 0.0))
+        self.assertTrue(np.all(outs["none"]["v_logits"][:, 0] != 0.0))
+        self.assertTrue(np.all(outs["none"]["v_logits"][:, 1] != 0.0))
+        self.assertTrue(np.any(seen_q["none"][:, 0] != 0.0))
+
+        # me: zero only the me plane; opp/cand inputs and V opp/Q outputs unchanged.
+        self.assertTrue(np.all(seen_st["me"][:, :P] == 0.0))
+        self.assertTrue(np.array_equal(seen_st["me"][:, P:S], state0[:, P:S]))
+        self.assertTrue(np.array_equal(seen_st["me"][:, S:S + P], state0[:, S:S + P]))
+        self.assertTrue(np.array_equal(seen_st["me"][:, S + P:], state0[:, S + P:]))
+        self.assertTrue(np.array_equal(seen_ca["me"], cands0))
+        self.assertTrue(np.all(outs["me"]["v_logits"][:, 0] == 0.0))
+        self.assertTrue(np.array_equal(outs["me"]["v_logits"][:, 1],
+                                       outs["none"]["v_logits"][:, 1]))
+        self.assertTrue(np.array_equal(seen_q["me"], seen_q["none"]))
+
+        # opp: zero only the opp plane; me/cand inputs and V me/Q outputs unchanged.
+        self.assertTrue(np.all(seen_st["opp"][:, S:S + P] == 0.0))
+        self.assertTrue(np.array_equal(seen_st["opp"][:, :P], state0[:, :P]))
+        self.assertTrue(np.array_equal(seen_st["opp"][:, P:S], state0[:, P:S]))
+        self.assertTrue(np.array_equal(seen_st["opp"][:, S + P:], state0[:, S + P:]))
+        self.assertTrue(np.array_equal(seen_ca["opp"], cands0))
+        self.assertTrue(np.all(outs["opp"]["v_logits"][:, 1] == 0.0))
+        self.assertTrue(np.array_equal(outs["opp"]["v_logits"][:, 0],
+                                       outs["none"]["v_logits"][:, 0]))
+        self.assertTrue(np.array_equal(seen_q["opp"], seen_q["none"]))
+
+        # cand: zero only the candidate plane; V inputs/outputs unchanged.
+        self.assertTrue(np.array_equal(seen_st["cand"], state0))
+        self.assertTrue(np.all(seen_ca["cand"][:, C0:C0 + P] == 0.0))
+        self.assertTrue(np.array_equal(seen_ca["cand"][:, :C0], cands0[:, :C0]))
+        self.assertTrue(np.array_equal(seen_ca["cand"][:, C0 + P:], cands0[:, C0 + P:]))
+        self.assertTrue(np.array_equal(outs["cand"]["v_logits"], outs["none"]["v_logits"]))
+        self.assertTrue(np.all(seen_q["cand"][:, 0] == 0.0))
+
+        # all: all three planes zeroed; dataset remains untouched.
+        self.assertTrue(np.all(seen_st["all"][:, :P] == 0.0))
+        self.assertTrue(np.all(seen_st["all"][:, S:S + P] == 0.0))
+        self.assertTrue(np.all(seen_ca["all"][:, C0:C0 + P] == 0.0))
+        self.assertTrue(np.all(outs["all"]["v_logits"] == 0.0))
+        self.assertTrue(np.all(seen_q["all"] == 0.0))
+        self.assertTrue(np.array_equal(ds.state, state0))
+        self.assertTrue(np.array_equal(ds.cands, cands0))
+
+        # state_only=True + ablate_plane="all": empty candidates, planes zeroed, no crash.
+        net.seen.clear()
+        net.outputs.clear()
+        out_so = az_eval.run_evaluation(
+            net, ds, idx, L, batch_size=2, device=torch.device("cpu"),
+            state_only=True, ablate_plane="all")
+        self.assertTrue(out_so["candidates"]["skipped_state_only"])
+        self.assertIsNone(out_so["fork_lift"])
+        self.assertTrue(np.all(out_so["v_logits"] == 0.0))
+        self.assertTrue(len(net.seen) > 0)
+        for st_b, ca_b in net.seen:
+            self.assertEqual(ca_b.shape[0], 0)
+            st_b_np = st_b.numpy()
+            self.assertTrue(np.all(st_b_np[:, :P] == 0.0))
+            self.assertTrue(np.all(st_b_np[:, S:S + P] == 0.0))
+        self.assertTrue(np.array_equal(ds.state, state0))
+
+        # CLI/main path: report config, rendered header note, baselines unaffected by ablation.
+        azd = os.path.join(self.tmp, "ablate_planes.azd")
+        write_v2_azd(azd, records, L["ENCODE_VERSION"], L["STATE"], L["CAND"], 3)
+
+        def run_main_ablate(extra, out_name):
+            out_json = os.path.join(self.tmp, out_name)
+            fake = _PlaneProbeNet(L)
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.object(az_eval, "load_vnet_az", lambda path, layout: fake), \
+                    mock.patch.object(az_eval, "fit_multinomial_logistic", _fake_fit_multinomial), \
+                    mock.patch.object(az_eval, "fit_binary_logistic", _fake_fit_binary):
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = az_eval.main([
+                        "--model", self.model_paths["conv2d"], "--data", azd,
+                        "--layout", os.path.join(ROOT, "models", "az", "layout.json"),
+                        "--device", "cpu", "--all-records", "--out", out_json,
+                    ] + list(extra))
+            return rc, out_buf.getvalue(), err_buf.getvalue(), out_json, fake
+
+        rc_all, out_all, err_all, json_all, fake_all = run_main_ablate(
+            ["--ablate-plane", "all"], "report_ablate_all.json")
+        self.assertEqual(rc_all, 0, msg=err_all)
+        with open(json_all) as f:
+            rep_all = json.load(f)
+        self.assertEqual(rep_all["config"]["ablate_plane"], "all")
+        note = "ablate_plane: all  (24x10 board plane(s) zeroed in net input only)"
+        self.assertIn(note, out_all)
+        seen_st_all = torch.cat([s for s, _ in fake_all.seen], dim=0).numpy()
+        seen_ca_all = torch.cat([c for _, c in fake_all.seen], dim=0).numpy()
+        self.assertTrue(np.all(seen_st_all[:, :P] == 0.0))
+        self.assertTrue(np.all(seen_st_all[:, S:S + P] == 0.0))
+        self.assertTrue(np.all(seen_ca_all[:, C0:C0 + P] == 0.0))
+
+        rc_none, out_none, err_none, json_none, _ = run_main_ablate(
+            [], "report_ablate_none.json")
+        self.assertEqual(rc_none, 0, msg=err_none)
+        with open(json_none) as f:
+            rep_none = json.load(f)
+        self.assertEqual(rep_none["config"]["ablate_plane"], "none")
+        self.assertNotIn("ablate_plane: all", out_none)
+        # Baselines are computed from the original unablated states in both runs.
+        assert_json_close(self, rep_all["baselines"], rep_none["baselines"],
+                          path="baselines", tol=1e-6)
+
+        rc_so, out_so, err_so, json_so, _ = run_main_ablate(
+            ["--state-only", "--ablate-plane", "all"], "report_ablate_all_state_only.json")
+        self.assertEqual(rc_so, 0, msg=err_so)
+        with open(json_so) as f:
+            rep_so = json.load(f)
+        self.assertEqual(rep_so["config"]["ablate_plane"], "all")
+        self.assertTrue(rep_so["candidates"]["skipped_state_only"])
+        self.assertIn(note, out_so)
+
+    # 12 ----------------------------------------------------------------
+    def test_section4_uses_lambda_val(self):
+        L = self.L
+        records = _make_lambda_records(L)
+        azd = os.path.join(self.tmp, "lambda_val.azd")
+        write_v2_azd(azd, records, L["ENCODE_VERSION"], L["STATE"], L["CAND"], 3)
+        ds = az_eval.open_dataset([azd], valid_only=True)
+        idx = np.arange(len(records), dtype=np.int64)
+        try:
+            net = _FakeQNet()
+            out1 = az_eval.run_evaluation(
+                net, ds, idx, L, batch_size=2, device=torch.device("cpu"), lambda_val=1.0)
+            out5 = az_eval.run_evaluation(
+                net, ds, idx, L, batch_size=2, device=torch.device("cpu"), lambda_val=5.0)
+        finally:
+            ds.close()
+        c1, c5 = out1["candidates"], out5["candidates"]
+        # q_score = p0 - lambda*p2: per-position std is 0.2 + 0.2*lambda on these records.
+        self.assertAlmostEqual(c1["mean_within_pos_q_score_std"], 0.4, places=5)
+        self.assertAlmostEqual(c5["mean_within_pos_q_score_std"], 1.2, places=5)
+        # Fork target score targ = cw0 - lambda*cw2: top-1 flips between lambda=1 and lambda=5.
+        self.assertAlmostEqual(c1["fork_top1_agreement"], 1.0, places=6)
+        self.assertAlmostEqual(c5["fork_top1_agreement"], 0.0, places=6)
+        self.assertAlmostEqual(c1["fork_pearson_r"], 1.0, places=5)
+        self.assertAlmostEqual(c5["fork_pearson_r"], -1.0, places=5)
+
+        # render_report displays the configured lambda (no hardcoded 3) and config records it.
+        out_json = os.path.join(self.tmp, "lambda5_report.json")
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(az_eval, "load_vnet_az", lambda path, layout: _FakeQNet()), \
+                mock.patch.object(az_eval, "fit_multinomial_logistic", _fake_fit_multinomial), \
+                mock.patch.object(az_eval, "fit_binary_logistic", _fake_fit_binary):
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = az_eval.main([
+                    "--model", self.model_paths["conv2d"], "--data", azd,
+                    "--layout", os.path.join(ROOT, "models", "az", "layout.json"),
+                    "--device", "cpu", "--all-records", "--lambda-val", "5.0",
+                    "--out", out_json,
+                ])
+        self.assertEqual(rc, 0, msg=err_buf.getvalue())
+        with open(out_json) as f:
+            rep = json.load(f)
+        self.assertEqual(rep["config"]["lambda_val"], 5.0)
+        self.assertIn("Q_score=P_Q(W)-5*P_Q(L)", out_buf.getvalue())
+        self.assertNotIn("Q_score=P_Q(W)-3*P_Q(L)", out_buf.getvalue())
+        self.assertAlmostEqual(rep["candidates"]["mean_within_pos_q_score_std"], 1.2, places=5)
+
+    # 13 ----------------------------------------------------------------
+    def test_fork_lift_per_action_auc_and_by_rule(self):
+        lam = 3.0
+        normal_q = np.array([
+            [[0.9, 0.05, 0.05], [0.2, 0.5, 0.3]],
+            [[0.2, 0.6, 0.2], [0.4, 0.4, 0.2]],
+            [[0.1, 0.2, 0.7], [0.1, 0.3, 0.6]],
+            [[0.8, 0.1, 0.1], [0.3, 0.5, 0.2]],
+            [[0.5, 0.3, 0.2], [0.6, 0.2, 0.2]],
+            [[0.3, 0.4, 0.3], [0.2, 0.3, 0.5]],
+        ], dtype=np.float64)
+        normal_cw = np.array([
+            [[1, 0, 0], [0, 1, 0]],
+            [[0, 1, 0], [1, 0, 0]],
+            [[0, 0, 1], [0, 0, 1]],
+            [[1, 0, 0], [0, 1, 0]],
+            [[0, 0, 1], [1, 0, 0]],
+            [[1, 0, 0], [0, 0, 1]],
+        ], dtype=np.float64)
+        normal_rule = np.array([0, 0, 0, 1, 1, 1], dtype=np.int64)
+        stack_q = np.array([
+            [[0.8, 0.1, 0.1], [0.2, 0.6, 0.2], [0.1, 0.2, 0.7]],
+            [[0.5, 0.4, 0.1], [0.6, 0.3, 0.1], [0.2, 0.5, 0.3]],
+            [[0.3, 0.5, 0.2], [0.4, 0.4, 0.2], [0.1, 0.3, 0.6]],
+        ], dtype=np.float64)
+        stack_cw = np.array([
+            [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+            [[1, 0, 0], [0, 0, 1], [0, 1, 0]],
+            [[0, 0, 1], [0, 1, 0], [1, 0, 0]],
+        ], dtype=np.float64)
+
+        def make_acc(rule=None):
+            a = dict(
+                n_rows=20, n_pos_ge2=9, mass=np.array([8.0, 4.0, 8.0]),
+                q_ce_sum=14.0, v_ce_sum=16.0,
+                normal_q=[normal_q[i] for i in range(len(normal_q))],
+                normal_cw=[normal_cw[i] for i in range(len(normal_cw))],
+                stack_q=[stack_q[i] for i in range(len(stack_q))],
+                stack_cw=[stack_cw[i] for i in range(len(stack_cw))],
+            )
+            if rule is not None:
+                a["normal_rule"] = np.asarray(rule, dtype=np.int64)
+            return a
+
+        def expected_stats(qa, cwa):
+            qa = np.asarray(qa, dtype=np.float64).reshape(-1, 3)
+            cwa = np.asarray(cwa, dtype=np.float64).reshape(-1, 3)
+            n = int(qa.shape[0])
+            if n == 0:
+                return dict(n=0, pred_kill_mean=None, emp_kill_mean=None,
+                            pred_die_mean=None, emp_die_mean=None,
+                            roc_auc_kill=None, roc_auc_die=None)
+            return dict(
+                n=n,
+                pred_kill_mean=float(qa[:, 0].mean()),
+                emp_kill_mean=float(cwa[:, 0].mean()),
+                pred_die_mean=float(qa[:, 2].mean()),
+                emp_die_mean=float(cwa[:, 2].mean()),
+                roc_auc_kill=_manual_auc(cwa[:, 0] >= 0.5, qa[:, 0]),
+                roc_auc_die=_manual_auc(cwa[:, 2] >= 0.5, qa[:, 2]),
+            )
+
+        def check_stats(got, want, msg):
+            self.assertEqual(set(got.keys()), set(want.keys()), msg=msg)
+            self.assertEqual(got["n"], want["n"], msg=msg)
+            for k in ("pred_kill_mean", "emp_kill_mean", "pred_die_mean", "emp_die_mean"):
+                if want[k] is None:
+                    self.assertIsNone(got[k], msg=f"{msg}.{k}")
+                else:
+                    self.assertAlmostEqual(got[k], want[k], places=12, msg=f"{msg}.{k}")
+            for k in ("roc_auc_kill", "roc_auc_die"):
+                if want[k] is None:
+                    self.assertIsNone(got[k], msg=f"{msg}.{k}")
+                else:
+                    self.assertAlmostEqual(got[k], want[k], places=12, msg=f"{msg}.{k}")
+
+        fl = az_eval.build_fork_lift(make_acc(normal_rule), lam, max_dloss=0.02)
+        ns, ss = fl["normal_start"], fl["stack_step"]
+        check_stats(ns["per_action"]["Normal"],
+                    expected_stats(normal_q[:, 0], normal_cw[:, 0]), "normal.Normal")
+        check_stats(ns["per_action"]["StartStack"],
+                    expected_stats(normal_q[:, 1], normal_cw[:, 1]), "normal.StartStack")
+        for j, name in enumerate(("Stack", "Fire", "Abort")):
+            check_stats(ss["per_action"][name],
+                        expected_stats(stack_q[:, j], stack_cw[:, j]), f"stack.{name}")
+        # Fire kill is a single-class (all-zero) empirical outcome -> AUC is None safely.
+        self.assertIsNone(ss["per_action"]["Fire"]["roc_auc_kill"])
+        self.assertAlmostEqual(ss["per_action"]["Fire"]["emp_kill_mean"], 0.0, places=12)
+
+        # by_rule: exact counts, d_pred/d_emp means, Pearson r, per-action stats.
+        s_pred = normal_q[:, :, 0] - lam * normal_q[:, :, 2]
+        s_emp = normal_cw[:, :, 0] - lam * normal_cw[:, :, 2]
+        d_pred = s_pred[:, 1] - s_pred[:, 0]
+        d_emp = s_emp[:, 1] - s_emp[:, 0]
+        by = ns["by_rule"]
+        self.assertEqual(set(by.keys()), {"rule_Normal", "rule_StartStack"})
+        for rule_val, key in ((0, "rule_Normal"), (1, "rule_StartStack")):
+            split = normal_rule == rule_val
+            br = by[key]
+            self.assertEqual(br["n"], int(split.sum()), msg=key)
+            self.assertAlmostEqual(br["pred_d_mean"], float(d_pred[split].mean()), places=12,
+                                   msg=key)
+            self.assertAlmostEqual(br["emp_d_mean"], float(d_emp[split].mean()), places=12,
+                                   msg=key)
+            want_r = _manual_pearson(d_pred[split], d_emp[split])
+            self.assertIsNotNone(want_r, msg=key)
+            self.assertAlmostEqual(br["d_pearson_r"], want_r, places=12, msg=key)
+            check_stats(br["Normal"],
+                        expected_stats(normal_q[split, 0], normal_cw[split, 0]), key + ".Normal")
+            check_stats(br["StartStack"],
+                        expected_stats(normal_q[split, 1], normal_cw[split, 1]),
+                        key + ".StartStack")
+        self.assertEqual(by["rule_Normal"]["n"], 3)
+        self.assertEqual(by["rule_StartStack"]["n"], 3)
+
+        # Edge case: empty rule_StartStack split -> n=0 and all stats None safely.
+        fl_empty = az_eval.build_fork_lift(make_acc(np.zeros(len(normal_q), dtype=np.int64)), lam)
+        eb = fl_empty["normal_start"]["by_rule"]
+        self.assertEqual(eb["rule_Normal"]["n"], 6)
+        self.assertEqual(eb["rule_StartStack"]["n"], 0)
+        for k in ("pred_d_mean", "emp_d_mean", "d_pearson_r"):
+            self.assertIsNone(eb["rule_StartStack"][k], msg=k)
+        for action in ("Normal", "StartStack"):
+            check_stats(eb["rule_StartStack"][action],
+                        expected_stats(np.zeros((0, 3)), np.zeros((0, 3))),
+                        f"empty.{action}")
+        # Edge case: missing normal_rule -> no by_rule dict.
+        fl_norule = az_eval.build_fork_lift(make_acc(None), lam)
+        self.assertNotIn("by_rule", fl_norule["normal_start"])
+        # Helper empty contract.
+        self.assertEqual(
+            az_eval._action_wdl_stats([], []),
+            dict(n=0, pred_kill_mean=None, emp_kill_mean=None, pred_die_mean=None,
+                 emp_die_mean=None, roc_auc_kill=None, roc_auc_die=None))
+
+        # Render section 7 and JSON-safe serialization.
+        rep = json.loads(json.dumps(self._get_report("conv2d", state_only=False)))
+        rep["fork_lift"] = az_eval._json_safe(fl)
+        text = az_eval.render_report(rep)
+        self.assertIn("per_action (predK/empK/AUC_K  predD/empD/AUC_D):", text)
+        self.assertIn("by_rule (production rule choice):", text)
+        for token in ("Normal", "StartStack", "Stack", "Fire", "Abort",
+                      "rule_Normal", "rule_StartStack", "predK=", "empK=", "AUC_K=",
+                      "predD=", "empD=", "AUC_D=", "pred_d=", "emp_d=", "r="):
+            self.assertIn(token, text, msg=token)
+        txt = json.dumps(az_eval._json_safe(fl), allow_nan=False)
+        parsed = json.loads(txt)
+        self.assertEqual(parsed["normal_start"]["by_rule"]["rule_StartStack"]["n"], 3)
+        self.assertEqual(parsed["stack_step"]["per_action"]["Fire"]["n"], 3)
+        self.assertIsNone(parsed["stack_step"]["per_action"]["Fire"]["roc_auc_kill"])
+        rep_empty = json.loads(json.dumps(self._get_report("conv2d", state_only=False)))
+        rep_empty["fork_lift"] = az_eval._json_safe(fl_empty)
+        text_empty = az_eval.render_report(rep_empty)
+        self.assertIn("rule_StartStack", text_empty)
+
+    # 14 ----------------------------------------------------------------
+    def test_train_phase2a_dry_run_flags(self):
+        script = os.path.join(ROOT, "runs", "az", "train_phase2a.sh")
+        if not os.path.isfile(script):
+            self.skipTest("runs/az/train_phase2a.sh not found")
+        try:
+            probe = subprocess.run(
+                ["bash", "-c", "echo bash-ok"], cwd=ROOT,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as e:
+            self.skipTest(f"bash unavailable: {e}")
+        if probe.returncode != 0 or "bash-ok" not in (probe.stdout or ""):
+            self.skipTest("bash unavailable (rc=%s): %s" % (
+                probe.returncode, (probe.stderr or "").strip()[:200]))
+
+        def run_dry(args):
+            proc = subprocess.run(
+                ["bash", "runs/az/train_phase2a.sh", "--dry-run"] + list(args),
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0,
+                             msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            return proc.stdout
+
+        base = ["--init-az", "models/x.az", "--fork-data", "data/fork",
+                "--out-dir", "runs/out"]
+        # Legacy invocation: backwards compatible commands and gate command.
+        legacy_out = run_dry(base)
+        self.assertIn("train/az_train.py", legacy_out)
+        self.assertNotIn("--wdl-horizon-ms", legacy_out)
+        self.assertNotIn("--ablate-plane", legacy_out)
+        self.assertIn("--lambda-val 3.0 --max-dloss 0.02", legacy_out)
+        legacy_gate = [ln for ln in legacy_out.splitlines() if ln.startswith("V3_VNET_SCOPE=")]
+        self.assertEqual(len(legacy_gate), 1)
+        self.assertIn("V3_VNET_POL_W=0.1", legacy_gate[0])
+        self.assertIn("V3_VNET_MAX_DLOSS=0.02", legacy_gate[0])
+        self.assertIn("V3_VNET_LAMBDA=3", legacy_gate[0])
+        self.assertIn("pool:switch", legacy_gate[0])
+
+        # New Phase-2A 25 s pure-Q flags.
+        new_args = base + ["--p1-data", "data/p1", "--wdl-horizon-ms", "25000",
+                           "--pol-weight", "0", "--max-dloss", "0.08",
+                           "--lambda-val", "3", "--run-ablate-plane"]
+        new_out = run_dry(new_args)
+        lines = new_out.splitlines()
+        cmd_lines = [ln for ln in lines if ln.startswith("+ ")]
+        train_lines = [ln for ln in cmd_lines if "train/az_train.py" in ln]
+        self.assertEqual(len(train_lines), 2)
+        self.assertNotIn("--wdl-horizon-ms 25000", train_lines[0])  # Stage 1 frozen-V warmup
+        self.assertIn("--wdl-horizon-ms 25000", train_lines[1])    # Stage 2 train
+        eval_lines = [ln for ln in cmd_lines if "train/az_eval.py" in ln]
+        # Stage1 fork, Stage1 ablate, Stage2 fork, Stage2 fork ablate, Stage2 Phase-1.
+        self.assertEqual(len(eval_lines), 5)
+        for ln in eval_lines:
+            self.assertIn("--wdl-horizon-ms 25000", ln)
+        ablate_lines = [ln for ln in eval_lines if "--ablate-plane all" in ln]
+        self.assertEqual(len(ablate_lines), 2)
+        self.assertTrue(any("eval_stage1_fork_ablate_plane.json" in ln for ln in ablate_lines))
+        self.assertTrue(any("eval_stage2_fork_ablate_plane.json" in ln for ln in ablate_lines))
+        fork_eval_lines = [ln for ln in eval_lines if "--state-only" not in ln]
+        self.assertEqual(len(fork_eval_lines), 4)
+        for ln in fork_eval_lines:
+            self.assertIn("--lambda-val 3", ln)
+            self.assertIn("--max-dloss 0.08", ln)
+        gate_lines = [ln for ln in lines if ln.startswith("V3_VNET_SCOPE=")]
+        self.assertEqual(len(gate_lines), 1)
+        gate = gate_lines[0]
+        self.assertIn("V3_VNET_POL_W=0", gate)
+        self.assertIn("V3_VNET_MAX_DLOSS=0.08", gate)
+        self.assertIn("V3_VNET_LAMBDA=3", gate)
+        self.assertIn("pool:switch", gate)
 
 
 if __name__ == "__main__":
