@@ -19,6 +19,7 @@ exported to --out and to the .io check file via write_io.
 """
 import argparse
 import concurrent.futures
+import contextlib
 import struct
 import math
 import os
@@ -94,11 +95,18 @@ def masked_policy_loss(pol, policy, owner, num_positions=None):
     return -(targets * logp).sum() / float(n_active)
 
 
-def aux_loss(v_aux, aux_t, flags):
-    """Masked died20 BCE + masked attack_diff30 SmoothL1 + all max_ren60 SmoothL1."""
+def aux_loss(v_aux, aux_t, flags, d20_weight=1.0, a30_weight=1.0, r60_weight=1.0,
+             return_parts=False):
+    """Masked died20 BCE + masked attack_diff30 SmoothL1 + all max_ren60 SmoothL1.
+
+    Each sub-loss can be scaled independently (defaults 1.0 -> exactly the old total).
+    With return_parts=True returns (total, l_d20, l_a30, l_r60).
+    """
     flags_l = flags.to(torch.long)
     zero = v_aux.sum() * 0.0
     if v_aux.shape[0] == 0:
+        if return_parts:
+            return zero, zero, zero, zero
         return zero
     m20 = (flags_l & FLAG_CENSORED_20S) == 0
     m30 = (flags_l & FLAG_CENSORED_30S) == 0
@@ -111,7 +119,11 @@ def aux_loss(v_aux, aux_t, flags):
     else:
         l_a30 = zero
     l_r60 = F.smooth_l1_loss(v_aux[:, 2], aux_t[:, 2] / 10.0)
-    return l_d20 + l_a30 + l_r60
+    total = (float(d20_weight) * l_d20 + float(a30_weight) * l_a30 +
+             float(r60_weight) * l_r60)
+    if return_parts:
+        return total, l_d20, l_a30, l_r60
+    return total
 
 
 def q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls, fork_only=False):
@@ -432,17 +444,26 @@ def select_device(name="auto"):
 resolve_device = select_device
 
 
-def game_split(game_id, val_mod):
-    """Return (train_idx, val_idx) split strictly by game_id; assert zero game overlap."""
+def game_split(game_id, val_mod, val_fold=0):
+    """Return (train_idx, val_idx) split strictly by game_id; assert zero game overlap.
+
+    Records whose game_id satisfies `game_id % val_mod == val_fold` form the validation set
+    (when val_mod > 0 and at least two unique games exist).  Default val_fold=0 is the
+    original behaviour.
+    """
     gid = np.asarray(game_id)
     n = int(gid.shape[0])
     all_idx = np.arange(n, dtype=np.int64)
     if val_mod is None or int(val_mod) <= 0:
         return all_idx, np.zeros((0,), dtype=np.int64)
+    vm = int(val_mod)
+    vf = int(val_fold)
+    if not (0 <= vf < vm):
+        raise ValueError(f"val_fold {vf} must satisfy 0 <= val_fold < val_mod ({vm})")
     uniq = np.unique(gid)
     if uniq.size < 2:
         return all_idx, np.zeros((0,), dtype=np.int64)
-    val_mask = (gid % int(val_mod)) == 0
+    val_mask = (gid % vm) == vf
     train_idx = np.nonzero(~val_mask)[0].astype(np.int64)
     val_idx = np.nonzero(val_mask)[0].astype(np.int64)
     train_games = set(int(x) for x in np.unique(gid[train_idx])) if train_idx.size else set()
@@ -513,11 +534,32 @@ def _to_torch_batch(batch, device, pin_memory=False, non_blocking=False):
                 policy=policy, cand_wdl=cand_wdl, chosen_row=chosen_row)
 
 
+def _aux_kwargs(args):
+    return dict(d20_weight=float(getattr(args, "d20_weight", 1.0)),
+                a30_weight=float(getattr(args, "a30_weight", 1.0)),
+                r60_weight=float(getattr(args, "r60_weight", 1.0)))
+
+
+def _set_aux_parts(args, l_d20, l_a30, l_r60):
+    try:
+        args._last_aux_parts = (l_d20, l_a30, l_r60)
+    except Exception:
+        pass
+
+
+def _get_aux_parts(args, fallback):
+    parts = getattr(args, "_last_aux_parts", None)
+    if parts is None:
+        parts = (fallback, fallback, fallback)
+    return parts
+
+
 def _batch_losses(net, tb, args):
     st, ca, owner = tb["st"], tb["ca"], tb["owner"]
     q_weight = float(args.q_weight)
     pol_weight = float(args.pol_weight)
     freeze_v = bool(getattr(args, "freeze_v", False))
+    aux_kw = _aux_kwargs(args)
     B = int(st.shape[0])
     if q_weight == 0.0 and pol_weight == 0.0:
         # V-only fast path: never execute the candidate branch.
@@ -526,9 +568,11 @@ def _batch_losses(net, tb, args):
             l_v = F.cross_entropy(v_wdl, tb["cls"])
         else:
             l_v = v_wdl.sum() * 0.0
-        l_aux = aux_loss(v_aux, tb["aux"], tb["flags"])
+        l_aux, l_d20, l_a30, l_r60 = aux_loss(v_aux, tb["aux"], tb["flags"],
+                                              return_parts=True, **aux_kw)
         total = args.wdl_weight * l_v + args.aux_weight * l_aux
         zero = v_wdl.sum() * 0.0
+        _set_aux_parts(args, l_d20, l_a30, l_r60)
         return total, l_v, l_aux, zero, zero
 
     if freeze_v:
@@ -546,13 +590,15 @@ def _batch_losses(net, tb, args):
         zero = v_wdl.sum() * 0.0
         l_v = zero
         l_aux = zero
+        l_d20 = l_a30 = l_r60 = zero
     else:
         v_wdl, v_aux, q_wdl, pol = net(st, ca, owner, detach_v=True)
         if B > 0:
             l_v = F.cross_entropy(v_wdl, tb["cls"])
         else:
             l_v = v_wdl.sum() * 0.0
-        l_aux = aux_loss(v_aux, tb["aux"], tb["flags"])
+        l_aux, l_d20, l_a30, l_r60 = aux_loss(v_aux, tb["aux"], tb["flags"],
+                                              return_parts=True, **aux_kw)
 
     l_q = q_loss(q_wdl, v_wdl, owner, tb["cand_wdl"], tb["flags"],
                  tb["chosen_row"], tb["cls"], dq_reg=args.dq_reg,
@@ -565,6 +611,7 @@ def _batch_losses(net, tb, args):
     l_pol = masked_policy_loss(pol, pol_policy, owner, num_positions=B)
     total = (args.wdl_weight * l_v + args.aux_weight * l_aux +
              q_weight * l_q + pol_weight * l_pol)
+    _set_aux_parts(args, l_d20, l_a30, l_r60)
     return total, l_v, l_aux, l_q, l_pol
 
 
@@ -710,9 +757,78 @@ def freeze_v_branch(net):
         mods = [net.conv1, net.conv2, net.state, net.v_wdl, net.v_aux]
     else:
         mods = list(net.convs) + [net.state, net.v_wdl, net.v_aux]
+    if getattr(net, "bn", False):
+        # also freeze the trunk / state BatchNorm affine parameters
+        if net.variant == "conv1d":
+            mods += [net.bn_conv1, net.bn_conv2]
+        else:
+            mods += list(net.conv_bns)
+        mods += [net.bn_state]
     for m in mods:
         for p in m.parameters():
             p.requires_grad_(False)
+
+
+def set_frozen_bn_eval(net):
+    """Put frozen-V trunk BatchNorm layers and bn_state into eval() so running stats never drift."""
+    if not getattr(net, "bn", False):
+        return
+    if net.variant == "conv1d":
+        net.bn_conv1.eval()
+        net.bn_conv2.eval()
+    else:
+        for m in net.conv_bns:
+            m.eval()
+    net.bn_state.eval()
+
+
+def _bn_param_ids(net):
+    """Return id()s of all BatchNorm parameters of `net` (empty when net.bn is False)."""
+    ids = set()
+    if not getattr(net, "bn", False):
+        return ids
+    mods = []
+    if net.variant == "conv1d":
+        mods += [net.bn_conv1, net.bn_conv2]
+    else:
+        mods += list(net.conv_bns)
+    mods += [net.bn_state, net.bn_cand, net.bn_joint]
+    for m in mods:
+        for p in m.parameters():
+            ids.add(id(p))
+    return ids
+
+
+class ModelEMA:
+    """Exponential moving average of trainable floating-point weights with early-step warmup."""
+
+    def __init__(self, net, decay):
+        self.decay = float(decay)
+        self.shadow = {k: v.detach().clone() for k, v in net.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, net, step):
+        d = min(self.decay, (1.0 + float(step)) / (10.0 + float(step)))
+        params = dict(net.named_parameters())
+        for k, cur in net.state_dict().items():
+            sh = self.shadow[k]
+            p = params.get(k)
+            if p is not None and p.requires_grad and torch.is_floating_point(cur):
+                sh.mul_(d).add_(cur.detach(), alpha=1.0 - d)
+            else:
+                # buffers (BN running_mean/running_var/num_batches_tracked) and frozen params
+                sh.copy_(cur.detach())
+
+    @contextlib.contextmanager
+    def apply_to(self, net):
+        backup = {k: v.detach().clone() for k, v in net.state_dict().items()}
+        try:
+            with torch.no_grad():
+                net.load_state_dict(self.shadow, strict=True)
+            yield net
+        finally:
+            with torch.no_grad():
+                net.load_state_dict(backup, strict=True)
 
 
 def build_parser():
@@ -735,7 +851,13 @@ def build_parser():
     ap.add_argument("--hc", type=int, default=64)
     ap.add_argument("--hj", type=int, default=64)
     ap.add_argument("--dropout", type=float, default=0.0, help="training-only dropout on hidden layers")
+    ap.add_argument("--bn", action="store_true", help="use BatchNorm before hidden ReLUs (folded into the v3 export)")
     ap.add_argument("--val-mod", type=int, default=10)
+    ap.add_argument("--val-fold", type=int, default=0, help="validation fold: game_id %% val_mod == val_fold")
+    ap.add_argument("--ema-decay", type=float, default=0.0, help="EMA decay of trainable weights (0 disables)")
+    ap.add_argument("--d20-weight", type=float, default=1.0, help="weight of the died20 BCE aux sub-loss")
+    ap.add_argument("--a30-weight", type=float, default=1.0, help="weight of the attack_diff30 SmoothL1 aux sub-loss")
+    ap.add_argument("--r60-weight", type=float, default=1.0, help="weight of the max_ren60 SmoothL1 aux sub-loss")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--layout", default=os.path.join(ROOT, "models", "az", "layout.json"))
     ap.add_argument("--io", default=None, help="PyTorch check file (default: <out>.io)")
@@ -793,6 +915,17 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.init_ckpt and args.init_az:
         raise SystemExit("--init-ckpt and --init-az are mutually exclusive")
+    if args.bn and args.init_az:
+        raise SystemExit("--bn cannot be combined with --init-az: v3 .az weights already have BatchNorm "
+                         "folded; use --init-ckpt to resume a --bn model, or omit --bn when initializing "
+                         "from a folded .az file")
+    if args.val_mod > 0 and not (0 <= args.val_fold < args.val_mod):
+        raise SystemExit(f"--val-fold {args.val_fold} must satisfy 0 <= val_fold < val_mod ({args.val_mod})")
+    if not (0.0 <= args.ema_decay < 1.0):
+        raise SystemExit("--ema-decay must satisfy 0.0 <= ema_decay < 1.0")
+    for _wname in ("d20_weight", "a30_weight", "r60_weight"):
+        if not (getattr(args, _wname) >= 0.0):
+            raise SystemExit(f"--{_wname.replace('_', '-')} must be >= 0.0")
     if args.freeze_v and args.q_weight == 0.0 and args.pol_weight == 0.0:
         raise SystemExit("--freeze-v cannot be combined with V-only training (--q-weight 0 --pol-weight 0)")
     try:
@@ -842,7 +975,7 @@ def main(argv=None):
             ds.enable_state_cache()
             print(f"state_cache enabled ({ds.state_cache_bytes() / (1024.0 * 1024.0):.1f} MB)")
 
-        train_idx, val_idx = game_split(ds.game_id, args.val_mod)
+        train_idx, val_idx = game_split(ds.game_id, args.val_mod, args.val_fold)
         if train_idx.size == 0:
             raise SystemExit("empty training split (check --val-mod / game ids)")
         train_games = set(int(x) for x in np.unique(ds.game_id[train_idx]))
@@ -856,7 +989,7 @@ def main(argv=None):
               f"fork_records {int(np.sum((flags_all & FLAG_HAS_CAND_WDL) != 0))}")
         res = ds.result.astype(np.int64)
         print(f"W/D/L share {np.mean(res > 0):.2f}/{np.mean(res == 0):.2f}/{np.mean(res < 0):.2f} "
-              f"state_only {int(np.sum(ds.n_cands == 0))} val_mod {args.val_mod}")
+              f"state_only {int(np.sum(ds.n_cands == 0))} val_mod {args.val_mod} val_fold {args.val_fold}")
 
         train_fork_mask = (flags_all[train_idx] & np.uint64(FLAG_HAS_CAND_WDL)) != 0
         fork_train = train_idx[train_fork_mask]
@@ -872,7 +1005,8 @@ def main(argv=None):
         strides = _parse_int_tuple(args.strides)
         pool = _parse_int_tuple(args.pool)
         net = AzNet(L, c1=args.c1, c2=args.c2, hs=args.hs, hc=args.hc, hj=args.hj, naux=naux,
-                    variant=args.variant, channels=channels, strides=strides, pool=pool, dropout=args.dropout)
+                    variant=args.variant, channels=channels, strides=strides, pool=pool, dropout=args.dropout,
+                    bn=args.bn)
         if args.init_ckpt:
             load_init_checkpoint(net, args.init_ckpt)
             print(f"initialized weights from checkpoint {args.init_ckpt}")
@@ -883,10 +1017,12 @@ def main(argv=None):
             freeze_v_branch(net)
             print("freeze_v enabled: trunk/state/v_wdl/v_aux frozen")
         net.to(device)
+        ema = ModelEMA(net, args.ema_decay) if args.ema_decay > 0.0 else None
         n_params = int(sum(p.numel() for p in net.parameters()))
         trainable = [p for p in net.parameters() if p.requires_grad]
         print(f"model variant {args.variant} channels {channels} strides {strides} pool {pool} "
-              f"hs {args.hs} hc {args.hc} hj {args.hj} naux {naux} params {n_params}")
+              f"hs {args.hs} hc {args.hc} hj {args.hj} naux {naux} params {n_params} "
+              f"bn {bool(args.bn)} ema_decay {args.ema_decay}")
 
         fork_mode = "none"
         n_fork_batch = 0
@@ -909,7 +1045,19 @@ def main(argv=None):
             print(f"fork_batch_frac {fork_frac:.3f} mode {fork_mode} n_fork {n_fork_batch} "
                   f"n_traj {n_traj_batch} steps_per_epoch {steps_per_epoch}")
         total_steps = args.steps if args.steps > 0 else max(1, args.epochs * steps_per_epoch)
-        opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
+        if args.bn:
+            # Two param groups: decay only non-BN weights with ndim >= 2; never decay BN params
+            # (or 1-D biases) so weight decay cannot squash BatchNorm gammas.
+            bn_ids = _bn_param_ids(net)
+            decay_params = [p for p in trainable if id(p) not in bn_ids and p.ndim >= 2]
+            no_decay_params = [p for p in trainable if id(p) in bn_ids or p.ndim < 2]
+            opt = torch.optim.AdamW([
+                {"params": decay_params, "weight_decay": args.weight_decay},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ], lr=args.lr, weight_decay=args.weight_decay)
+        else:
+            # Exact single-group AdamW for bit-identity with the pre-W6a behaviour.
+            opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(
             opt, T_max=max(1, total_steps), eta_min=args.lr * 0.05)
     except Exception:
@@ -982,6 +1130,20 @@ def main(argv=None):
             return _prefetched_batches(executor, ds, idx_iter, v_only)
         return _plain_batches(ds, idx_iter, v_only)
 
+    def _evaluate_snapshot():
+        """Evaluate net (under EMA weights when active) and return (metrics, cpu state_dict)."""
+        if ema is not None:
+            with ema.apply_to(net):
+                metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
+                                   state_only=v_only)
+                state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+            return metrics, state
+        metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
+                           state_only=v_only)
+        state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+        return metrics, state
+
+    global_step = 0
     try:
         # Baseline validation (reported for measurements; not a best-checkpoint candidate in epochs mode).
         if val_idx.size > 0:
@@ -990,28 +1152,36 @@ def main(argv=None):
             print(f"val init: {format_metrics(init_metrics)}")
 
         net.train()
+        if args.freeze_v and args.bn:
+            set_frozen_bn_eval(net)
         if args.steps > 0:
             # exact step count; random batches with replacement-like sampling from train indices
             for step, (idx, batch) in enumerate(_batch_iter(_steps_index_iter())):
                 tb = _to_torch_batch(batch, device, pin_memory=pin, non_blocking=pin)
                 total, l_v, l_aux, l_q, l_pol = _batch_losses(net, tb, args)
+                l_d20, l_a30, l_r60 = _get_aux_parts(args, l_aux)
                 opt.zero_grad(set_to_none=True)
                 total.backward()
                 if args.grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(trainable, args.grad_clip)
                 opt.step()
+                global_step += 1
+                if ema is not None:
+                    ema.update(net, global_step)
                 sched.step()
                 if (step == 0 or (step + 1) % max(1, args.steps // 10) == 0 or
                         step + 1 == args.steps):
                     print(f"step {step + 1}/{args.steps} lr {opt.param_groups[0]['lr']:.3e} "
                           f"loss {float(total.detach()):.4f} l_v {float(l_v.detach()):.4f} "
-                          f"l_aux {float(l_aux.detach()):.4f} l_q {float(l_q.detach()):.4f} "
+                          f"l_aux {float(l_aux.detach()):.4f} "
+                          f"l_d20={float(l_d20.detach()):.4f} l_a30={float(l_a30.detach()):.4f} "
+                          f"l_r60={float(l_r60.detach()):.4f} "
+                          f"l_q {float(l_q.detach()):.4f} "
                           f"l_pol {float(l_pol.detach()):.4f} ({time.time() - t0:.1f}s)")
             if val_idx.size > 0:
-                metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
-                                   state_only=v_only)
+                metrics, state_snap = _evaluate_snapshot()
                 print(f"val final: {format_metrics(metrics)}")
-                best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+                best_state = state_snap
                 best_epoch = args.steps
                 best_metrics = metrics
                 best_score = _best_score(metrics, args.q_weight, has_fork,
@@ -1020,7 +1190,10 @@ def main(argv=None):
         else:
             for epoch in range(1, args.epochs + 1):
                 net.train()
+                if args.freeze_v and args.bn:
+                    set_frozen_bn_eval(net)
                 loss_sum = lv_sum = laux_sum = lq_sum = lpol_sum = 0.0
+                ld20_sum = la30_sum = lr60_sum = 0.0
                 seen = 0
                 fetch_t = 0.0
                 step_t = 0.0
@@ -1035,11 +1208,15 @@ def main(argv=None):
                     fetch_t += time.perf_counter() - t_f0
                     t_s0 = time.perf_counter()
                     total, l_v, l_aux, l_q, l_pol = _batch_losses(net, tb, args)
+                    l_d20, l_a30, l_r60 = _get_aux_parts(args, l_aux)
                     opt.zero_grad(set_to_none=True)
                     total.backward()
                     if args.grad_clip > 0:
                         torch.nn.utils.clip_grad_norm_(trainable, args.grad_clip)
                     opt.step()
+                    global_step += 1
+                    if ema is not None:
+                        ema.update(net, global_step)
                     sched.step()
                     step_t += time.perf_counter() - t_s0
                     bsz = int(idx.size)
@@ -1047,20 +1224,25 @@ def main(argv=None):
                     loss_sum += float(total.detach()) * bsz
                     lv_sum += float(l_v.detach()) * bsz
                     laux_sum += float(l_aux.detach()) * bsz
+                    ld20_sum += float(l_d20.detach()) * bsz
+                    la30_sum += float(l_a30.detach()) * bsz
+                    lr60_sum += float(l_r60.detach()) * bsz
                     lq_sum += float(l_q.detach()) * bsz
                     lpol_sum += float(l_pol.detach()) * bsz
                 seen = max(1, seen)
                 print(f"epoch {epoch}/{args.epochs} lr {opt.param_groups[0]['lr']:.3e} "
                       f"loss {loss_sum / seen:.4f} l_v {lv_sum / seen:.4f} "
-                      f"l_aux {laux_sum / seen:.4f} l_q {lq_sum / seen:.4f} "
+                      f"l_aux {laux_sum / seen:.4f} "
+                      f"l_d20={ld20_sum / seen:.4f} l_a30={la30_sum / seen:.4f} "
+                      f"l_r60={lr60_sum / seen:.4f} "
+                      f"l_q {lq_sum / seen:.4f} "
                       f"l_pol {lpol_sum / seen:.4f} fetch={fetch_t:.1f}s step={step_t:.1f}s "
                       f"({time.time() - t0:.1f}s)")
 
                 do_eval = val_idx.size > 0 and (
                     (args.eval_every > 0 and epoch % args.eval_every == 0) or epoch == args.epochs)
                 if do_eval:
-                    metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
-                                       state_only=v_only)
+                    metrics, state_snap = _evaluate_snapshot()
                     print(f"val epoch {epoch}: {format_metrics(metrics)}")
                     score = _best_score(metrics, args.q_weight, has_fork,
                                         freeze_v=args.freeze_v, pol_weight=args.pol_weight,
@@ -1069,10 +1251,13 @@ def main(argv=None):
                         best_score = score
                         best_epoch = epoch
                         best_metrics = metrics
-                        best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+                        best_state = state_snap
                         print(f"best epoch {epoch} score {score:.6f}")
         if best_state is None:
-            best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+            if ema is not None:
+                best_state = {k: v.detach().cpu().clone() for k, v in ema.shadow.items()}
+            else:
+                best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
             best_epoch = args.steps if args.steps > 0 else args.epochs
             best_metrics = None
             print("best weights: final (no validation split)")
@@ -1100,6 +1285,7 @@ def main(argv=None):
                 "c1": args.c1, "c2": args.c2,
                 "hs": args.hs, "hc": args.hc, "hj": args.hj,
                 "naux": naux,
+                "bn": bool(args.bn),
                 "args": vars(args),
             }
             torch.save(ckpt, args.save_ckpt)

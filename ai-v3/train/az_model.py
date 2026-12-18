@@ -35,15 +35,52 @@ def load_layout(path=os.path.join(ROOT, "models", "az", "layout.json")):
         return json.load(f)
 
 
+def _apply_bn(bn, x):
+    """Apply a BatchNorm module safely.
+
+    PyTorch's BatchNorm1d training path crashes when the batch dimension is <= 1 (small/tail
+    batches or a single-candidate batch).  In that case use the running statistics instead
+    (training=False, momentum=0.0), which is exact for inference and leaves the running
+    stats untouched.
+    """
+    if isinstance(bn, nn.BatchNorm1d) and bn.training and x.shape[0] <= 1:
+        return F.batch_norm(x, bn.running_mean, bn.running_var, bn.weight, bn.bias,
+                            training=False, momentum=0.0, eps=bn.eps)
+    return bn(x)
+
+
+def fold_bn(weight, bias, bn):
+    """Exact algebraic BatchNorm folding into Conv/Linear affine parameters.
+
+    Returns (folded_weight, folded_bias) as little-endian float32 numpy arrays, computed
+    with float64 intermediates for accuracy.
+    """
+    w = weight.detach().cpu().double()
+    b = bias.detach().cpu().double()
+    mean = bn.running_mean.detach().cpu().double()
+    var = bn.running_var.detach().cpu().double()
+    gamma = bn.weight.detach().cpu().double()
+    beta = bn.bias.detach().cpu().double()
+    scale = gamma / torch.sqrt(var + float(bn.eps))
+    scale_view = scale.reshape((-1,) + (1,) * (w.ndim - 1))
+    w_fold = w * scale_view
+    b_fold = (b - mean) * scale + beta
+    return (w_fold.float().contiguous().numpy().astype("<f4"),
+            b_fold.float().contiguous().numpy().astype("<f4"))
+
+
 class AzNet(nn.Module):
     """Dueling state-value / candidate-advantage network (weight format version 3)."""
 
     def __init__(self, L, c1=24, c2=24, hs=128, hc=64, hj=64, naux=3,
-                 variant="conv2d", channels=(16, 24, 16), strides=(2, 1, 1), pool=(4, 5), dropout=0.0):
+                 variant="conv2d", channels=(16, 24, 16), strides=(2, 1, 1), pool=(4, 5), dropout=0.0,
+                 bn=False):
         super().__init__()
         # training-only dropout after the state / candidate / joint hidden layers (Neon check 2b); inference and the
         # exported .az are unaffected
         self.dropout = float(dropout)
+        # optional BatchNorm before the hidden ReLUs; folded into the exported v3 weights
+        self.bn = bool(bn)
         if variant not in ("conv1d", "conv2d"):
             raise ValueError(f"unknown variant {variant!r}")
         self.L = L
@@ -61,6 +98,9 @@ class AzNet(nn.Module):
             self.pool = None
             self.conv1 = nn.Conv1d(col_in, self.c1, 3, padding=1)
             self.conv2 = nn.Conv1d(self.c1, self.c2, 3, padding=1)
+            if self.bn:
+                self.bn_conv1 = nn.BatchNorm1d(self.c1)
+                self.bn_conv2 = nn.BatchNorm1d(self.c2)
             tr = self.c2 * cols
         else:
             self.channels = tuple(int(c) for c in channels)
@@ -86,6 +126,8 @@ class AzNet(nn.Module):
             for c, s in zip(self.channels, self.strides):
                 self.convs.append(nn.Conv2d(ic, c, 3, padding=1, stride=s))
                 ic = c
+            if self.bn:
+                self.conv_bns = nn.ModuleList([nn.BatchNorm2d(c) for c in self.channels])
             tr = self.channels[-1] * ph * pw
 
         self.tr = int(tr)
@@ -103,6 +145,11 @@ class AzNet(nn.Module):
         self.joint = nn.Linear(hs + hc, hj)
         self.dq_wdl = nn.Linear(hj, 3)
         self.pol = nn.Linear(hj, 1)
+        if self.bn:
+            # Only hidden layers (strictly before ReLU); output heads never get BatchNorm.
+            self.bn_state = nn.BatchNorm1d(hs)
+            self.bn_cand = nn.BatchNorm1d(hc)
+            self.bn_joint = nn.BatchNorm1d(hj)
 
         # Small advantage head: initial Q(s, a) ~= V(s) for every candidate.
         nn.init.normal_(self.dq_wdl.weight, std=0.01)
@@ -116,16 +163,24 @@ class AzNet(nn.Module):
         if self.variant == "conv1d":
             x = torch.cat([plane.view(n, L["ROWS"], L["COLS"]),
                            colsum.view(n, L["COLS"], L["COL_FEATS"]).transpose(1, 2)], 1)
-            x = F.relu(self.conv1(x))
-            x = F.relu(self.conv2(x))
+            if self.bn:
+                x = F.relu(_apply_bn(self.bn_conv1, self.conv1(x)))
+                x = F.relu(_apply_bn(self.bn_conv2, self.conv2(x)))
+            else:
+                x = F.relu(self.conv1(x))
+                x = F.relu(self.conv2(x))
             return x.flatten(1)
         rows, cols = L["ROWS"], L["COLS"]
         x = plane.view(n, 1, rows, cols)
         cs = colsum.view(n, cols, L["COL_FEATS"]).transpose(1, 2).unsqueeze(2).expand(
             n, L["COL_FEATS"], rows, cols)
         x = torch.cat([x, cs], 1)
-        for conv in self.convs:
-            x = F.relu(conv(x))
+        if self.bn:
+            for conv, conv_bn in zip(self.convs, self.conv_bns):
+                x = F.relu(_apply_bn(conv_bn, conv(x)))
+        else:
+            for conv in self.convs:
+                x = F.relu(conv(x))
         ph, pw = self.pool
         x = F.avg_pool2d(x, kernel_size=(self.out_h // ph, self.out_w // pw))
         return x.flatten(1)
@@ -148,7 +203,10 @@ class AzNet(nn.Module):
             v_aux = torch.zeros((0, self.sizes["naux"]), dtype=dt, device=dev)
             return hs, v_wdl, v_aux
         inp = self._state_input(st)
-        hs = F.relu(self.state(inp))
+        if self.bn:
+            hs = F.relu(_apply_bn(self.bn_state, self.state(inp)))
+        else:
+            hs = F.relu(self.state(inp))
         if self.dropout > 0.0:
             hs = F.dropout(hs, p=self.dropout, training=self.training)
         v_wdl = self.v_wdl(hs)
@@ -167,10 +225,17 @@ class AzNet(nn.Module):
         P, C = L["PLANE"], L["COLSUM"]
         a = self.cand_pre
         t = self.trunk(ca[:, a:a + P], ca[:, a + P:a + P + C])
-        h = F.relu(self.cand(torch.cat([t, ca[:, :a], ca[:, L["CAND"] - self.cand_post:]], 1)))
+        if self.bn:
+            h = F.relu(_apply_bn(self.bn_cand,
+                                 self.cand(torch.cat([t, ca[:, :a], ca[:, L["CAND"] - self.cand_post:]], 1))))
+        else:
+            h = F.relu(self.cand(torch.cat([t, ca[:, :a], ca[:, L["CAND"] - self.cand_post:]], 1)))
         if self.dropout > 0.0:
             h = F.dropout(h, p=self.dropout, training=self.training)
-        j = F.relu(self.joint(torch.cat([hs_rep, h], 1)))
+        if self.bn:
+            j = F.relu(_apply_bn(self.bn_joint, self.joint(torch.cat([hs_rep, h], 1))))
+        else:
+            j = F.relu(self.joint(torch.cat([hs_rep, h], 1)))
         if self.dropout > 0.0:
             j = F.dropout(j, p=self.dropout, training=self.training)
         v = v_wdl_rep.detach() if detach_v else v_wdl_rep
@@ -206,19 +271,40 @@ class AzNet(nn.Module):
                                 s["hs"], s["hc"], s["hj"], s["naux"], variant_id))
             if self.variant == "conv1d":
                 f.write(struct.pack("<2I", self.c1, self.c2))
-                mods = [self.conv1, self.conv2, self.state, self.v_wdl, self.v_aux,
-                        self.cand, self.joint, self.dq_wdl, self.pol]
+                if self.bn:
+                    mods = [(self.conv1, self.bn_conv1), (self.conv2, self.bn_conv2),
+                            (self.state, self.bn_state), (self.v_wdl, None), (self.v_aux, None),
+                            (self.cand, self.bn_cand), (self.joint, self.bn_joint),
+                            (self.dq_wdl, None), (self.pol, None)]
+                else:
+                    mods = [(self.conv1, None), (self.conv2, None), (self.state, None),
+                            (self.v_wdl, None), (self.v_aux, None), (self.cand, None),
+                            (self.joint, None), (self.dq_wdl, None), (self.pol, None)]
             else:
                 nconv = len(self.channels)
                 f.write(struct.pack("<I", nconv))
                 f.write(struct.pack("<" + "I" * nconv, *self.channels))
                 f.write(struct.pack("<" + "I" * nconv, *self.strides))
                 f.write(struct.pack("<2I", *self.pool))
-                mods = list(self.convs) + [self.state, self.v_wdl, self.v_aux,
-                                           self.cand, self.joint, self.dq_wdl, self.pol]
-            for m in mods:
-                for t in (m.weight, m.bias):
-                    f.write(t.detach().cpu().float().contiguous().numpy().astype("<f4").tobytes())
+                if self.bn:
+                    conv_mods = list(zip(list(self.convs), list(self.conv_bns)))
+                    mods = conv_mods + [(self.state, self.bn_state), (self.v_wdl, None),
+                                        (self.v_aux, None), (self.cand, self.bn_cand),
+                                        (self.joint, self.bn_joint), (self.dq_wdl, None),
+                                        (self.pol, None)]
+                else:
+                    mods = [(m, None) for m in list(self.convs) + [
+                        self.state, self.v_wdl, self.v_aux, self.cand, self.joint,
+                        self.dq_wdl, self.pol]]
+            for m, bn in mods:
+                if bn is None:
+                    w_np = m.weight.detach().cpu().float().contiguous().numpy().astype("<f4")
+                    b_np = m.bias.detach().cpu().float().contiguous().numpy().astype("<f4")
+                else:
+                    # Fold BatchNorm into the affine parameters so the exported file is plain v3.
+                    w_np, b_np = fold_bn(m.weight, m.bias, bn)
+                f.write(w_np.tobytes())
+                f.write(b_np.tobytes())
 
 
 # ---------------------------------------------------------------------- .io files

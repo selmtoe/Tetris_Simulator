@@ -1323,6 +1323,354 @@ class TestW1Features(unittest.TestCase):
             self.assertIn("hash=", out)
 
 
+# ---------------------------------------------------------------------- W6a tests
+class TestW6aFeatures(unittest.TestCase):
+    def _run_main(self, argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            az_train.main(argv)
+        return buf.getvalue()
+
+    def _layout_file(self, td):
+        import json
+        L = az_model.load_layout()
+        path = os.path.join(td, "layout.json")
+        with open(path, "w") as f:
+            json.dump(L, f)
+        return L, path
+
+    # W6a-2 ----------------------------------------------------------------
+    def test_w6a_val_fold_partition(self):
+        gids = np.repeat(np.arange(25, dtype=np.int32), 3)  # 25 games, 75 records
+        all_idx = np.arange(gids.size, dtype=np.int64)
+        seen = np.zeros(gids.size, dtype=np.int64)
+        val_sets = []
+        for fold in range(5):
+            tr, va = az_train.game_split(gids, 5, fold)
+            self.assertEqual(tr.size + va.size, gids.size)
+            self.assertEqual(np.intersect1d(tr, va).size, 0)
+            self.assertTrue(np.all(gids[va] % 5 == fold))
+            self.assertTrue(np.all(gids[tr] % 5 != fold))
+            trg = set(int(x) for x in np.unique(gids[tr]))
+            vag = set(int(x) for x in np.unique(gids[va]))
+            self.assertEqual(len(trg & vag), 0)
+            self.assertEqual(vag, set(range(fold, 25, 5)))
+            seen[va] += 1
+            val_sets.append(va)
+        # validation folds partition all records exactly once, zero overlap between any two folds
+        self.assertTrue(np.all(seen == 1))
+        for i in range(5):
+            for j in range(i + 1, 5):
+                self.assertEqual(np.intersect1d(val_sets[i], val_sets[j]).size, 0)
+        # default val_fold=0 is the old behaviour
+        tr_def, va_def = az_train.game_split(gids, 5)
+        tr0, va0 = az_train.game_split(gids, 5, 0)
+        np.testing.assert_array_equal(tr_def, tr0)
+        np.testing.assert_array_equal(va_def, va0)
+        # val_mod <= 0 ignores val_fold and gives all-train
+        tr_none, va_none = az_train.game_split(gids, 0, 3)
+        np.testing.assert_array_equal(tr_none, all_idx)
+        self.assertEqual(va_none.size, 0)
+        # invalid folds raise in the helper
+        with self.assertRaises(ValueError):
+            az_train.game_split(gids, 5, 5)
+        with self.assertRaises(ValueError):
+            az_train.game_split(gids, 5, -1)
+        # invalid folds raise SystemExit from the CLI
+        for bad in ("5", "-1"):
+            with self.assertRaises(SystemExit):
+                az_train.main(["--data", "dummy", "--out", "x.az",
+                               "--val-mod", "5", "--val-fold", bad])
+
+    # W6a-3 ----------------------------------------------------------------
+    def _bn_train_steps(self, net, L, steps=3):
+        """3 training steps incl. a B=1 / single-candidate batch to exercise BN safety."""
+        torch.manual_seed(123)
+        opt = torch.optim.AdamW(net.parameters(), lr=5e-3, weight_decay=0.0)
+        net.train()
+        for step in range(steps):
+            if step == 0:
+                # B = 1 and N = 1: BatchNorm1d training path would crash without the fallback
+                B, N = 1, 1
+                st = torch.randn(B, L["STATE"])
+                ca = torch.randn(N, L["CAND"])
+                owner = torch.zeros(N, dtype=torch.long)
+            else:
+                B, N = 4, 6
+                st = torch.randn(B, L["STATE"])
+                ca = torch.randn(N, L["CAND"])
+                owner = torch.tensor([0, 0, 1, 2, 2, 2], dtype=torch.long)
+            v_wdl, v_aux, q_wdl, pol = net(st, ca, owner, detach_v=True)
+            loss = (v_wdl.pow(2).mean() + v_aux.pow(2).mean() +
+                    q_wdl.pow(2).mean() + pol.pow(2).mean())
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+
+    def test_w6a_bn_folding_exact_v3_parity(self):
+        L = az_model.load_layout()
+        with tempfile.TemporaryDirectory() as td:
+            for variant, vid in (("conv2d", 1), ("conv1d", 0)):
+                torch.manual_seed(42)
+                net = az_model.AzNet(L, variant=variant, bn=True)
+                self.assertTrue(net.bn)
+                # BN modules exist only when bn=True
+                bn_mods = ([net.bn_conv1, net.bn_conv2] if variant == "conv1d"
+                           else list(net.conv_bns)) + [net.bn_state, net.bn_cand, net.bn_joint]
+                for m in bn_mods:
+                    self.assertIsNotNone(m.running_mean)
+                self._bn_train_steps(net, L, steps=3)
+                # running stats and affine params must be non-trivial after training
+                for m in bn_mods:
+                    self.assertGreater(float(m.running_mean.abs().max()), 0.0)
+                    self.assertGreater(float((m.running_var - 1.0).abs().max()), 0.0)
+                    self.assertGreater(float((m.weight.detach() - 1.0).abs().max()), 0.0)
+                    self.assertGreater(float(m.bias.detach().abs().max()), 0.0)
+
+                plain = az_model.AzNet(L, variant=variant, bn=False)
+                self.assertFalse(plain.bn)
+                self.assertFalse(any("bn" in k or k.startswith("conv_bns") for k in plain.state_dict()))
+                plain_path = os.path.join(td, f"plain_{variant}.az")
+                plain.export(plain_path)
+                bn_path = os.path.join(td, f"bn_{variant}.az")
+                net.eval()
+                net.export(bn_path)
+                with open(bn_path, "rb") as f:
+                    bdata = f.read()
+                self.assertEqual(bdata[:4], b"V3AZ")
+                self.assertEqual(struct.unpack_from("<9I", bdata, 4),
+                                 (3, 5, 780, 299, 128, 64, 64, 3, vid))
+                # exact byte size identical to non-BN export
+                self.assertEqual(len(bdata), os.path.getsize(plain_path))
+
+                loaded = az_model.AzNet(L, variant=variant, bn=False)
+                az_train.load_az_weights(loaded, bn_path)
+                g = torch.Generator().manual_seed(2026)
+                st = torch.randn(4, L["STATE"], generator=g)
+                ca = torch.randn(7, L["CAND"], generator=g)
+                owner = torch.tensor([0, 0, 1, 1, 1, 3, 3], dtype=torch.long)
+                net.eval()
+                loaded.eval()
+                with torch.no_grad():
+                    out_bn = net(st, ca, owner, detach_v=False)
+                    out_loaded = loaded(st, ca, owner, detach_v=False)
+                names = ("v_wdl", "v_aux", "q_wdl", "pol")
+                diffs = {}
+                for name, a, b in zip(names, out_bn, out_loaded):
+                    md = float((a - b).abs().max())
+                    diffs[name] = md
+                    self.assertLess(md, 1e-5, f"{variant} {name} max abs diff {md}")
+                print(f"[w6a] BN fold parity {variant}: " +
+                      " ".join(f"{k}={diffs[k]:.6e}" for k in names) +
+                      f" max_abs_diff={max(diffs.values()):.6e}")
+            # --bn + --init-az must be rejected
+            with self.assertRaises(SystemExit):
+                az_train.main(["--data", "dummy", "--out", "x.az", "--bn", "--init-az", "x.az"])
+
+    # W6a-4 ----------------------------------------------------------------
+    def test_w6a_bn_freeze_v_keeps_running_stats_fixed(self):
+        with tempfile.TemporaryDirectory() as td:
+            L, layout = self._layout_file(td)
+            dd = os.path.join(td, "data")
+            recs = []
+            for gid in range(1, 6):
+                for r in (3, 9):  # all FLAG_HAS_CAND_WDL fork records
+                    recs.append(make_synthetic_record(gid, r))
+            self.assertTrue(all(int(x["flags"]) & az_data.FLAG_HAS_CAND_WDL for x in recs))
+            _w1_write_full(dd, recs)
+            out1 = os.path.join(td, "bn1.az")
+            ck1 = os.path.join(td, "bn1.pt")
+            self._run_main(["--data", dd, "--out", out1, "--io", out1[:-3] + ".io",
+                            "--device", "cpu", "--layout", layout, "--bn",
+                            "--steps", "2", "--batch", "4", "--seed", "0", "--val-mod", "0",
+                            "--q-weight", "1.0", "--pol-weight", "0.5", "--lr", "0.01",
+                            "--weight-decay", "0.0", "--prefetch", "0", "--save-ckpt", ck1])
+            ckpt1 = torch.load(ck1, map_location="cpu", weights_only=False)
+            self.assertTrue(ckpt1.get("bn") is True)
+            state1 = ckpt1["state_dict"]
+            self.assertIn("bn_state.running_mean", state1)
+            self.assertIn("conv_bns.0.running_mean", state1)
+            # BN stats are non-trivial after the initial 2 steps
+            self.assertGreater(float(state1["bn_state.running_mean"].abs().max()), 0.0)
+            self.assertGreater(float((state1["conv_bns.0.running_var"] - 1.0).abs().max()), 0.0)
+
+            out2 = os.path.join(td, "bn2.az")
+            ck2 = os.path.join(td, "bn2.pt")
+            self._run_main(["--data", dd, "--out", out2, "--io", out2[:-3] + ".io",
+                            "--device", "cpu", "--layout", layout, "--init-ckpt", ck1,
+                            "--bn", "--freeze-v", "--q-weight", "1.0", "--pol-weight", "0.5",
+                            "--steps", "3", "--batch", "4", "--seed", "0", "--val-mod", "0",
+                            "--lr", "0.01", "--weight-decay", "0.0", "--prefetch", "0",
+                            "--save-ckpt", ck2])
+            state2 = torch.load(ck2, map_location="cpu", weights_only=False)["state_dict"]
+            frozen_prefixes = ("convs.", "state.", "v_wdl.", "v_aux.", "conv_bns.", "bn_state.")
+            trainable_prefixes = ("cand.", "joint.", "dq_wdl.", "pol.")
+            checked_frozen = 0
+            for k in state1:
+                if k.startswith(frozen_prefixes):
+                    checked_frozen += 1
+                    diff = float((state2[k].float() - state1[k].float()).abs().max())
+                    self.assertEqual(diff, 0.0, f"frozen parameter/buffer changed: {k} ({diff})")
+            self.assertGreater(checked_frozen, 0)
+            for pref in trainable_prefixes:
+                keys = [k for k in state1 if k.startswith(pref)]
+                self.assertTrue(keys, pref)
+                md = max(float((state2[k].float() - state1[k].float()).abs().max()) for k in keys)
+                self.assertGreater(md, 0.0, f"trainable branch {pref} did not change")
+            cand_bn_keys = [k for k in state1 if k.startswith(("bn_cand.", "bn_joint."))]
+            self.assertTrue(cand_bn_keys)
+            md_cbn = max(float((state2[k].float() - state1[k].float()).abs().max())
+                         for k in cand_bn_keys)
+            self.assertGreater(md_cbn, 0.0, "candidate BN branch did not change")
+
+    # W6a-5 ----------------------------------------------------------------
+    def test_w6a_ema_updates_and_exports_ema_weights(self):
+        with tempfile.TemporaryDirectory() as td:
+            L, layout = self._layout_file(td)
+            dd = os.path.join(td, "data")
+            recs = []
+            for gid in range(1, 7):
+                for r in range(12):
+                    recs.append(make_synthetic_record(gid, r))
+            _w1_write_full(dd, recs)
+            common = ["--data", dd, "--device", "cpu", "--layout", layout,
+                      "--steps", "4", "--batch", "8", "--seed", "0",
+                      "--val-mod", "5", "--val-fold", "0",
+                      "--q-weight", "1.0", "--pol-weight", "0.5", "--prefetch", "0"]
+            out_ema = os.path.join(td, "ema.az")
+            io_ema = os.path.join(td, "ema.io")
+            ck_ema = os.path.join(td, "ema.pt")
+            txt_ema = self._run_main(common + ["--ema-decay", "0.9", "--out", out_ema,
+                                               "--io", io_ema, "--save-ckpt", ck_ema])
+            out_raw = os.path.join(td, "raw.az")
+            io_raw = os.path.join(td, "raw.io")
+            ck_raw = os.path.join(td, "raw.pt")
+            txt_raw = self._run_main(common + ["--ema-decay", "0.0", "--out", out_raw,
+                                               "--io", io_raw, "--save-ckpt", ck_raw])
+            self.assertIn("val final:", txt_ema)
+            self.assertIn("val final:", txt_raw)
+            for key in ("l_d20=", "l_a30=", "l_r60="):
+                self.assertIn(key, txt_ema)
+            ckpt_ema = torch.load(ck_ema, map_location="cpu", weights_only=False)
+            ckpt_raw = torch.load(ck_raw, map_location="cpu", weights_only=False)
+            self.assertFalse(bool(ckpt_ema.get("bn")))
+            state_ema = ckpt_ema["state_dict"]
+            state_raw = ckpt_raw["state_dict"]
+            self.assertEqual(set(state_ema), set(state_raw))
+            for k, v in state_ema.items():
+                self.assertTrue(bool(torch.isfinite(v.float()).all()), f"non-finite EMA {k}")
+            md = max(float((state_ema[k].float() - state_raw[k].float()).abs().max())
+                     for k in state_ema)
+            self.assertGreater(md, 0.0, "EMA weights equal final raw weights")
+            # exported .az must contain the EMA weights (not the final raw weights)
+            net_ema = az_model.AzNet(L)
+            net_ema.load_state_dict(state_ema)
+            rebuilt = os.path.join(td, "rebuilt_ema.az")
+            net_ema.export(rebuilt)
+            with open(out_ema, "rb") as f:
+                b_ema = f.read()
+            with open(rebuilt, "rb") as f:
+                b_rebuilt = f.read()
+            with open(out_raw, "rb") as f:
+                b_raw = f.read()
+            self.assertEqual(b_ema, b_rebuilt)
+            self.assertNotEqual(b_ema, b_raw)
+            # evaluate() must also use the EMA weights: compare reported metric against net_ema
+            net_raw = az_model.AzNet(L)
+            net_raw.load_state_dict(state_raw)
+            ds = az_data.open_dataset(dd, valid_only=True)
+            try:
+                _tr, val_idx = az_train.game_split(ds.game_id, 5, 0)
+                met_ema = az_train.evaluate(net_ema, ds, val_idx, batch_size=8,
+                                            device=torch.device("cpu"))
+                met_raw = az_train.evaluate(net_raw, ds, val_idx, batch_size=8,
+                                            device=torch.device("cpu"))
+            finally:
+                ds.close()
+            final_line = [l for l in txt_ema.splitlines() if l.startswith("val final:")][-1]
+            d = {k: float(v) for k, v in re.findall(
+                r"(\w+)=([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan)", final_line)}
+            self.assertAlmostEqual(d["val_v_ce"], met_ema["val_v_ce"], places=5)
+            self.assertGreater(abs(d["val_v_ce"] - met_raw["val_v_ce"]), 1e-6)
+            # invalid --ema-decay values are rejected
+            for bad in ("1.0", "-0.1", "1e9"):
+                with self.assertRaises(SystemExit):
+                    az_train.main(["--data", "dummy", "--out", "x.az", "--ema-decay", bad])
+
+    # W6a-6 ----------------------------------------------------------------
+    def test_w6a_aux_subweights(self):
+        torch.manual_seed(5)
+        va = torch.randn(4, 3, requires_grad=True)
+        aux_t = torch.tensor([
+            [1.0, 5.0, 4.0],
+            [0.0, -3.0, 0.0],
+            [1.0, 2.0, -2.0],
+            [0.0, 7.0, 10.0],
+        ], dtype=torch.float32)
+        flags = torch.tensor([
+            az_data.FLAG_LABEL_VALID,
+            az_data.FLAG_LABEL_VALID | az_data.FLAG_CENSORED_20S,
+            az_data.FLAG_LABEL_VALID | az_data.FLAG_CENSORED_30S,
+            az_data.FLAG_LABEL_VALID | az_data.FLAG_CENSORED_20S | az_data.FLAG_CENSORED_30S,
+        ], dtype=torch.long)
+        total, l_d20, l_a30, l_r60 = az_train.aux_loss(
+            va, aux_t, flags, d20_weight=3.0, a30_weight=0.0, r60_weight=0.0,
+            return_parts=True)
+        self.assertTrue(torch.equal(total.detach(), 3.0 * l_d20.detach()))
+        total.backward()
+        self.assertEqual(float(va.grad[:, 1].abs().max()), 0.0)
+        self.assertEqual(float(va.grad[:, 2].abs().max()), 0.0)
+        self.assertGreater(float(va.grad[:, 0].abs().max()), 0.0)
+        # default return_parts=False is still a scalar matching the unit-weight sum
+        va2 = va.detach().clone().requires_grad_(True)
+        base = az_train.aux_loss(va2, aux_t, flags)
+        self.assertEqual(tuple(base.shape), ())
+        m20 = (flags & az_data.FLAG_CENSORED_20S) == 0
+        m30 = (flags & az_data.FLAG_CENSORED_30S) == 0
+        ref_d20 = F.binary_cross_entropy_with_logits(va2.detach()[m20, 0], aux_t[m20, 0])
+        ref_a30 = F.smooth_l1_loss(va2.detach()[m30, 1], aux_t[m30, 1] / 10.0)
+        ref_r60 = F.smooth_l1_loss(va2.detach()[:, 2], aux_t[:, 2] / 10.0)
+        self.assertLess(abs(float(base.detach()) - float(ref_d20 + ref_a30 + ref_r60)), 1e-6)
+        # weighted sum of all three parts
+        t2, d2, a2, r2 = az_train.aux_loss(va2, aux_t, flags, d20_weight=2.0, a30_weight=0.5,
+                                           r60_weight=1.5, return_parts=True)
+        self.assertLess(abs(float(t2.detach()) -
+                            float((2.0 * d2 + 0.5 * a2 + 1.5 * r2).detach())), 1e-6)
+        # empty batch safe with return_parts=True
+        z = torch.zeros((0, 3), requires_grad=True)
+        out_empty = az_train.aux_loss(z, torch.zeros((0, 3)), torch.zeros((0,), dtype=torch.long),
+                                      return_parts=True)
+        self.assertEqual(len(out_empty), 4)
+        for part in out_empty:
+            self.assertEqual(float(part.detach()), 0.0)
+        # negative aux weights are rejected by the CLI
+        for flag in ("--d20-weight", "--a30-weight", "--r60-weight"):
+            with self.assertRaises(SystemExit):
+                az_train.main(["--data", "dummy", "--out", "x.az", flag, "-0.5"])
+
+        # epoch training log lines print l_d20/l_a30/l_r60 after l_aux
+        with tempfile.TemporaryDirectory() as td:
+            L, layout = self._layout_file(td)
+            dd = os.path.join(td, "data")
+            _w1_write_full(dd, [make_synthetic_record(1, r) for r in range(4)])
+            txt = self._run_main(["--data", dd, "--out", os.path.join(td, "a.az"),
+                                  "--io", os.path.join(td, "a.io"),
+                                  "--device", "cpu", "--layout", layout,
+                                  "--epochs", "1", "--batch", "4", "--seed", "0",
+                                  "--val-mod", "0", "--q-weight", "1.0", "--pol-weight", "0.5",
+                                  "--prefetch", "0"])
+            epoch_lines = [l for l in txt.splitlines() if l.startswith("epoch ")]
+            self.assertEqual(len(epoch_lines), 1, msg=txt)
+            line = epoch_lines[0]
+            i_aux = line.index("l_aux")
+            i_d20 = line.index("l_d20=")
+            i_a30 = line.index("l_a30=")
+            i_r60 = line.index("l_r60=")
+            self.assertLess(i_aux, i_d20)
+            self.assertLess(i_d20, i_a30)
+            self.assertLess(i_a30, i_r60)
+
+
 # ---------------------------------------------------------------------- W1 synthetic throughput benchmark
 def _w1_write_benchmark_azd(path, n_records=4000, n_cands=8, state_size=780, cand_size=299, n_aux=3):
     """Write a ~51 MB synthetic v2 .azd with 8 candidates per record (mixed trajectory/fork)."""
