@@ -37,10 +37,12 @@ pub struct VNetChooser {
     pub max_dloss: f32,
     /// candidate scope (`V3_VNET_SCOPE`: all | mode | normal)
     pub scope: CandScope,
+    /// allow non-rule `CandMode::Pc` candidates (`V3_VNET_PC`, default true)
+    pub allow_pc: bool,
 }
 
 impl Clone for VNetChooser {
-    fn clone(&self) -> Self { VNetChooser { net: self.net.clone(), scratch: Scratch::default(), lambda: self.lambda, eps: self.eps, pol_w: self.pol_w, max_dloss: self.max_dloss, scope: self.scope } }
+    fn clone(&self) -> Self { VNetChooser { net: self.net.clone(), scratch: Scratch::default(), lambda: self.lambda, eps: self.eps, pol_w: self.pol_w, max_dloss: self.max_dloss, scope: self.scope, allow_pc: self.allow_pc } }
 }
 
 /// Per-candidate evaluation of the chooser net (real `Tools` state input).
@@ -56,11 +58,11 @@ fn env_f32(k: &str, d: f32) -> f32 {
 
 impl VNetChooser {
     pub fn new(net: VNet, lambda: f32, eps: f32) -> VNetChooser {
-        VNetChooser { net, scratch: Scratch::default(), lambda, eps, pol_w: 0.0, max_dloss: 0.02, scope: CandScope::All }
+        VNetChooser { net, scratch: Scratch::default(), lambda, eps, pol_w: 0.0, max_dloss: 0.02, scope: CandScope::All, allow_pc: true }
     }
 
     /// Load from `V3_VNET` and read `V3_VNET_LAMBDA` / `V3_VNET_EPS` / `V3_VNET_POL_W` / `V3_VNET_MAX_DLOSS` /
-    /// `V3_VNET_SCOPE` (default `all`; invalid values panic).
+    /// `V3_VNET_SCOPE` / `V3_VNET_PC` (default `all` / `1`; invalid values panic).
     pub fn from_env() -> VNetChooser {
         let path = v3core::cfg::var("V3_VNET").unwrap_or_else(|_| panic!("V3_VNET: no weights file"));
         let net = VNet::load(path.trim()).unwrap_or_else(|e| panic!("V3_VNET: {e}"));
@@ -69,6 +71,17 @@ impl VNetChooser {
         ch.max_dloss = env_f32("V3_VNET_MAX_DLOSS", 0.02);
         ch.scope = CandScope::parse(&v3core::cfg::var("V3_VNET_SCOPE").unwrap_or_else(|_| "all".into()))
             .unwrap_or_else(|e| panic!("{e}"));
+        ch.allow_pc = match v3core::cfg::var("V3_VNET_PC") {
+            Err(_) => true,
+            Ok(s) => {
+                let lc = s.trim().to_ascii_lowercase();
+                match lc.as_str() {
+                    "" | "1" | "true" | "yes" => true,
+                    "0" | "false" | "no" => false,
+                    _ => panic!("V3_VNET_PC: bad value {s:?}"),
+                }
+            }
+        };
         ch
     }
 
@@ -81,9 +94,26 @@ impl VNetChooser {
         for (_, info) in cands { encode_cand(info, &mut ca); }
         let outs = self.net.eval(&st, &ca, &mut self.scratch);
         if outs.is_empty() { return Vec::new(); }
-        // log_softmax over the policy logits of all candidates
-        let m = outs.iter().map(|o| o.logit).fold(f32::NEG_INFINITY, f32::max);
-        let z: f32 = outs.iter().map(|o| (o.logit - m).exp()).sum();
+        // log_softmax over the policy logits of the allowed candidates (V3_VNET_PC=0 excludes non-rule Pc).
+        let allowed = |i: usize| {
+            self.allow_pc
+                || cands
+                    .get(i)
+                    .map_or(false, |(_, c)| c.mode != v3core::encode::CandMode::Pc)
+        };
+        let any_allowed = (0..outs.len()).any(|i| allowed(i));
+        let m = outs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !any_allowed || allowed(*i))
+            .map(|(_, o)| o.logit)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let z: f32 = outs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !any_allowed || allowed(*i))
+            .map(|(_, o)| (o.logit - m).exp())
+            .sum();
         let lse = m + z.ln();
         let (lambda, pol_w) = (self.lambda, self.pol_w);
         outs.iter().map(|o| {
@@ -104,12 +134,19 @@ impl VNetChooser {
     pub fn pick(&mut self, v: &View, tools: &Tools, _n: u32, cands: &[Cand], rule: usize) -> usize {
         if cands.len() <= 1 || rule >= cands.len() { return rule; }
         let evals = self.eval_cands(v, tools, cands);
-        // safety gate 1: a candidate whose line dies is out while some candidate survives
-        let any_survives = cands.iter().any(|(_, c)| !c.dies);
+        let allowed = |i: usize| {
+            self.allow_pc || i == rule || cands[i].1.mode != v3core::encode::CandMode::Pc
+        };
+        // safety gate 1: a candidate whose line dies is out while some allowed candidate survives
+        let any_survives = cands
+            .iter()
+            .enumerate()
+            .any(|(i, (_, c))| allowed(i) && !c.dies);
         // safety gate 2: never accept a candidate with a much higher loss rate than a surviving rule move
         let rule_dies = cands[rule].1.dies;
         let rule_loss = evals[rule].wdl[2];
         let eligible = |i: usize| {
+            if !allowed(i) { return false; }
             if any_survives && cands[i].1.dies { return false; }
             if !rule_dies && i != rule && evals[i].wdl[2] > rule_loss + self.max_dloss { return false; }
             true
@@ -889,5 +926,112 @@ pub(crate) mod tests {
         assert!(cands_on.len() > cands.len() || cands_on.iter().filter(|c| c.1.plan.is_some()).count() > 0);
 
         restore_cfg(saved);
+    }
+
+    #[test]
+    fn vnet_pc_env_parse_and_allow_pc_gate() {
+        let dir = std::env::temp_dir().join(format!("v3az_pc_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("random.az");
+        std::fs::write(&path, random_weights_bytes(23)).unwrap();
+        let path_s = path.to_str().unwrap().to_string();
+        let _g = crate::cfg_lock();
+        let keys = ["V3_VNET", "V3_VNET_PC", "V3_VNET_SCOPE", "V3_VNET_EPS", "V3_VNET_LAMBDA",
+            "V3_VNET_POL_W", "V3_VNET_MAX_DLOSS"];
+        let saved = save_cfg(&keys);
+        for k in keys { v3core::cfg::set(k, None); }
+        v3core::cfg::set("V3_VNET", Some(&path_s));
+        // unset and the truthy spellings mean allow_pc = true
+        assert!(VNetChooser::from_env().allow_pc, "unset V3_VNET_PC must default to true");
+        for v in ["", "1", "true", "TRUE", "yes", " Yes "] {
+            v3core::cfg::set("V3_VNET_PC", Some(v));
+            assert!(VNetChooser::from_env().allow_pc, "V3_VNET_PC={v:?} must be true");
+        }
+        // falsey spellings disable non-rule Pc candidates
+        for v in ["0", "false", "FALSE", "no", " No "] {
+            v3core::cfg::set("V3_VNET_PC", Some(v));
+            assert!(!VNetChooser::from_env().allow_pc, "V3_VNET_PC={v:?} must be false");
+        }
+        v3core::cfg::set("V3_VNET_PC", Some("maybe"));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| VNetChooser::from_env()));
+        assert!(panicked.is_err(), "invalid V3_VNET_PC must panic");
+        restore_cfg(saved);
+
+        // Build [Normal (rule=0), Pc] where the Pc candidate scores strictly higher than Normal.
+        let mut ch = VNetChooser::new(VNet::from_bytes(&random_weights_bytes(23)).unwrap(), 3.0, 0.0);
+        let me = PlayerState::new(51, 5);
+        let op = PlayerState::new(52, 5);
+        let v = View { me: &me, opp: &op, now: 1000 };
+        let tools = Tools::default();
+        let mut ms = Vec::new();
+        v3core::movegen::gen_moves(&me.board, me.current, me.hold, me.queue.first().copied(), true, &mut ms);
+        assert!(ms.len() >= 2, "need legal moves");
+        let make_info = |mv: Move, mode: CandMode, i: usize| -> Cand {
+            let mut c = cand(mv, false);
+            c.1.mode = mode;
+            c.1.time_ms = 50 + 37 * i as u32;
+            c.1.attack = i as u32;
+            c.1.search_value = (i as f32 - 2.0) * 0.4;
+            c.1.lines = (i % 5) as u8;
+            c.1.line_len = ((i * 3) % 9) as u8;
+            c.1.rose = (i % 4) as u8;
+            c
+        };
+        let mut best_pc: Option<(Cand, f32)> = None;
+        let mut worst_normal: Option<(Cand, f32)> = None;
+        let mut counter = 0usize;
+        for &mv in ms.iter().take(16) {
+            for _ in 0..6 {
+                let i = counter;
+                counter += 1;
+                let c = make_info(mv, CandMode::Pc, i);
+                let sc = ch.scores(&v, &tools, &[c.clone()])[0];
+                if best_pc.as_ref().map_or(true, |(_, s)| sc > *s) {
+                    best_pc = Some((c.clone(), sc));
+                }
+                let mut n = c;
+                n.1.mode = CandMode::Normal;
+                let nsc = ch.scores(&v, &tools, &[n.clone()])[0];
+                if worst_normal.as_ref().map_or(true, |(_, s)| nsc < *s) {
+                    worst_normal = Some((n, nsc));
+                }
+            }
+        }
+        let (pc_cand, pc_score) = best_pc.unwrap();
+        let (normal_cand, normal_score) = worst_normal.unwrap();
+        assert!(pc_score > normal_score, "need Pc score > Normal score (pc={pc_score}, normal={normal_score})");
+        let cands = vec![normal_cand, pc_cand];
+
+        let mut ch_pick = VNetChooser::new(VNet::from_bytes(&random_weights_bytes(23)).unwrap(), 3.0, -1e6);
+        ch_pick.max_dloss = 1e9;
+        ch_pick.allow_pc = true;
+        assert_eq!(ch_pick.pick(&v, &tools, 0, &cands, 0), 1,
+            "allow_pc=true must select the higher-scoring Pc candidate");
+        ch_pick.allow_pc = false;
+        assert_eq!(ch_pick.pick(&v, &tools, 0, &cands, 0), 0,
+            "allow_pc=false must refuse the non-rule Pc candidate and return the rule");
+
+        // pol_w > 0: when allow_pc=false the Pc candidate is excluded from log_pi normalization.
+        let mut ch_pol = VNetChooser::new(VNet::from_bytes(&random_weights_bytes(23)).unwrap(), 3.0, 0.0);
+        ch_pol.pol_w = 0.5;
+        ch_pol.allow_pc = false;
+        let ev_false = ch_pol.eval_cands(&v, &tools, &cands);
+        ch_pol.allow_pc = true;
+        let ev_true = ch_pol.eval_cands(&v, &tools, &cands);
+        assert!(ev_false[0].log_pi.abs() < 1e-6,
+            "Normal log_pi must be 0 when Pc is excluded from normalization: {}", ev_false[0].log_pi);
+        assert!(ev_true[0].log_pi < 0.0, "with Pc included Normal log_pi must be negative");
+        assert!(((ev_true[0].log_pi.exp() + ev_true[1].log_pi.exp()) - 1.0).abs() < 1e-5,
+            "included policy log-probs must normalize to 1");
+        let diff_false = ev_false[1].log_pi - ev_false[0].log_pi;
+        let diff_true = ev_true[1].log_pi - ev_true[0].log_pi;
+        assert!((diff_false - diff_true).abs() < 1e-5,
+            "log_pi difference must be lse-shift invariant: {diff_false} vs {diff_true}");
+        let wdl_score_false = ev_false[0].wdl[0] - 3.0 * ev_false[0].wdl[2];
+        assert!((ev_false[0].score - wdl_score_false).abs() < 1e-5,
+            "excluded Pc leaves the Normal score with zero policy term");
+        ch_pol.allow_pc = false;
+        let _ = ch_pol.scores(&v, &tools, &cands);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

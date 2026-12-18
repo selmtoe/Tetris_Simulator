@@ -977,6 +977,95 @@ def _fetch_normalized(ds, indices):
 
 
 FORK_LIFT_EPS_GRID = [-0.20, -0.10, -0.05, 0.0, 0.05, 0.10, 0.20]
+RULE_OVERRIDE_EPS_GRID = [0.0, 0.02, 0.05, 0.10, 0.15, 0.20, 0.30]
+
+
+def _simulate_rule_override(q, cw, dies, rule_idx, lam, max_dloss, eps_grid):
+    """Simulate VNetChooser::pick over K options using the observed production rule candidate.
+
+    q: [N, K, 3] Q probabilities, cw: [N, K, 3] empirical cand_wdl, dies: [N, K] bool,
+    rule_idx: [N] option index of Record.chosen (-1 = not one of the K options).
+    Positions without a valid rule index are dropped; None is returned when none remain.
+    """
+    q = np.asarray(q, dtype=np.float64)
+    cw = np.asarray(cw, dtype=np.float64)
+    dies = np.asarray(dies, dtype=bool)
+    rule_idx = np.asarray(rule_idx, dtype=np.int64).reshape(-1)
+    if q.ndim != 3 or q.shape[0] == 0:
+        return None
+    k = int(q.shape[1])
+    if k <= 0:
+        return None
+    if dies.ndim != 2 or dies.shape[0] != q.shape[0] or dies.shape[1] != k:
+        return None
+    if rule_idx.size != q.shape[0]:
+        return None
+    keep = (rule_idx >= 0) & (rule_idx < k)
+    if not bool(keep.any()):
+        return None
+    q = q[keep]
+    cw = cw[keep]
+    dies = dies[keep]
+    rule = rule_idx[keep]
+    n = int(q.shape[0])
+    rows = np.arange(n)
+
+    # ---- baseline: the production rule candidate on every position --------------------------------
+    s_emp = cw[:, :, 0] - lam * cw[:, :, 2]
+    rule_s_emp = s_emp[rows, rule]
+    rule_kill = cw[rows, rule, 0]
+    rule_die = cw[rows, rule, 2]
+    rule_counts = [int(x) for x in np.bincount(rule, minlength=k).tolist()]
+    rule_policy = dict(
+        n=n,
+        mean_S_emp=float(rule_s_emp.mean()),
+        emp_kill_rate=float(rule_kill.mean()),
+        emp_die_rate=float(rule_die.mean()),
+        rule_counts=rule_counts,
+    )
+
+    # ---- simulated VNetChooser override sweep -----------------------------------------------------
+    s_pred = q[:, :, 0] - lam * q[:, :, 2]
+    rule_s_pred = s_pred[rows, rule]
+    rule_dies = dies[rows, rule]
+    rule_loss = q[rows, rule, 2]
+    any_survives = ~np.all(dies, axis=1)
+    opt_ids = np.arange(k)[None, :]
+    # safety gate 1: a dying option is impossible while any option survives
+    gate_survive = ~(any_survives[:, None] & dies)
+    # safety gate 2: never take an option whose Q loss exceeds the rule's by more than max_dloss
+    # (unless the rule itself dies, or the option is the rule itself)
+    gate_loss = (rule_dies[:, None] | (opt_ids == rule[:, None])
+                 | (q[:, :, 2] <= rule_loss[:, None] + float(max_dloss)))
+    eligible = gate_survive & gate_loss
+    masked = np.where(eligible, s_pred, -np.inf)
+    # np.argmax returns the first (smallest) index on ties, matching chooser.rs' strict >.
+    best = np.argmax(masked, axis=1)
+    best_s = np.take_along_axis(s_pred, best[:, None], axis=1).ravel()
+    best_kill = np.take_along_axis(cw[:, :, 0], best[:, None], axis=1).ravel()
+    best_die = np.take_along_axis(cw[:, :, 2], best[:, None], axis=1).ravel()
+    rule_mean_s = rule_policy["mean_S_emp"]
+    rule_mean_die = rule_policy["emp_die_rate"]
+    sweep = []
+    for eps in eps_grid:
+        take_best = (best != rule) & (best_s > rule_s_pred + float(eps))
+        chosen_s = np.where(take_best, s_emp[rows, best], rule_s_emp)
+        chosen_kill = np.where(take_best, best_kill, rule_kill)
+        chosen_die = np.where(take_best, best_die, rule_die)
+        n_over = int(np.sum(take_best))
+        mean_s = float(chosen_s.mean())
+        mean_die = float(chosen_die.mean())
+        sweep.append(dict(
+            eps=float(eps),
+            override_rate=float(n_over / n),
+            n_overrides=n_over,
+            mean_S_emp=mean_s,
+            delta_vs_rule=float(mean_s - rule_mean_s),
+            emp_kill_rate=float(chosen_kill.mean()),
+            emp_die_rate=mean_die,
+            delta_die_rate=float(mean_die - rule_mean_die),
+        ))
+    return dict(rule_policy=rule_policy, override_sweep=sweep)
 
 
 def _quantile_calibration(d_pred, d_emp, n_bins):
@@ -1001,12 +1090,13 @@ def _quantile_calibration(d_pred, d_emp, n_bins):
     return rows
 
 
-def build_fork_lift(acc, lambda_val):
+def build_fork_lift(acc, lambda_val, max_dloss=0.02):
     """Assemble section 7 (held-out fork Q calibration & unbiased policy lift) from run_evaluation accumulators."""
     n_rows = int(acc["n_rows"])
     if n_rows <= 0 or int(acc.get("n_pos_ge2", 0)) <= 0:
         return None
     lam = float(lambda_val)
+    max_dloss = float(max_dloss)
     mass = np.asarray(acc["mass"], dtype=np.float64)
     prior = mass / float(n_rows)
     nz = prior > 0.0
@@ -1015,6 +1105,7 @@ def build_fork_lift(acc, lambda_val):
     v_ce = float(acc["v_ce_sum"] / n_rows)
     out = dict(
         lambda_val=lam,
+        max_dloss=max_dloss,
         n_rows=n_rows,
         q_ce=q_ce,
         v_only_ce=v_ce,
@@ -1054,6 +1145,17 @@ def build_fork_lift(acc, lambda_val):
             threshold_sweep=sweep,
             calibration=_quantile_calibration(d_pred, d_emp, 10 if len(d_pred) >= 100 else 5),
         )
+        normal_dies = acc.get("normal_dies")
+        normal_rule = acc.get("normal_rule")
+        if (normal_dies is not None and normal_rule is not None
+                and len(normal_dies) > 0
+                and len(normal_dies) == len(acc["normal_q"]) == len(normal_rule)):
+            ro = _simulate_rule_override(
+                q, cw, np.stack(normal_dies, axis=0),
+                np.asarray(normal_rule, dtype=np.int64),
+                lam, max_dloss, RULE_OVERRIDE_EPS_GRID)
+            if ro is not None:
+                normal["rule_override"] = ro
     out["normal_start"] = normal
 
     # ---- stack_step ----------------------------------------------------------
@@ -1079,6 +1181,17 @@ def build_fork_lift(acc, lambda_val):
                 abort_pct=float(100.0 * np.mean(choice == 2)),
             ),
         )
+        stack_dies = acc.get("stack_dies")
+        stack_rule = acc.get("stack_rule")
+        if (stack_dies is not None and stack_rule is not None
+                and len(stack_dies) > 0
+                and len(stack_dies) == len(acc["stack_q"]) == len(stack_rule)):
+            ro = _simulate_rule_override(
+                q, cw, np.stack(stack_dies, axis=0),
+                np.asarray(stack_rule, dtype=np.int64),
+                lam, max_dloss, RULE_OVERRIDE_EPS_GRID)
+            if ro is not None:
+                stack["rule_override"] = ro
         # Pairwise Fire-Stack and Abort-Stack.
         for key, a_idx, b_idx, a_name, b_name, rate_name in [
             ("fire_stack", 0, 1, "Stack", "Fire", "fire_rate"),
@@ -1101,7 +1214,7 @@ def build_fork_lift(acc, lambda_val):
 
 
 def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=False,
-                   lambda_val=3.0, results_override=None):
+                   lambda_val=3.0, results_override=None, max_dloss=0.02):
     """Run net over the selected evaluation positions in batches of positions; returns raw metrics artifacts.
 
     With state_only=True only the state head is evaluated (`net.eval_state`, or `net(st, empty_ca, empty_owner)`
@@ -1117,6 +1230,7 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
     game_id_all = _meta(ds, "game_id")
     n_cands_all = _meta(ds, "n_cands")
     chosen_all = _meta(ds, "chosen")
+    dies_off = int(L["CAND_MODES"]) + 8 + int(L["PLANE"]) + int(L["COLSUM"]) + 2
 
     v_logits_parts, v_aux_parts, results_parts, flags_parts, modes_parts = [], [], [], [], []
     game_ids_parts = []
@@ -1130,7 +1244,8 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
     # Held-out fork Q calibration & unbiased policy lift accumulators (all unmasked fork rows).
     fl_acc = dict(q_ce_sum=0.0, v_ce_sum=0.0, n_rows=0, n_pos_ge2=0,
                   mass=np.zeros(3, dtype=np.float64),
-                  normal_q=[], normal_cw=[], stack_q=[], stack_cw=[])
+                  normal_q=[], normal_cw=[], stack_q=[], stack_cw=[],
+                  normal_dies=[], normal_rule=[], stack_dies=[], stack_rule=[])
     cand_positions = 0
     n_state_only = 0
 
@@ -1258,14 +1373,34 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
                         by_mode.setdefault(int(m_v), k_m)
                     qpv = q_prob[sl][valid]
                     cwv = tgt[valid]
+                    dies_v = (ca_np[sl][valid][:, dies_off] > 0.5)
+                    valid_indices = np.nonzero(valid)[0]
+                    rule_matches = np.nonzero(valid_indices == ch)[0]
+                    pos_in_valid = int(rule_matches[0]) if rule_matches.size > 0 else -1
                     if 0 in by_mode and 1 in by_mode:
                         rows2 = [by_mode[0], by_mode[1]]
                         fl_acc["normal_q"].append(qpv[rows2].copy())
                         fl_acc["normal_cw"].append(cwv[rows2].copy())
+                        fl_acc["normal_dies"].append(dies_v[rows2].copy())
+                        if pos_in_valid == by_mode[0]:
+                            fl_acc["normal_rule"].append(0)
+                        elif pos_in_valid == by_mode[1]:
+                            fl_acc["normal_rule"].append(1)
+                        else:
+                            fl_acc["normal_rule"].append(-1)
                     if all(m_v in by_mode for m_v in (2, 3, 5)):
                         rows3 = [by_mode[2], by_mode[3], by_mode[5]]
                         fl_acc["stack_q"].append(qpv[rows3].copy())
                         fl_acc["stack_cw"].append(cwv[rows3].copy())
+                        fl_acc["stack_dies"].append(dies_v[rows3].copy())
+                        if pos_in_valid == by_mode[2]:
+                            fl_acc["stack_rule"].append(0)
+                        elif pos_in_valid == by_mode[3]:
+                            fl_acc["stack_rule"].append(1)
+                        elif pos_in_valid == by_mode[5]:
+                            fl_acc["stack_rule"].append(2)
+                        else:
+                            fl_acc["stack_rule"].append(-1)
                     pred_sc = qsc[valid]
                     targ_sc = tgt[valid, 0] - 3.0 * tgt[valid, 2]
                     fork_pred_scores.append(pred_sc)
@@ -1327,7 +1462,7 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
         modes=np.concatenate(modes_parts) if modes_parts else np.zeros((0,), np.int64),
         game_ids=np.concatenate(game_ids_parts) if game_ids_parts else np.zeros((0,), np.int64),
         aux_true=None,  # filled by caller from dataset metadata (eval indices)
-        fork_lift=(None if state_only else build_fork_lift(fl_acc, lambda_val)),
+        fork_lift=(None if state_only else build_fork_lift(fl_acc, lambda_val, float(max_dloss))),
         candidates=dict(
             skipped_state_only=bool(state_only),
             positions_with_cands_ge2=int(cand_positions),
@@ -1682,6 +1817,33 @@ def _f(v, fmt="{:.4f}"):
     return fmt.format(v)
 
 
+def _render_rule_override_lines(ro, max_dloss, indent="    "):
+    """Compact table for the simulated VNetChooser override sweep (section 7)."""
+    rp = ro.get("rule_policy") or {}
+    lines = []
+    lines.append(
+        f"{indent}rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  "
+        f"max_dloss={_f(max_dloss, '{:.3f}')}  n={rp.get('n', 0)}  "
+        f"rule_policy: mean_S_emp={_f(rp.get('mean_S_emp'), '{:.4f}')}  "
+        f"emp_kill_rate={_f(rp.get('emp_kill_rate'), '{:.4f}')}  "
+        f"emp_die_rate={_f(rp.get('emp_die_rate'), '{:.4f}')}  "
+        f"rule_counts={rp.get('rule_counts')}")
+    header = (f"{indent}  {'eps':>7}{'override_rate':>15}{'n_overrides':>12}{'mean_S_emp':>12}"
+              f"{'delta_vs_rule':>15}{'emp_kill_rate':>14}{'emp_die_rate':>14}{'delta_die_rate':>16}")
+    lines.append(header)
+    for row in ro.get("override_sweep") or []:
+        lines.append(
+            f"{indent}  {_f(row.get('eps'), '{:+.2f}'):>7}"
+            f"{_f(row.get('override_rate'), '{:.4f}'):>15}"
+            f"{int(row.get('n_overrides', 0)):>12}"
+            f"{_f(row.get('mean_S_emp'), '{:.4f}'):>12}"
+            f"{_f(row.get('delta_vs_rule'), '{:+.4f}'):>15}"
+            f"{_f(row.get('emp_kill_rate'), '{:.4f}'):>14}"
+            f"{_f(row.get('emp_die_rate'), '{:.4f}'):>14}"
+            f"{_f(row.get('delta_die_rate'), '{:+.4f}'):>16}")
+    return lines
+
+
 def render_report(report):
     lines = []
     lines.append("=== az_eval offline V/Q evaluator ===")
@@ -1861,6 +2023,11 @@ def render_report(report):
             f"{_f(b['heur_died20_roc_auc'], '{:.4f}'):>8}")
     fl = report.get("fork_lift")
     if fl:
+        fl_max_dloss = fl.get("max_dloss")
+        if fl_max_dloss is None:
+            fl_max_dloss = _dig(report, "config", "max_dloss")
+        if fl_max_dloss is None:
+            fl_max_dloss = 0.02
         lines.append("")
         lines.append("7) Held-out fork Q calibration & unbiased policy lift")
         lines.append(
@@ -1889,6 +2056,8 @@ def render_report(report):
         for b in ns.get("calibration") or []:
             lines.append(f"    {int(b['bin']):>4}{int(b['count']):>8}"
                          f"{_f(b.get('mean_pred'), '{:+.4f}'):>12}{_f(b.get('mean_actual'), '{:+.4f}'):>12}")
+        if ns.get("rule_override"):
+            lines.extend(_render_rule_override_lines(ns["rule_override"], fl_max_dloss))
         ss = fl.get("stack_step") or {}
         sa = ss.get("net_argmax") or {}
         lines.append(
@@ -1915,6 +2084,8 @@ def render_report(report):
                 lines.append(f"      {int(b['bin']):>4}{int(b['count']):>8}"
                              f"{_f(b.get('mean_pred'), '{:+.4f}'):>12}"
                              f"{_f(b.get('mean_actual'), '{:+.4f}'):>12}")
+        if ss.get("rule_override"):
+            lines.extend(_render_rule_override_lines(ss["rule_override"], fl_max_dloss))
     return "\n".join(lines)
 
 
@@ -1969,6 +2140,8 @@ def parse_args(argv=None):
                     help="near-horizon WDL_H targets in ms (0 = legacy full-game WDL)")
     ap.add_argument("--lambda-val", type=float, default=3.0,
                     help="lambda for the fork-lift score S = p0 - lambda * p2 (default 3.0)")
+    ap.add_argument("--max-dloss", type=float, default=0.02,
+                    help="max Q loss-rate increase allowed by the simulated VNetChooser override (default 0.02)")
     ap.add_argument("--summary-json", nargs="+", default=None, metavar="REPORT.json",
                     help="aggregate existing JSON reports across folds (no --model/--data required)")
     args = ap.parse_args(argv)
@@ -2108,6 +2281,8 @@ def main(argv=None):
             raise EvalError("--wdl-horizon-ms must be >= 0")
         if not math.isfinite(float(getattr(args, "lambda_val", 3.0))):
             raise EvalError("--lambda-val must be finite")
+        if not math.isfinite(float(getattr(args, "max_dloss", 0.02))):
+            raise EvalError("--max-dloss must be finite")
         if (not args.all_records) and args.val_mod > 0:
             if not (0 <= args.val_fold < args.val_mod):
                 raise EvalError(f"--val-fold must satisfy 0 <= val_fold < val_mod "
@@ -2181,7 +2356,8 @@ def main(argv=None):
             # state/aux/mode evaluation over the full eval split (candidates / fork_lift need all records)
             res = run_evaluation(net, ds, eval_indices, L, args.batch, device,
                                  state_only=args.state_only, lambda_val=float(args.lambda_val),
-                                 results_override=results_override)
+                                 results_override=results_override,
+                                 max_dloss=float(args.max_dloss))
             res["aux_true"] = np.asarray(aux_all[eval_indices], dtype=np.float64)
 
             def _s(name):
@@ -2267,7 +2443,8 @@ def main(argv=None):
                         state_only=bool(args.state_only), eval_mask_count=int(n_eval),
                         eval_mask_valid_count=int(n_eval_valid),
                         wdl_horizon_ms=int(getattr(args, "wdl_horizon_ms", 0)),
-                        lambda_val=float(getattr(args, "lambda_val", 3.0))),
+                        lambda_val=float(getattr(args, "lambda_val", 3.0)),
+                        max_dloss=float(getattr(args, "max_dloss", 0.02))),
             dataset=dict(paths=dataset_paths, n_files=len(dataset_paths),
                          n_valid=int(N), n_eval=int(n_eval), n_eval_valid=int(n_eval_valid)),
             state=dict(overall=state_overall, by_mode=by_mode),

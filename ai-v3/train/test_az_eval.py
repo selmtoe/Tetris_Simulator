@@ -64,6 +64,25 @@ def _fake_fit_binary(X, y, l2=1.0, max_iter=150):
     return dict(mean=mean, std=std, W=W, b=b)
 
 
+class _FakeQNet:
+    """Minimal net stub for rule_override tests: Q logits are read from candidate floats 10:13."""
+
+    def eval(self):
+        return self
+
+    def to(self, device):
+        return self
+
+    def __call__(self, st, ca, owner):
+        n_pos = st.shape[0]
+        n_c = ca.shape[0]
+        v = torch.zeros((n_pos, 3), dtype=st.dtype, device=st.device)
+        aux = torch.zeros((n_pos, 3), dtype=st.dtype, device=st.device)
+        q = ca[:, 10:13].to(dtype=st.dtype, device=st.device)
+        pol = torch.zeros((n_c,), dtype=st.dtype, device=st.device)
+        return v, aux, q, pol
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Synthetic v2 .azd writer (independent of az_data internals)
 # ----------------------------------------------------------------------------------------------------------------
@@ -733,6 +752,242 @@ class TestAzEval(unittest.TestCase):
         self.assertIn("fork breakdown by decision kind", text)
         for kind in kinds:
             self.assertIn(kind, text)
+
+    # 9 -----------------------------------------------------------------
+    def test_rule_override_math_gates_and_render(self):
+        L = self.L
+        dies_off = int(L["CAND_MODES"]) + 8 + int(L["PLANE"]) + int(L["COLSUM"]) + 2
+        self.assertEqual(dies_off, 287)
+        lam = 3.0
+        # normal_start (K=2: Normal, StartStack). P4 has an invalid rule index and is dropped.
+        normal_q = [
+            [[0.10, 0.80, 0.10], [0.80, 0.05, 0.15]],  # rule Normal; Start blocked by max_dloss
+            [[0.50, 0.40, 0.10], [0.95, 0.03, 0.02]],  # rule Normal; Start dies -> safety gate 1 blocks
+            [[0.55, 0.25, 0.20], [0.60, 0.20, 0.20]],  # rule Normal; Start overrides (diff .05)
+            [[0.10, 0.70, 0.20], [0.40, 0.50, 0.10]],  # rule StartStack; Normal blocked (q die .20 > .10+.02)
+            [[0.00, 0.00, 0.00], [0.00, 0.00, 0.00]],  # dropped (rule_idx=-1)
+        ]
+        normal_cw = [
+            [[0.40, 0.50, 0.10], [0.70, 0.20, 0.10]],
+            [[0.30, 0.60, 0.10], [1.00, 0.00, 0.00]],
+            [[0.20, 0.60, 0.20], [0.70, 0.00, 0.30]],
+            [[0.30, 0.50, 0.20], [0.60, 0.30, 0.10]],
+            [[0.00, 1.00, 0.00], [0.00, 1.00, 0.00]],
+        ]
+        normal_dies = [
+            [False, False], [False, True], [False, False], [False, False], [False, False]
+        ]
+        normal_rule = [0, 0, 0, 1, -1]
+        # stack_step (K=3: Stack, Fire, Abort). S2/S3 have invalid rule indices (dropped).
+        stack_q = [
+            [[0.90, 0.05, 0.05], [0.50, 0.40, 0.10], [0.20, 0.60, 0.20]],  # rule Fire; Stack dies
+            [[0.45, 0.40, 0.15], [0.60, 0.30, 0.10], [0.10, 0.70, 0.20]],  # rule Stack; Fire overrides
+            [[0.20, 0.40, 0.40], [0.40, 0.40, 0.20], [0.20, 0.20, 0.60]],
+            [[0.20, 0.40, 0.40], [0.40, 0.40, 0.20], [0.20, 0.20, 0.60]],
+        ]
+        stack_cw = [
+            [[1.00, 0.00, 0.00], [0.40, 0.40, 0.20], [0.10, 0.60, 0.30]],
+            [[0.50, 0.30, 0.20], [0.70, 0.20, 0.10], [0.20, 0.50, 0.30]],
+            [[0.30, 0.40, 0.30], [0.30, 0.40, 0.30], [0.30, 0.40, 0.30]],
+            [[0.30, 0.40, 0.30], [0.30, 0.40, 0.30], [0.30, 0.40, 0.30]],
+        ]
+        stack_dies = [
+            [True, False, False], [False, False, False],
+            [False, False, False], [False, False, False],
+        ]
+        stack_rule = [1, 0, -1, 3]
+        acc = dict(
+            n_rows=10, n_pos_ge2=4, mass=np.array([5.0, 3.0, 2.0]),
+            q_ce_sum=2.0, v_ce_sum=3.0,
+            normal_q=[np.asarray(x, dtype=np.float64) for x in normal_q],
+            normal_cw=[np.asarray(x, dtype=np.float64) for x in normal_cw],
+            normal_dies=[np.asarray(x, dtype=bool) for x in normal_dies],
+            normal_rule=np.asarray(normal_rule, dtype=np.int64),
+            stack_q=[np.asarray(x, dtype=np.float64) for x in stack_q],
+            stack_cw=[np.asarray(x, dtype=np.float64) for x in stack_cw],
+            stack_dies=[np.asarray(x, dtype=bool) for x in stack_dies],
+            stack_rule=np.asarray(stack_rule, dtype=np.int64),
+        )
+        fl = az_eval.build_fork_lift(acc, lam, max_dloss=0.02)
+        self.assertEqual(fl["max_dloss"], 0.02)
+        # ---- normal_start exact hand calculations ----
+        nro = fl["normal_start"]["rule_override"]
+        nrp = nro["rule_policy"]
+        self.assertEqual(nrp["n"], 4)
+        self.assertEqual(nrp["rule_counts"], [3, 1])
+        self.assertAlmostEqual(nrp["mean_S_emp"], 0.0, places=12)
+        self.assertAlmostEqual(nrp["emp_kill_rate"], 0.375, places=12)
+        self.assertAlmostEqual(nrp["emp_die_rate"], 0.125, places=12)
+        nsweep = nro["override_sweep"]
+        self.assertEqual([r["eps"] for r in nsweep], az_eval.RULE_OVERRIDE_EPS_GRID)
+        for r in nsweep[:2]:  # eps 0.00 and 0.02: P2 overrides (diff .05)
+            self.assertAlmostEqual(r["override_rate"], 0.25, places=12)
+            self.assertEqual(r["n_overrides"], 1)
+            self.assertAlmostEqual(r["mean_S_emp"], 0.05, places=12)
+            self.assertAlmostEqual(r["delta_vs_rule"], 0.05, places=12)
+            self.assertAlmostEqual(r["emp_kill_rate"], 0.5, places=12)
+            self.assertAlmostEqual(r["emp_die_rate"], 0.15, places=12)
+            self.assertAlmostEqual(r["delta_die_rate"], 0.025, places=12)
+        for r in nsweep[2:]:  # eps >= 0.05: strict > blocks the .05 edge override
+            self.assertEqual(r["n_overrides"], 0)
+            self.assertAlmostEqual(r["override_rate"], 0.0, places=12)
+            self.assertAlmostEqual(r["mean_S_emp"], 0.0, places=12)
+            self.assertAlmostEqual(r["delta_vs_rule"], 0.0, places=12)
+            self.assertAlmostEqual(r["emp_die_rate"], 0.125, places=12)
+            self.assertAlmostEqual(r["delta_die_rate"], 0.0, places=12)
+        # ---- stack_step exact hand calculations ----
+        sro = fl["stack_step"]["rule_override"]
+        srp = sro["rule_policy"]
+        self.assertEqual(srp["n"], 2)
+        self.assertEqual(srp["rule_counts"], [1, 1, 0])
+        self.assertAlmostEqual(srp["mean_S_emp"], -0.15, places=12)
+        self.assertAlmostEqual(srp["emp_kill_rate"], 0.45, places=12)
+        self.assertAlmostEqual(srp["emp_die_rate"], 0.2, places=12)
+        ssweep = sro["override_sweep"]
+        for r in ssweep[:-1]:  # eps < .30: S1 Fire overrides
+            self.assertAlmostEqual(r["override_rate"], 0.5, places=12)
+            self.assertEqual(r["n_overrides"], 1)
+            self.assertAlmostEqual(r["mean_S_emp"], 0.1, places=12)
+            self.assertAlmostEqual(r["delta_vs_rule"], 0.25, places=12)
+            self.assertAlmostEqual(r["emp_kill_rate"], 0.55, places=12)
+            self.assertAlmostEqual(r["emp_die_rate"], 0.15, places=12)
+            self.assertAlmostEqual(r["delta_die_rate"], -0.05, places=12)
+        last = ssweep[-1]  # eps == .30: strict > blocks the boundary override
+        self.assertEqual(last["n_overrides"], 0)
+        self.assertAlmostEqual(last["mean_S_emp"], -0.15, places=12)
+        self.assertAlmostEqual(last["delta_vs_rule"], 0.0, places=12)
+        self.assertAlmostEqual(last["emp_die_rate"], 0.2, places=12)
+        self.assertAlmostEqual(last["delta_die_rate"], 0.0, places=12)
+        # max_dloss is respected: a negative allowance blocks the surviving-candidate overrides.
+        fl_tight = az_eval.build_fork_lift(acc, lam, max_dloss=-0.10)
+        for key in ("normal_start", "stack_step"):
+            for r in fl_tight[key]["rule_override"]["override_sweep"]:
+                self.assertEqual(r["n_overrides"], 0, msg=f"{key} eps={r['eps']}")
+        # Backwards compatibility: default max_dloss, missing dies keys, and all -1 rule indices.
+        self.assertIn("rule_override", az_eval.build_fork_lift(acc, lam)["normal_start"])
+        old_acc = {k: v for k, v in acc.items()
+                   if k not in ("normal_dies", "normal_rule", "stack_dies", "stack_rule")}
+        fl_old = az_eval.build_fork_lift(old_acc, lam)
+        self.assertNotIn("rule_override", fl_old["normal_start"])
+        self.assertNotIn("rule_override", fl_old["stack_step"])
+        no_rule = dict(acc)
+        no_rule["normal_rule"] = [-1] * len(normal_rule)
+        no_rule["stack_rule"] = [-1] * len(stack_rule)
+        fl_none = az_eval.build_fork_lift(no_rule, lam)
+        self.assertNotIn("rule_override", fl_none["normal_start"])
+        self.assertNotIn("rule_override", fl_none["stack_step"])
+        self.assertIsNone(az_eval._simulate_rule_override(
+            np.asarray([acc["normal_q"][2]]), np.asarray([acc["normal_cw"][2]]),
+            np.array([[False, False]]), np.array([-1]), lam, 0.02,
+            az_eval.RULE_OVERRIDE_EPS_GRID))
+
+    # 10 ----------------------------------------------------------------
+    def test_rule_override_end_to_end_dies_offset_and_render(self):
+        L = self.L
+        dies_off = int(L["CAND_MODES"]) + 8 + int(L["PLANE"]) + int(L["COLSUM"]) + 2
+        self.assertEqual(dies_off, 287)
+        state_size, cand_size, n_aux = L["STATE"], L["CAND"], 3
+
+        def qlogits(probs):
+            p = np.asarray(probs, dtype=np.float64)
+            p = p / p.sum()
+            return np.log(np.clip(p, 1e-12, None)).astype(np.float32)
+
+        def cand_row(mode, probs, dies):
+            row = np.zeros(cand_size, dtype=np.float32)
+            row[mode] = 1.0
+            row[10:13] = qlogits(probs)  # _FakeQNet reads the Q logits from here
+            row[dies_off] = 1.0 if dies else 0.0
+            return row
+
+        records = []
+
+        def add_record(game_id, chosen, specs, cw_list):
+            n = len(specs)
+            cands = np.stack([cand_row(m, p, d) for (m, p, d) in specs]).astype(np.float32)
+            cw = np.asarray(cw_list, dtype=np.float32)
+            records.append(dict(
+                n_cands=n, chosen=chosen,
+                flags=az_data.FLAG_LABEL_VALID | az_data.FLAG_HAS_CAND_WDL,
+                t_ms=1000 * game_id, decision=game_id, game_id=game_id, result=1,
+                aux=np.zeros((n_aux,), dtype=np.float32),
+                state=np.zeros((state_size,), dtype=np.float32),
+                cands=cands, policy=np.full((n,), 1.0 / n, dtype=np.float32),
+                cand_wdl=cw))
+
+        # Normal records: NR0 rule Normal with a dying StartStack candidate (safety gate 1 blocks it);
+        # NR1 rule StartStack with the rule already best.
+        add_record(0, 0, [(0, [0.4, 0.4, 0.2], False), (1, [0.9, 0.09, 0.01], True)],
+                   [[0.5, 0.3, 0.2], [1.0, 0.0, 0.0]])
+        add_record(1, 1, [(0, [0.1, 0.4, 0.5], False), (1, [0.5, 0.3, 0.2], False)],
+                   [[0.2, 0.4, 0.4], [0.6, 0.2, 0.2]])
+        # Stack records: SR0 rule Fire with a dying Stack candidate; SR1 rule Stack where Fire overrides.
+        add_record(2, 1, [(2, [0.9, 0.05, 0.05], True), (3, [0.5, 0.4, 0.1], False),
+                          (5, [0.2, 0.6, 0.2], False)],
+                   [[1.0, 0.0, 0.0], [0.4, 0.4, 0.2], [0.1, 0.6, 0.3]])
+        add_record(3, 0, [(2, [0.2, 0.6, 0.2], False), (3, [0.6, 0.3, 0.1], False),
+                          (5, [0.2, 0.6, 0.2], False)],
+                   [[0.5, 0.3, 0.2], [0.7, 0.2, 0.1], [0.2, 0.5, 0.3]])
+        azd = os.path.join(self.tmp, "rule_override.azd")
+        write_v2_azd(azd, records, L["ENCODE_VERSION"], state_size, cand_size, n_aux)
+        out_json = os.path.join(self.tmp, "rule_override_report.json")
+        fake_net = _FakeQNet()
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(az_eval, "load_vnet_az", lambda path, layout: fake_net), \
+                mock.patch.object(az_eval, "fit_multinomial_logistic", _fake_fit_multinomial), \
+                mock.patch.object(az_eval, "fit_binary_logistic", _fake_fit_binary):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = az_eval.main([
+                    "--model", self.model_paths["conv2d"], "--data", azd,
+                    "--layout", os.path.join(ROOT, "models", "az", "layout.json"),
+                    "--device", "cpu", "--all-records", "--max-dloss", "0.05",
+                    "--out", out_json,
+                ])
+        self.assertEqual(rc, 0, msg=err.getvalue())
+        with open(out_json) as f:
+            rep = json.load(f)
+        self.assertEqual(rep["config"]["max_dloss"], 0.05)
+        nro = rep["fork_lift"]["normal_start"]["rule_override"]
+        nrp = nro["rule_policy"]
+        self.assertEqual(nrp["n"], 2)
+        self.assertEqual(nrp["rule_counts"], [1, 1])
+        self.assertAlmostEqual(nrp["mean_S_emp"], -0.05, places=6)
+        self.assertAlmostEqual(nrp["emp_kill_rate"], 0.55, places=6)
+        self.assertAlmostEqual(nrp["emp_die_rate"], 0.2, places=6)
+        # If dies at offset 287 were not read, the higher-scoring StartStack candidate in NR0 would override.
+        for r in nro["override_sweep"]:
+            self.assertEqual(r["n_overrides"], 0, msg=f"normal eps={r['eps']}")
+            self.assertAlmostEqual(r["override_rate"], 0.0, places=6)
+        sro = rep["fork_lift"]["stack_step"]["rule_override"]
+        srp = sro["rule_policy"]
+        self.assertEqual(srp["n"], 2)
+        self.assertEqual(srp["rule_counts"], [1, 1, 0])
+        self.assertAlmostEqual(srp["mean_S_emp"], -0.15, places=6)
+        self.assertAlmostEqual(srp["emp_kill_rate"], 0.45, places=6)
+        self.assertAlmostEqual(srp["emp_die_rate"], 0.2, places=6)
+        for r in sro["override_sweep"]:
+            self.assertEqual(r["n_overrides"], 1, msg=f"stack eps={r['eps']}")
+            self.assertAlmostEqual(r["override_rate"], 0.5, places=6)
+            self.assertAlmostEqual(r["mean_S_emp"], 0.1, places=6)
+            self.assertAlmostEqual(r["delta_vs_rule"], 0.25, places=6)
+            self.assertAlmostEqual(r["emp_kill_rate"], 0.55, places=6)
+            self.assertAlmostEqual(r["emp_die_rate"], 0.15, places=6)
+            self.assertAlmostEqual(r["delta_die_rate"], -0.05, places=6)
+        text = az_eval.render_report(rep)
+        self.assertIn("rule = Record.chosen (production rule on --boundary-sample shards)", text)
+        self.assertIn("max_dloss=0.050", text)
+        self.assertIn("rule_override", text)
+        self.assertIn("delta_die_rate", text)
+        # CLI validation: default max_dloss and rejection of non-finite values.
+        parsed = az_eval.parse_args(["--model", self.model_paths["conv2d"], "--data", azd])
+        self.assertEqual(parsed.max_dloss, 0.02)
+        rc_bad, _out, err_bad = self._run_main([
+            "--model", self.model_paths["conv2d"], "--data", azd,
+            "--layout", os.path.join(ROOT, "models", "az", "layout.json"),
+            "--device", "cpu", "--max-dloss", "nan",
+        ])
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("max-dloss", err_bad)
 
 
 if __name__ == "__main__":

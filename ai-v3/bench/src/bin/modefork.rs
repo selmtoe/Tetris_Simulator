@@ -874,6 +874,7 @@ fn build_sample(
     dec: u32,
     sp: u32,
     include_pc: bool,
+    surv_fire: bool,
 ) -> Option<SampleBase> {
     let v = View {
         me: &pre.1.ps[side],
@@ -885,6 +886,13 @@ fn build_sample(
     let mut cands = sw.candidates(&v);
     // Defensive: modefork records must never contain wait candidates (regardless of V3_VNET_WAIT).
     cands.retain(|c| c.1.plan.is_none());
+    if surv_fire {
+        for c in cands.iter_mut() {
+            if c.1.mode == CandMode::Stack {
+                c.1.dies = true;
+            }
+        }
+    }
     let mut opts: Vec<ForkOpt> = Vec::new();
     match kind {
         Kind::NormalStart => {
@@ -1199,6 +1207,8 @@ struct PosStat {
     /// NormalStart and Stack for StackStep; `--boundary-sample` stores the exact observed rule
     /// (Normal/StartStack for Normal decisions, Stack/Fire/Abort for Stack decisions).
     rule_mode: CandMode,
+    /// Production stack stop reason observed on the main-game step (`--boundary-sample` only; 0 otherwise).
+    fire_stop_reason: u8,
     sp: u32,
     has_pc: bool,
     pc_follow_hits: u64,
@@ -1242,6 +1252,7 @@ fn evaluate_sample(
     net: &Option<Arc<VNet>>,
     scratch: &mut Scratch,
     stats: &SharedStats,
+    rule_opt: Option<CandMode>,
 ) -> GameEval {
     let passes: u32 = if a.agree { 2 } else { 1 };
     let n_cands = sb.cands.len();
@@ -1372,7 +1383,19 @@ fn evaluate_sample(
             for (_, ci) in &sb.cands {
                 encode_cand(ci, &mut cands_flat);
             }
-            let chosen = if active_scores.is_empty() {
+            let chosen = if let Some(rm) = rule_opt {
+                sb.opts
+                    .iter()
+                    .find(|o| o.mode == rm)
+                    .map(|o| o.ci as u32)
+                    .unwrap_or_else(|| {
+                        if active_scores.is_empty() {
+                            sb.opts.first().map_or(0, |o| o.ci as u32)
+                        } else {
+                            sb.opts[argmax(&active_scores)].ci as u32
+                        }
+                    })
+            } else if active_scores.is_empty() {
                 sb.opts.first().map_or(0, |o| o.ci as u32)
             } else {
                 sb.opts[argmax(&active_scores)].ci as u32
@@ -1417,6 +1440,7 @@ fn evaluate_sample(
                 Kind::NormalStart => CandMode::Normal,
                 Kind::StackStep => CandMode::Stack,
             },
+            fire_stop_reason: 0,
             sp: sb.sp,
             has_pc: sb.has_pc,
             pc_follow_hits: pc_follow_total,
@@ -1677,8 +1701,6 @@ fn run_game(
                     let normal_snap = mode == Mode::Normal
                         && (pc_bonus_eligible
                             || (start_rule_count < start_rule_cap
-                                && t_dec >= a.normal_t_min
-                                && t_dec <= a.normal_t_max
                                 && last_start_rule_dec.map_or(true, |d| n_dec >= d + 6))
                             || (regular_normal_count < normal_limit
                                 && regular_normal_count < plan.normal_targets.len()
@@ -1695,7 +1717,17 @@ fn run_game(
                     };
                     // Exactly one main-game decision step.
                     step_res = match_run(&mut bots, &cfg, &mut st, Some(t_min.saturating_add(1)));
-                    let mode_after = sw_of(&mut bots[side]).mode;
+                    let (mode_after, stop_reason_after) = {
+                        let s = sw_of(&mut bots[side]);
+                        (s.mode, s.info.lock().unwrap().stop_reason)
+                    };
+                    let fire_stop_reason: u8 =
+                        if mode == Mode::Stack && mode_after == Mode::Ren {
+                            stop_reason_after
+                        } else {
+                            0
+                        };
+                    let surv_fire = fire_stop_reason == 12;
                     if let Some(mut pre) = pre_snap {
                         // (kind, observed rule_mode, is_pc_bonus)
                         let mut take: Option<(Kind, CandMode, bool)> = None;
@@ -1760,10 +1792,12 @@ fn run_game(
                                 n_dec,
                                 sp,
                                 a.max_pc_per_game > 0,
+                                surv_fire,
                             ) {
                                 let mut ev =
-                                    evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats);
+                                    evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats, Some(rule_mode));
                                 ev.stat.rule_mode = rule_mode;
+                                ev.stat.fire_stop_reason = fire_stop_reason;
                                 match kind {
                                     Kind::NormalStart => {
                                         if pc_bonus {
@@ -1896,8 +1930,9 @@ fn run_game(
                                 n_dec,
                                 sp,
                                 a.max_pc_per_game > 0,
+                                false,
                             ) {
-                                let ev = evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats);
+                                let ev = evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats, None);
                                 match kind {
                                     Kind::NormalStart => {
                                         if pc_bonus {
@@ -2367,6 +2402,7 @@ struct PairDevStats {
     pos0_pct: f64,
     neg0_pct: f64,
     tie0_pct: f64,
+    pos_nontie_pct: f64,
     mean_d0: f64,
     std_d0: f64,
 }
@@ -2390,11 +2426,14 @@ fn pair_dev_stats(d: &[f64]) -> PairDevStats {
     }
     let mean = d.iter().sum::<f64>() / n as f64;
     let var = d.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / n as f64;
+    let nontie = pos + neg;
+    let pos_nontie_pct = if nontie > 0 { 100.0 * pos as f64 / nontie as f64 } else { 0.0 };
     PairDevStats {
         n,
         pos0_pct: 100.0 * pos as f64 / n as f64,
         neg0_pct: 100.0 * neg as f64 / n as f64,
         tie0_pct: 100.0 * tie as f64 / n as f64,
+        pos_nontie_pct,
         mean_d0: mean,
         std_d0: var.max(0.0).sqrt(),
     }
@@ -2412,8 +2451,17 @@ fn mode_rule_name(m: CandMode) -> &'static str {
     }
 }
 
+fn matches_rule_filter(p: &PosStat, rule: &str) -> bool {
+    match rule {
+        "all" => true,
+        "Fire_surv" => p.rule_mode == CandMode::Fire && p.fire_stop_reason == 12,
+        "Fire_plan" => p.rule_mode == CandMode::Fire && p.fire_stop_reason == 13,
+        other => mode_rule_name(p.rule_mode) == other,
+    }
+}
+
 const NORMAL_RULE_FILTERS: [&str; 3] = ["all", "Normal", "StartStack"];
-const STACK_RULE_FILTERS: [&str; 4] = ["all", "Stack", "Fire", "Abort"];
+const STACK_RULE_FILTERS: [&str; 6] = ["all", "Stack", "Fire", "Abort", "Fire_surv", "Fire_plan"];
 
 /// EMP_STATS lines: per `(kind, rule_filter)` group and per option, pass-0 empirical outcome counts.
 fn emp_stats_lines(log: &[PosStat], lambda: f32) -> Vec<String> {
@@ -2425,7 +2473,7 @@ fn emp_stats_lines(log: &[PosStat], lambda: f32) -> Vec<String> {
         for &rule in rules {
             let rows: Vec<&PosStat> = log
                 .iter()
-                .filter(|p| p.kind == kind && (rule == "all" || mode_rule_name(p.rule_mode) == rule))
+                .filter(|p| p.kind == kind && matches_rule_filter(p, rule))
                 .collect();
             if rows.is_empty() {
                 continue;
@@ -2526,20 +2574,37 @@ fn pair_stats_lines(log: &[PosStat]) -> Vec<String> {
     let groups: [(&str, &str, &[KindRow<'_>], usize, usize, &[&str]); 3] = [
         ("Start-Normal", "normal_start", &normal_rows, 0, 1, NORMAL_RULE_FILTERS.as_slice()),
         ("Fire-Stack", "stack_step", &stack_rows, 0, 1, &STACK_RULE_FILTERS[..3]),
-        ("Abort-Stack", "stack_step", &stack_rows, 0, 2, STACK_RULE_FILTERS.as_slice()),
+        ("Abort-Stack", "stack_step", &stack_rows, 0, 2, &STACK_RULE_FILTERS[..4]),
     ];
     for (pair, _kind_name, rows, pair_a, pair_b, rules) in groups {
         for &rule in rules {
             let d: Vec<f64> = rows
                 .iter()
-                .filter(|r| rule == "all" || mode_rule_name(r.stat.rule_mode) == rule)
+                .filter(|r| matches_rule_filter(r.stat, rule))
                 .map(|r| r.scores0[pair_b] as f64 - r.scores0[pair_a] as f64)
                 .collect();
             let st = pair_dev_stats(&d);
             out.push(format!(
-                "PAIR_STATS pair={pair} rule={rule} n={} pos0_pct={:.1} neg0_pct={:.1} tie0_pct={:.1} mean_d0={:.4} std_d0={:.4}",
-                st.n, st.pos0_pct, st.neg0_pct, st.tie0_pct, st.mean_d0, st.std_d0
+                "PAIR_STATS pair={pair} rule={rule} n={} pos0_pct={:.1} neg0_pct={:.1} tie0_pct={:.1} pos_nontie_pct={:.1} mean_d0={:.4} std_d0={:.4}",
+                st.n, st.pos0_pct, st.neg0_pct, st.tie0_pct, st.pos_nontie_pct, st.mean_d0, st.std_d0
             ));
+        }
+        if pair == "Fire-Stack" {
+            for &rule in &["Fire_surv", "Fire_plan"] {
+                let d: Vec<f64> = rows
+                    .iter()
+                    .filter(|r| matches_rule_filter(r.stat, rule))
+                    .map(|r| r.scores0[pair_b] as f64 - r.scores0[pair_a] as f64)
+                    .collect();
+                if d.is_empty() {
+                    continue;
+                }
+                let st = pair_dev_stats(&d);
+                out.push(format!(
+                    "PAIR_STATS pair={pair} rule={rule} n={} pos0_pct={:.1} neg0_pct={:.1} tie0_pct={:.1} pos_nontie_pct={:.1} mean_d0={:.4} std_d0={:.4}",
+                    st.n, st.pos0_pct, st.neg0_pct, st.tie0_pct, st.pos_nontie_pct, st.mean_d0, st.std_d0
+                ));
+            }
         }
     }
     out
@@ -2933,7 +2998,7 @@ mod tests {
     const TEST_CFG_KEYS: &[&str] = &[
         "V3_FC_THETA", "V3_THETA", "V3_PLAN", "V3_PLANW", "V3_PRED", "V3_PRED_THR",
         "V3_PRED_THR_RE", "V3_PRED_THR_LATE", "V3_REUSE", "V3_TIMECAP", "V3_MAXH", "V3_VNET",
-        "V3_VNET_WAIT", "V3_VNET_SCOPE", "V3_SURV", "V3_TRIG", "V3_FIRE", "V3_STARTS",
+        "V3_VNET_WAIT", "V3_VNET_SCOPE", "V3_SURV", "V3_TRIG", "V3_TRIG_MIN", "V3_FIRE", "V3_STARTS",
         "V3_PC", "V3_NFORK", "V3_ABORT", "V3_SVETO", "V3_CAND_STACK_NODES", "V3_CAND_STACK_K",
         "V3_CAND_ABORT_NODES", "V3_RETRIG", "V3_REXEC", "V3_REND", "V3_PC_NODES", "V3_PC_LINES",
         "V3_PC_DBG",
@@ -4386,13 +4451,275 @@ mod tests {
         assert_eq!(lines, expect_lines);
         let plines = pair_stats_lines(&synth);
         assert!(plines.iter().any(|l| l
-            == "PAIR_STATS pair=Start-Normal rule=all n=2 pos0_pct=50.0 neg0_pct=50.0 tie0_pct=0.0 mean_d0=0.1500 std_d0=0.3500"));
+            == "PAIR_STATS pair=Start-Normal rule=all n=2 pos0_pct=50.0 neg0_pct=50.0 tie0_pct=0.0 pos_nontie_pct=50.0 mean_d0=0.1500 std_d0=0.3500"));
         assert!(plines.iter().any(|l| l
-            == "PAIR_STATS pair=Start-Normal rule=Normal n=1 pos0_pct=100.0 neg0_pct=0.0 tie0_pct=0.0 mean_d0=0.5000 std_d0=0.0000"));
+            == "PAIR_STATS pair=Start-Normal rule=Normal n=1 pos0_pct=100.0 neg0_pct=0.0 tie0_pct=0.0 pos_nontie_pct=100.0 mean_d0=0.5000 std_d0=0.0000"));
         assert!(plines.iter().any(|l| l
-            == "PAIR_STATS pair=Start-Normal rule=StartStack n=1 pos0_pct=0.0 neg0_pct=100.0 tie0_pct=0.0 mean_d0=-0.2000 std_d0=0.0000"));
+            == "PAIR_STATS pair=Start-Normal rule=StartStack n=1 pos0_pct=0.0 neg0_pct=100.0 tie0_pct=0.0 pos_nontie_pct=0.0 mean_d0=-0.2000 std_d0=0.0000"));
 
         let _ = std::fs::remove_dir_all(&root);
         restore_cfg(&saved);
+    }
+
+    #[test]
+    fn build_sample_surv_fire_marks_stack_dies_and_encodes_offset_287() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        v3core::cfg::set("V3_VNET_WAIT", Some("0"));
+        v3core::cfg::set("V3_CAND_STACK_NODES", Some("200"));
+        v3core::cfg::set("V3_CAND_ABORT_NODES", Some("200"));
+        let (mut sw, _info) = make_switch("own1", 600, 99, None, 20);
+        sw.chooser = None;
+        let mut bots: [Box<dyn Bot>; 2] = [Box::new(sw), Box::new(FirstMoveBot)];
+        let cfg = MatchConfig {
+            preview: 5,
+            time_cap_ms: 20_000,
+            seed: 0x1234_5678,
+            start: None,
+            reseed: None,
+        };
+        let st = match_start(&mut bots, &cfg);
+        {
+            let s = sw_of(&mut bots[0]);
+            s.chooser = None;
+            s.mode = Mode::Stack;
+            s.sp = 0;
+            s.stack.w.st_well = 3;
+        }
+        let pre: Pre = (bots, st);
+        let sb0 = build_sample(&pre, 0, 0x1234_5678, 0, Kind::StackStep, 0, 0, 0, false, false)
+            .expect("baseline stack sample");
+        let sb1 = build_sample(&pre, 0, 0x1234_5678, 0, Kind::StackStep, 0, 0, 0, false, true)
+            .expect("surv_fire stack sample");
+        assert_eq!(sb0.cands.len(), sb1.cands.len());
+        assert!(sb1.cands.iter().any(|c| c.1.mode == CandMode::Stack), "need Stack candidates");
+        assert!(sb1.cands.iter().any(|c| c.1.mode == CandMode::Fire), "need Fire candidate");
+        for ((_, c0), (_, c1)) in sb0.cands.iter().zip(sb1.cands.iter()) {
+            assert_eq!(c0.mode, c1.mode);
+            match c1.mode {
+                CandMode::Stack => {
+                    assert!(c1.dies, "surv_fire must set dies on every Stack candidate")
+                }
+                CandMode::Fire | CandMode::Abort => {
+                    assert_eq!(c0.dies, c1.dies, "{:?} dies must be unaffected", c1.mode)
+                }
+                _ => {}
+            }
+        }
+        let dies_off = v3core::encode::CAND_MODES
+            + 8
+            + v3core::encode::PLANE
+            + v3core::encode::COLSUM
+            + 2;
+        assert_eq!(dies_off, 287, "layout v5 dies offset");
+        let mut saw_stack = false;
+        let mut saw_surv_fire = false;
+        for (_, ci) in &sb1.cands {
+            let mut out = Vec::new();
+            encode_cand(ci, &mut out);
+            assert_eq!(out.len(), CAND);
+            if ci.mode == CandMode::Stack {
+                assert_eq!(out[dies_off], 1.0, "Stack dies bit must encode as 1.0");
+                saw_stack = true;
+            } else if ci.mode == CandMode::Fire && !ci.dies {
+                assert_eq!(out[dies_off], 0.0, "surviving Fire dies bit must encode as 0.0");
+                saw_surv_fire = true;
+            }
+        }
+        assert!(saw_stack);
+        assert!(saw_surv_fire, "expected a surviving Fire candidate on the empty board");
+        restore_cfg(&saved);
+    }
+
+    #[test]
+    fn boundary_start_rule_captures_opening_startstack_and_rule_chosen() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        v3core::cfg::set("V3_TIMECAP", Some("5000"));
+        v3core::cfg::set("V3_TRIG", Some("99"));
+        v3core::cfg::set("V3_TRIG_MIN", Some("0"));
+        v3core::cfg::set("V3_CAND_STACK_NODES", Some("200"));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/modefork_tests")
+            .join(format!("opening_start_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut args = near_test_args(root.clone(), None);
+        args.games = 1;
+        args.threads = 1;
+        args.seed0 = 7;
+        args.k = 1;
+        args.horizon_ms = 500;
+        args.rollout_nodes = 100;
+        args.max_per_game = 1;
+        args.kinds = Kinds::Normal;
+        args.normal_t_min = 5_000;
+        args.normal_t_max = 150_000;
+        args.score = ScoreMode::Emp;
+        args.agree = false;
+        args.boundary_sample = true;
+        args.start_rule_limit = 1;
+        args.fire_rule_limit = 0;
+        args.stack_min_sp = 2;
+        args.rollout_pred_stride = 1;
+        args.rollout_surv_min_h = 0;
+        args.opp_pred_stride = 1;
+        let (r, log) = run_full(&args).expect("opening boundary run");
+        assert!(r.positions >= 1, "no boundary positions sampled");
+        let p0 = log
+            .iter()
+            .find(|p| {
+                p.kind == Kind::NormalStart
+                    && p.rule_mode == CandMode::StartStack
+                    && p.t == 0
+            })
+            .expect("opening StartStack at t_dec=0 must be captured even with normal_t_min=5000");
+        assert_eq!(p0.rule_mode, CandMode::StartStack);
+        assert_eq!(p0.fire_stop_reason, 0);
+        let files = shard_files(&root);
+        assert_eq!(files.len(), 1, "expected exactly one shard");
+        let b = std::fs::read(&files[0]).unwrap();
+        let mut off = azdata::HEADER_BYTES;
+        let mut found_t0 = false;
+        let mut nrec = 0usize;
+        while off < b.len() {
+            let n_cands = u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize;
+            let chosen = u32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap()) as usize;
+            let flags = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap());
+            let t_ms = u32::from_le_bytes(b[off + 12..off + 16].try_into().unwrap());
+            assert!(flags & FLAG_HAS_CAND_WDL != 0, "record missing FLAG_HAS_CAND_WDL");
+            let cand_base = off + 28 + 4 * N_AUX + 4 * STATE;
+            let modes: Vec<usize> = (0..n_cands)
+                .map(|ci| {
+                    let base = cand_base + ci * CAND * 4;
+                    let mut best = 0usize;
+                    let mut bestv = f32::NEG_INFINITY;
+                    for k in 0..v3core::encode::CAND_MODES {
+                        let v = f32::from_le_bytes(
+                            b[base + 4 * k..base + 4 * k + 4].try_into().unwrap(),
+                        );
+                        if v > bestv {
+                            bestv = v;
+                            best = k;
+                        }
+                    }
+                    best
+                })
+                .collect();
+            if t_ms == 0 {
+                found_t0 = true;
+                assert_eq!(
+                    modes.get(chosen).copied(),
+                    Some(CandMode::StartStack as usize),
+                    "Record.chosen must point at the observed StartStack rule candidate"
+                );
+                assert_eq!(
+                    Some(chosen),
+                    modes.iter().position(|&m| m == CandMode::StartStack as usize),
+                    "Record.chosen must equal sb.opts' rule candidate index"
+                );
+            }
+            off = cand_base + 4 * n_cands * CAND + 4 * n_cands;
+            if flags & FLAG_HAS_CAND_WDL != 0 {
+                off += 12 * n_cands;
+            }
+            nrec += 1;
+        }
+        assert_eq!(off, b.len(), "trailing bytes in shard");
+        assert!(found_t0 && nrec >= 1, "missing opening record");
+        let _ = std::fs::remove_dir_all(&root);
+        restore_cfg(&saved);
+    }
+
+    #[test]
+    fn fire_surv_fire_plan_and_pos_nontie_stats() {
+        let mk = |rule_mode: CandMode,
+                  fire_stop_reason: u8,
+                  opt_names: Vec<&'static str>,
+                  opt_emp: Vec<[u64; 3]>,
+                  scores0: Vec<f32>| PosStat {
+            game: 0,
+            dec: 0,
+            t: 0,
+            side: 0,
+            kind: Kind::StackStep,
+            rule_mode,
+            fire_stop_reason,
+            sp: 2,
+            has_pc: false,
+            pc_follow_hits: 0,
+            leaf: 0,
+            futures: 0,
+            elapsed: 0.0,
+            scores0,
+            scores1: Vec::new(),
+            ctrl_scores0: Vec::new(),
+            ctrl_scores1: Vec::new(),
+            near_futures: 0,
+            near_kills: 0,
+            near_dies: 0,
+            near_alive: 0,
+            near_abs_datk_sum: 0.0,
+            near_me_danger_sum: 0.0,
+            near_opp_danger_sum: 0.0,
+            near_max_ren_sum: 0.0,
+            opt_emp,
+            opt_names,
+        };
+        let f1 = mk(
+            CandMode::Fire,
+            12,
+            vec!["stack", "fire", "abort"],
+            vec![[1, 2, 1], [2, 1, 1], [0, 3, 1]],
+            vec![0.0, 0.5, -0.5],
+        );
+        let f2 = mk(
+            CandMode::Fire,
+            13,
+            vec!["stack", "fire", "abort"],
+            vec![[2, 0, 2], [1, 1, 2], [1, 2, 1]],
+            vec![0.2, 0.0, 0.1],
+        );
+        let synth = vec![f1, f2];
+        let lines = emp_stats_lines(&synth, 3.0);
+        let surv: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("EMP_STATS kind=stack_step rule=Fire_surv "))
+            .collect();
+        let plan: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("EMP_STATS kind=stack_step rule=Fire_plan "))
+            .collect();
+        let want_surv = vec![
+            "EMP_STATS kind=stack_step rule=Fire_surv positions=1 opt=stack futures=4 kill_pct=25.0 die_pct=50.0 alive_pct=25.0 mean_s=-1.2500",
+            "EMP_STATS kind=stack_step rule=Fire_surv positions=1 opt=fire futures=4 kill_pct=50.0 die_pct=25.0 alive_pct=25.0 mean_s=-0.2500",
+            "EMP_STATS kind=stack_step rule=Fire_surv positions=1 opt=abort futures=4 kill_pct=0.0 die_pct=75.0 alive_pct=25.0 mean_s=-2.2500",
+        ];
+        let want_plan = vec![
+            "EMP_STATS kind=stack_step rule=Fire_plan positions=1 opt=stack futures=4 kill_pct=50.0 die_pct=0.0 alive_pct=50.0 mean_s=0.5000",
+            "EMP_STATS kind=stack_step rule=Fire_plan positions=1 opt=fire futures=4 kill_pct=25.0 die_pct=25.0 alive_pct=50.0 mean_s=-0.5000",
+            "EMP_STATS kind=stack_step rule=Fire_plan positions=1 opt=abort futures=4 kill_pct=25.0 die_pct=50.0 alive_pct=25.0 mean_s=-1.2500",
+        ];
+        assert_eq!(
+            surv.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            want_surv
+        );
+        assert_eq!(
+            plan.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            want_plan
+        );
+        let plines = pair_stats_lines(&synth);
+        assert!(plines.iter().any(|l| l
+            == "PAIR_STATS pair=Fire-Stack rule=all n=2 pos0_pct=50.0 neg0_pct=50.0 tie0_pct=0.0 pos_nontie_pct=50.0 mean_d0=0.1500 std_d0=0.3500"));
+        assert!(plines.iter().any(|l| l
+            == "PAIR_STATS pair=Fire-Stack rule=Fire_surv n=1 pos0_pct=100.0 neg0_pct=0.0 tie0_pct=0.0 pos_nontie_pct=100.0 mean_d0=0.5000 std_d0=0.0000"));
+        assert!(plines.iter().any(|l| l
+            == "PAIR_STATS pair=Fire-Stack rule=Fire_plan n=1 pos0_pct=0.0 neg0_pct=100.0 tie0_pct=0.0 pos_nontie_pct=0.0 mean_d0=-0.2000 std_d0=0.0000"));
+        assert!(plines.iter().any(|l| l
+            == "PAIR_STATS pair=Fire-Stack rule=Stack n=0 pos0_pct=0.0 neg0_pct=0.0 tie0_pct=0.0 pos_nontie_pct=0.0 mean_d0=0.0000 std_d0=0.0000"));
+        let st_tie = pair_dev_stats(&[0.5, -0.2, 0.0]);
+        assert_eq!(st_tie.n, 3);
+        assert!((st_tie.pos_nontie_pct - 50.0).abs() < 1e-9);
+        let st_zero = pair_dev_stats(&[0.0, 0.0]);
+        assert_eq!(st_zero.pos_nontie_pct, 0.0);
     }
 }

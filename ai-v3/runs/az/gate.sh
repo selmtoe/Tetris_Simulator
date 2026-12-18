@@ -18,9 +18,9 @@
 #   THREADS (default: nproc), SEED (seed0 override), OUT_DIR,
 #   GATE_ME, GATE_OPP (bot spec overrides), GATE_BASE_VNET (baseline weights .az; default unset = rule chooser),
 #   GATE_BASE_ONLY=1 (run only the baseline pass; no candidate weights needed),
-#   V3_VNET_LAMBDA / V3_VNET_EPS / V3_VNET_SCOPE / V3_VNET_WAIT / V3_VNET_POL_W / V3_VNET_MAX_DLOSS
-#     (passed through to the chooser unchanged; defaults lambda=3 eps=0 scope=all wait=0 pol_w=0 max_dloss=0.02;
-#      unset defensively for the baseline pass),
+#   V3_VNET_LAMBDA / V3_VNET_EPS / V3_VNET_SCOPE / V3_VNET_WAIT / V3_VNET_POL_W / V3_VNET_MAX_DLOSS / V3_VNET_PC
+#     (passed through to the chooser unchanged; defaults lambda=3 eps=0 scope=all wait=0 pol_w=0 max_dloss=0.02
+#      pc=1; unset defensively for the baseline pass),
 #   $OUT/gate_meta.txt records ME/GATE_OPP/WEIGHTS/BASE_VNET/SEED0/GAMES/NODES and all V3_VNET_* env values,
 #   GATE_MAX_DRAW_DELTA / GATE_MIN_REN_RATIO (gate_stats guards; defaults 0.08 / 0.50),
 #   GATE_BIN (override the abortfork binary path; mainly for tests),
@@ -167,6 +167,7 @@ write_gate_meta() {
         printf 'V3_VNET_WAIT=%s\n' "${V3_VNET_WAIT-<unset>}"
         printf 'V3_VNET_POL_W=%s\n' "${V3_VNET_POL_W-<unset>}"
         printf 'V3_VNET_MAX_DLOSS=%s\n' "${V3_VNET_MAX_DLOSS-<unset>}"
+        printf 'V3_VNET_PC=%s\n' "${V3_VNET_PC-<unset>}"
         printf 'V3_VNET_LAMBDA=%s\n' "${V3_VNET_LAMBDA-<unset>}"
         printf 'V3_VNET_EPS=%s\n' "${V3_VNET_EPS-<unset>}"
     } > "$meta" || return 1
@@ -186,7 +187,7 @@ run_pass() {
         write_gate_meta "$odir" || return 1
         ( export V3_VNET="$vnet"; "$BIN" "$ME" "$opp" "$games" "$seed0" 0 "$THREADS" 1 0 "$rows" "$csv" ) > "$log" 2>&1
     else
-        ( unset V3_VNET V3_VNET_SCOPE V3_VNET_WAIT V3_VNET_POL_W V3_VNET_MAX_DLOSS V3_VNET_LAMBDA V3_VNET_EPS; "$BIN" "$ME" "$opp" "$games" "$seed0" 0 "$THREADS" 1 0 "$rows" "$csv" ) > "$log" 2>&1
+        ( unset V3_VNET V3_VNET_SCOPE V3_VNET_WAIT V3_VNET_POL_W V3_VNET_MAX_DLOSS V3_VNET_LAMBDA V3_VNET_EPS V3_VNET_PC; "$BIN" "$ME" "$opp" "$games" "$seed0" 0 "$THREADS" 1 0 "$rows" "$csv" ) > "$log" 2>&1
     fi
     local st=$?
     if [ "$st" -ne 0 ]; then
@@ -251,7 +252,7 @@ run_pair() {
 }
 
 echo "gate: games=$GAMES nodes=$NODES seed0=$SEED0 threads=$THREADS"
-echo "gate: candidate  $ME  (V3_VNET=${WEIGHTS:-<none>} lambda=${V3_VNET_LAMBDA:-3} eps=${V3_VNET_EPS:-0} scope=${V3_VNET_SCOPE:-all} wait=${V3_VNET_WAIT:-0} pol_w=${V3_VNET_POL_W:-0} max_dloss=${V3_VNET_MAX_DLOSS:-0.02})"
+echo "gate: candidate  $ME  (V3_VNET=${WEIGHTS:-<none>} lambda=${V3_VNET_LAMBDA:-3} eps=${V3_VNET_EPS:-0} scope=${V3_VNET_SCOPE:-all} wait=${V3_VNET_WAIT:-0} pol_w=${V3_VNET_POL_W:-0} max_dloss=${V3_VNET_MAX_DLOSS:-0.02} pc=${V3_VNET_PC:-1})"
 echo "gate: baseline   V3_VNET=${BASE_VNET:-<unset>}"
 echo "gate: opponent   ${GATE_OPP}"
 echo "gate: output     $OUT"
