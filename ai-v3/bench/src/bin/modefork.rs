@@ -80,6 +80,27 @@ impl Kinds {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScoreMode {
+    Wdl,
+    Near,
+}
+impl ScoreMode {
+    fn parse(s: &str) -> Result<ScoreMode, String> {
+        match s {
+            "wdl" => Ok(ScoreMode::Wdl),
+            "near" => Ok(ScoreMode::Near),
+            _ => Err(format!("--score: expected wdl|near, got {s:?}")),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            ScoreMode::Wdl => "wdl",
+            ScoreMode::Near => "near",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Args {
     games: usize,
@@ -104,6 +125,14 @@ struct Args {
     normal_t_min: u32,
     normal_t_max: u32,
     overwrite: bool,
+    score: ScoreMode,
+    near_atk_w: f32,
+    near_atk_scale: f32,
+    near_me_danger_w: f32,
+    near_opp_danger_w: f32,
+    near_ren_w: f32,
+    rollout_pred_stride: u32,
+    rollout_surv_min_h: u32,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -129,8 +158,8 @@ fn parse_args() -> Result<Args, String> {
         opp: DEFAULT_OPP.to_string(),
         vnet: None,
         k: 4,
-        horizon_ms: 15_000,
-        rollout_nodes: 6000,
+        horizon_ms: 25_000,
+        rollout_nodes: 3000,
         max_per_game: 4,
         kinds: Kinds::Both,
         lambda: 3.0,
@@ -139,10 +168,18 @@ fn parse_args() -> Result<Args, String> {
         shard_games: 50,
         allow_bare_env: false,
         normal_skip_n: 6,
-        max_pc_per_game: 1,
+        max_pc_per_game: 0,
         normal_t_min: 5_000,
         normal_t_max: 150_000,
         overwrite: false,
+        score: ScoreMode::Near,
+        near_atk_w: 0.40,
+        near_atk_scale: 20.0,
+        near_me_danger_w: 0.60,
+        near_opp_danger_w: 0.25,
+        near_ren_w: 0.0,
+        rollout_pred_stride: 4,
+        rollout_surv_min_h: 10,
     };
     let num = |v: &str, key: &str| -> Result<u64, String> {
         v.parse::<u64>().map_err(|_| format!("{key}: bad number {v:?}"))
@@ -188,6 +225,14 @@ fn parse_args() -> Result<Args, String> {
             "--max-pc-per-game" => a.max_pc_per_game = num(v, key)? as usize,
             "--normal-t-min" => a.normal_t_min = num(v, key)? as u32,
             "--normal-t-max" => a.normal_t_max = num(v, key)? as u32,
+            "--score" => a.score = ScoreMode::parse(v)?,
+            "--near-atk-w" => a.near_atk_w = v.parse().map_err(|_| format!("--near-atk-w: bad value {v:?}"))?,
+            "--near-atk-scale" => a.near_atk_scale = v.parse().map_err(|_| format!("--near-atk-scale: bad value {v:?}"))?,
+            "--near-me-danger-w" => a.near_me_danger_w = v.parse().map_err(|_| format!("--near-me-danger-w: bad value {v:?}"))?,
+            "--near-opp-danger-w" => a.near_opp_danger_w = v.parse().map_err(|_| format!("--near-opp-danger-w: bad value {v:?}"))?,
+            "--near-ren-w" => a.near_ren_w = v.parse().map_err(|_| format!("--near-ren-w: bad value {v:?}"))?,
+            "--rollout-pred-stride" => a.rollout_pred_stride = num(v, key)? as u32,
+            "--rollout-surv-min-h" => a.rollout_surv_min_h = num(v, key)? as u32,
             _ => return Err(format!("unknown option {key}")),
         }
         i += 2;
@@ -209,6 +254,22 @@ fn parse_args() -> Result<Args, String> {
     }
     if !a.lambda.is_finite() {
         return Err("--lambda must be finite".into());
+    }
+    for (name, x) in [
+        ("--near-atk-w", a.near_atk_w),
+        ("--near-me-danger-w", a.near_me_danger_w),
+        ("--near-opp-danger-w", a.near_opp_danger_w),
+        ("--near-ren-w", a.near_ren_w),
+    ] {
+        if !x.is_finite() || x < 0.0 {
+            return Err(format!("{name} must be finite and >= 0"));
+        }
+    }
+    if !a.near_atk_scale.is_finite() || a.near_atk_scale <= 0.0 {
+        return Err("--near-atk-scale must be finite and > 0".into());
+    }
+    if a.rollout_pred_stride < 1 {
+        return Err("--rollout-pred-stride must be >= 1".into());
     }
     if a.normal_t_max < a.normal_t_min {
         return Err(format!(
@@ -352,14 +413,175 @@ fn clone_bots(bots: &[Box<dyn Bot>; 2]) -> [Box<dyn Bot>; 2] {
     [bots[0].box_clone(), bots[1].box_clone()]
 }
 
+struct NoopBot;
+impl Bot for NoopBot {
+    fn name(&self) -> String { "noop".into() }
+    fn choose(&mut self, _v: &View) -> Option<Move> { None }
+    fn box_clone(&self) -> Box<dyn Bot> { Box::new(NoopBot) }
+}
+
+/// Rollout-only cost cap: temporarily raises the wrapped Switch's `surv_off` flag around one decision so
+/// V3_PRED / V3_SURV=2 work is skipped at decisions where it cannot change the outcome we need. The flag is
+/// always restored before returning; process-global `v3core::cfg` is never touched.
+struct RolloutSwitch {
+    inner: Box<dyn Bot>, // always wraps a Switch
+    forced_dec: Option<u32>,
+    pred_allow_from: u32,
+    pred_stride: u32,
+    surv_min_h: u32,
+}
+impl RolloutSwitch {
+    fn should_suppress_with(
+        forced_dec: Option<u32>,
+        pred_allow_from: u32,
+        pred_stride: u32,
+        surv_min_h: u32,
+        sw: &Switch,
+        v: &View,
+    ) -> bool {
+        if sw.surv_off {
+            return false;
+        }
+        if forced_dec == Some(sw.n) {
+            return true;
+        }
+        match sw.mode {
+            Mode::Normal => {
+                if sw.skip_at.contains(&sw.n) {
+                    return true;
+                }
+                if pred_stride > 1 {
+                    if sw.n < pred_allow_from
+                        || (sw.n - pred_allow_from) % pred_stride != 0
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            Mode::Stack => {
+                if surv_min_h == 0 {
+                    return false;
+                }
+                let me_proj_h = v.me.board.height_max().max(0) as u32 + v.me.total_incoming();
+                let opp_h = v.opp.board.height_max().max(0) as u32;
+                if me_proj_h < surv_min_h && v.opp.ren < 0 && opp_h < 12 {
+                    return true;
+                }
+                if me_proj_h < surv_min_h.saturating_add(4)
+                    && v.me.total_incoming() < 4
+                    && v.opp.ren < 0
+                    && sw.sp % 2 == 1
+                {
+                    return true;
+                }
+                false
+            }
+            Mode::Ren | Mode::Done => false,
+        }
+    }
+
+    fn should_suppress(&self, sw: &Switch, v: &View) -> bool {
+        Self::should_suppress_with(
+            self.forced_dec,
+            self.pred_allow_from,
+            self.pred_stride,
+            self.surv_min_h,
+            sw,
+            v,
+        )
+    }
+
+    fn set_surv_off(&mut self, off: bool) {
+        if let Some(sw) = self
+            .inner
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<Switch>())
+        {
+            sw.surv_off = off;
+        }
+    }
+
+    fn gated_call<R, F>(&mut self, v: &View, f: F) -> R
+    where
+        F: FnOnce(&mut Box<dyn Bot>, &View) -> R,
+    {
+        let (forced_dec, pred_allow_from, pred_stride, surv_min_h) = (
+            self.forced_dec,
+            self.pred_allow_from,
+            self.pred_stride,
+            self.surv_min_h,
+        );
+        let (prev, suppress) = {
+            let sw = self
+                .inner
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<Switch>())
+                .expect("RolloutSwitch wraps Switch");
+            let prev = sw.surv_off;
+            let suppress = !prev
+                && Self::should_suppress_with(
+                    forced_dec,
+                    pred_allow_from,
+                    pred_stride,
+                    surv_min_h,
+                    sw,
+                    v,
+                );
+            (prev, suppress)
+        };
+        if suppress {
+            self.set_surv_off(true);
+        }
+        let result = f(&mut self.inner, v);
+        self.set_surv_off(prev);
+        result
+    }
+}
+impl Bot for RolloutSwitch {
+    fn name(&self) -> String { self.inner.name() }
+    fn choose(&mut self, v: &View) -> Option<Move> {
+        self.gated_call(v, |b, v| b.choose(v))
+    }
+    fn choose_action(&mut self, v: &View) -> Option<v3core::game::Action> {
+        self.gated_call(v, |b, v| b.choose_action(v))
+    }
+    fn on_wake(&mut self, v: &View, w: &v3core::game::WakeInfo) -> v3core::game::Action {
+        self.inner.on_wake(v, w)
+    }
+    fn reset(&mut self) { self.inner.reset(); }
+    fn seed_game(&mut self, s: u64) { self.inner.seed_game(s); }
+    fn box_clone(&self) -> Box<dyn Bot> {
+        Box::new(RolloutSwitch {
+            inner: self.inner.box_clone(),
+            forced_dec: self.forced_dec,
+            pred_allow_from: self.pred_allow_from,
+            pred_stride: self.pred_stride,
+            surv_min_h: self.surv_min_h,
+        })
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
+}
+
 fn sw_of(b: &mut Box<dyn Bot>) -> &mut Switch {
-    b.as_any_mut()
-        .and_then(|a| a.downcast_mut::<Switch>())
-        .expect("switch")
+    let a = b.as_any_mut().expect("switch");
+    if a.is::<Switch>() {
+        a.downcast_mut::<Switch>().expect("switch")
+    } else if a.is::<RolloutSwitch>() {
+        let rs = a.downcast_mut::<RolloutSwitch>().expect("rollout switch");
+        sw_of(&mut rs.inner)
+    } else {
+        panic!("switch")
+    }
 }
 
 /// Cap the rollout search node budgets (Switch normal/stack/renner, CcStyleBot, PcBot's inner bot).
 fn cap_bot_nodes(bot: &mut Box<dyn Bot>, cap: usize) {
+    if let Some(rs) = bot.as_any_mut().and_then(|a| a.downcast_mut::<RolloutSwitch>()) {
+        cap_bot_nodes(&mut rs.inner, cap);
+        return;
+    }
     if let Some(sw) = bot.as_any_mut().and_then(|a| a.downcast_mut::<Switch>()) {
         if let Some(cc) = sw
             .normal
@@ -384,6 +606,56 @@ fn cap_bot_nodes(bot: &mut Box<dyn Bot>, cap: usize) {
         .and_then(|a| a.downcast_mut::<bench::pool::PcBot>())
     {
         cap_bot_nodes(&mut pc.inner, cap);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RolloutOutcome {
+    /// Some(true) = opponent died (we killed), Some(false) = we died, None = both alive or simultaneous death.
+    killed_or_died: Option<bool>,
+    both_dead: bool,
+    /// (me_atk_end - me_atk_0) - (opp_atk_end - opp_atk_0)
+    d_atk: i32,
+    /// me.board.height_max().max(0) as u32 + me.total_incoming()
+    /// NOTE: PlayerState::total_incoming() ALREADY includes pending; do NOT add pending again!
+    me_proj_h: u32,
+    /// opp.board.height_max().max(0) as u32 + opp.total_incoming()
+    opp_proj_h: u32,
+    /// Max REN index achieved by `side` strictly inside [t, t+H] (-1 if no clear).
+    max_ren: i32,
+    /// Exact WDL if winner is Some; else leaf V(s_T) when evaluated, or [0, 1, 0] otherwise.
+    wdl: [f32; 3],
+    /// Empirical within-H WDL: [1,0,0] if kill, [0,0,1] if die, [0,1,0] otherwise.
+    emp_wdl: [f32; 3],
+    /// True iff both players survived to the horizon (neither died).
+    leaf: bool,
+    follow_hits: u64,
+}
+
+/// Quadratic danger above knee 12, saturated at 22.
+fn terminal_danger(proj_h: u32) -> f32 {
+    let x = ((proj_h as f32 - 12.0) / 10.0).clamp(0.0, 1.0);
+    x * x
+}
+
+/// Near-horizon score for one rollout.
+fn near_score_one(o: &RolloutOutcome, a: &Args) -> f32 {
+    match o.killed_or_died {
+        Some(true) => 1.0,
+        Some(false) => -a.lambda,
+        None if o.both_dead => 0.0,
+        None => {
+            let s_atk = a.near_atk_w * ((o.d_atk as f32) / a.near_atk_scale).tanh();
+            let s_opp_d = a.near_opp_danger_w * terminal_danger(o.opp_proj_h);
+            let s_me_d = a.near_me_danger_w * terminal_danger(o.me_proj_h);
+            let s_ren = if a.near_ren_w > 0.0 {
+                let r = o.max_ren.clamp(0, 15) as f32 / 15.0;
+                a.near_ren_w * r
+            } else {
+                0.0
+            };
+            s_atk + s_opp_d - s_me_d + s_ren
+        }
     }
 }
 
@@ -533,7 +805,17 @@ fn first_mode(cands: &[(Move, CandInfo)], m: CandMode) -> Option<usize> {
 
 /// Build the exact candidate list (`sw.candidates(&v)`), tools and state at the paused pre state, and pick the
 /// representative candidate index of every forked option.
-fn build_sample(pre: &Pre, game: usize, seed: u64, side: usize, kind: Kind, t_dec: u32, dec: u32, sp: u32) -> Option<SampleBase> {
+fn build_sample(
+    pre: &Pre,
+    game: usize,
+    seed: u64,
+    side: usize,
+    kind: Kind,
+    t_dec: u32,
+    dec: u32,
+    sp: u32,
+    include_pc: bool,
+) -> Option<SampleBase> {
     let v = View {
         me: &pre.1.ps[side],
         opp: &pre.1.ps[1 - side],
@@ -551,9 +833,11 @@ fn build_sample(pre: &Pre, game: usize, seed: u64, side: usize, kind: Kind, t_de
             let start = first_mode(&cands, CandMode::StartStack)?;
             opts.push(ForkOpt { name: "normal", ci: normal, mv: cands[normal].0, mode: CandMode::Normal, pc_pieces: 0 });
             opts.push(ForkOpt { name: "start_stack", ci: start, mv: cands[start].0, mode: CandMode::StartStack, pc_pieces: 0 });
-            if let Some(pc) = first_mode(&cands, CandMode::Pc) {
-                let pieces = bench::pc::plan_now(v.me, v.now).map_or(0, |pl| pl.pieces);
-                opts.push(ForkOpt { name: "pc", ci: pc, mv: cands[pc].0, mode: CandMode::Pc, pc_pieces: pieces });
+            if include_pc {
+                if let Some(pc) = first_mode(&cands, CandMode::Pc) {
+                    let pieces = bench::pc::plan_now(v.me, v.now).map_or(0, |pl| pl.pieces);
+                    opts.push(ForkOpt { name: "pc", ci: pc, mv: cands[pc].0, mode: CandMode::Pc, pc_pieces: pieces });
+                }
             }
         }
         Kind::StackStep => {
@@ -595,29 +879,14 @@ fn advantage_scores(forked: &[(usize, [f32; 3])], lambda: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Soft WDL targets and Boltzmann policy over the forked candidates only. Every non-forked candidate gets
-/// `cand_wdl = [-1, -1, -1]` and `POLICY_MASK` (-1.0).
-fn target_arrays(
-    n_cands: usize,
-    forked: &[(usize, [f32; 3])],
-    lambda: f32,
-    tau: f32,
-) -> (Vec<f32>, Vec<f32>) {
+/// Boltzmann policy over explicit `(candidate_index, score)` pairs. Every entry not present in `scored` is
+/// masked with `POLICY_MASK` (-1.0).
+fn boltzmann_policy(n_cands: usize, scored: &[(usize, f32)], tau: f32) -> Vec<f32> {
     let mut policy = vec![POLICY_MASK; n_cands];
-    let mut cand_wdl = vec![-1.0f32; n_cands * 3];
-    for &(ci, y) in forked {
-        if ci >= n_cands {
-            continue;
-        }
-        cand_wdl[3 * ci] = y[0];
-        cand_wdl[3 * ci + 1] = y[1];
-        cand_wdl[3 * ci + 2] = y[2];
+    if scored.is_empty() {
+        return policy;
     }
-    if forked.is_empty() {
-        return (policy, cand_wdl);
-    }
-    let scores = advantage_scores(forked, lambda);
-    let scaled: Vec<f64> = scores.iter().map(|&s| s as f64 / tau as f64).collect();
+    let scaled: Vec<f64> = scored.iter().map(|&(_, s)| s as f64 / tau as f64).collect();
     let m = scaled.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let mut e: Vec<f64> = scaled.iter().map(|&x| (x - m).exp()).collect();
     let z: f64 = e.iter().sum();
@@ -631,15 +900,53 @@ fn target_arrays(
             *x = 1.0 / n;
         }
     }
-    for (k, &(ci, _)) in forked.iter().enumerate() {
+    for (k, &(ci, _)) in scored.iter().enumerate() {
         if ci < n_cands {
             policy[ci] = e[k] as f32;
         }
     }
+    policy
+}
+
+/// Soft WDL targets and Boltzmann policy over the forked candidates only. Every non-forked candidate gets
+/// `cand_wdl = [-1, -1, -1]` and `POLICY_MASK` (-1.0).
+fn target_arrays_with_scores(
+    n_cands: usize,
+    scored: &[(usize, f32)],
+    cand_wdls: &[(usize, [f32; 3])],
+    tau: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut cand_wdl = vec![-1.0f32; n_cands * 3];
+    for &(ci, y) in cand_wdls {
+        if ci >= n_cands {
+            continue;
+        }
+        cand_wdl[3 * ci] = y[0];
+        cand_wdl[3 * ci + 1] = y[1];
+        cand_wdl[3 * ci + 2] = y[2];
+    }
+    let policy = boltzmann_policy(n_cands, scored, tau);
     (policy, cand_wdl)
 }
 
-/// Evaluates one rollout branch. Returns (WDL y, reached horizon alive = leaf, pc follow hits).
+/// Backwards-compatible WDL target helper (existing unit test calls this directly).
+fn target_arrays(
+    n_cands: usize,
+    forked: &[(usize, [f32; 3])],
+    lambda: f32,
+    tau: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let scores = advantage_scores(forked, lambda);
+    let scored: Vec<(usize, f32)> = forked
+        .iter()
+        .zip(scores.iter())
+        .map(|(&(ci, _), &s)| (ci, s))
+        .collect();
+    target_arrays_with_scores(n_cands, &scored, forked, tau)
+}
+
+/// Evaluates one rollout branch and returns its near-horizon outcome (with exact or leaf WDL according to
+/// `--score` / `--agree` gating).
 fn rollout_one(
     pre: &Pre,
     sb: &SampleBase,
@@ -650,10 +957,11 @@ fn rollout_one(
     net: &Option<Arc<VNet>>,
     scratch: &mut Scratch,
     stats: &SharedStats,
-) -> ([f32; 3], bool, u64) {
+) -> RolloutOutcome {
     let mut bots = clone_bots(&pre.0);
     let mut st = pre.1.clone();
     st.tl = None;
+    st.ps[sb.side].max_ren = -1;
     redraw_now(&mut st, chance);
     cap_bot_nodes(&mut bots[0], a.rollout_nodes);
     cap_bot_nodes(&mut bots[1], a.rollout_nodes);
@@ -674,6 +982,42 @@ fn rollout_one(
             pc_follow_left: pc_follow_left.clone(),
         }));
         push_normal_skip_window(&mut sw.skip_at, sb.kind, opt.mode, sb.dec, a.normal_skip_n);
+    }
+    if a.rollout_pred_stride > 1 || a.rollout_surv_min_h > 0 {
+        let allow_from = if sb.kind == Kind::NormalStart && opt.mode == CandMode::Normal {
+            sb.dec.saturating_add(a.normal_skip_n)
+        } else {
+            sb.dec
+        };
+        for idx in 0..2 {
+            let is_switch = bots[idx]
+                .as_any_mut()
+                .and_then(|x| x.downcast_mut::<Switch>())
+                .is_some();
+            if is_switch {
+                let old = std::mem::replace(&mut bots[idx], Box::new(NoopBot));
+                let (forced_dec, pred_allow_from) = if idx == sb.side {
+                    (Some(sb.dec), allow_from)
+                } else {
+                    (None, 0)
+                };
+                bots[idx] = Box::new(RolloutSwitch {
+                    inner: old,
+                    forced_dec,
+                    pred_allow_from,
+                    pred_stride: a.rollout_pred_stride,
+                    surv_min_h: a.rollout_surv_min_h,
+                });
+            }
+        }
+        debug_assert!(
+            (0..2).all(|i| {
+                !bots[i]
+                    .as_any_mut()
+                    .and_then(|x| x.downcast_mut::<Switch>())
+                    .is_some()
+            })
+        );
     }
     let rcfg = MatchConfig {
         preview: base_cfg.preview,
@@ -698,27 +1042,63 @@ fn rollout_one(
     if follow_hits > 0 {
         stats.pc_follow_hits.fetch_add(follow_hits, Ordering::Relaxed);
     }
+
+    let d_atk = (st.ps[sb.side].attack_total as i32 - sb.base_attack.0 as i32)
+        - (st.ps[1 - sb.side].attack_total as i32 - sb.base_attack.1 as i32);
+    let me_proj_h = st.ps[sb.side].board.height_max().max(0) as u32
+        + st.ps[sb.side].total_incoming();
+    let opp_proj_h = st.ps[1 - sb.side].board.height_max().max(0) as u32
+        + st.ps[1 - sb.side].total_incoming();
+    let max_ren = st.ps[sb.side].max_ren;
+
+    let mut killed_or_died: Option<bool> = None;
+    let mut both_dead = false;
+    let mut emp_wdl = [0.0, 1.0, 0.0];
+    let mut leaf = false;
+    let mut wdl = [0.0, 1.0, 0.0];
     if r.winner == Some(sb.side) {
-        return ([1.0, 0.0, 0.0], false, follow_hits);
-    }
-    if r.winner == Some(1 - sb.side) {
-        return ([0.0, 0.0, 1.0], false, follow_hits);
-    }
-    // Neither player died before t + horizon_ms: leaf evaluation V(s_T) on the terminal View.
-    let leaf_now = r.time_ms;
-    let leaf_view = View {
-        me: &st.ps[sb.side],
-        opp: &st.ps[1 - sb.side],
-        now: leaf_now,
-    };
-    if let Some(net) = net {
-        let leaf_tools = sw_of(&mut bots[sb.side]).encode_tools(&leaf_view, Default::default());
-        let mut leaf_state = Vec::with_capacity(STATE);
-        encode_state(leaf_view.me, leaf_view.opp, leaf_now, &leaf_tools, &mut leaf_state);
-        let so = net.eval_state(&leaf_state, scratch);
-        (wdl_probs(&so.v_wdl), true, follow_hits)
+        killed_or_died = Some(true);
+        emp_wdl = [1.0, 0.0, 0.0];
+        wdl = [1.0, 0.0, 0.0];
+    } else if r.winner == Some(1 - sb.side) {
+        killed_or_died = Some(false);
+        emp_wdl = [0.0, 0.0, 1.0];
+        wdl = [0.0, 0.0, 1.0];
+    } else if !st.ps[sb.side].alive && !st.ps[1 - sb.side].alive {
+        both_dead = true;
+        emp_wdl = [0.0, 1.0, 0.0];
+        wdl = [0.0, 1.0, 0.0];
     } else {
-        ([0.0, 1.0, 0.0], true, follow_hits)
+        // Both alive at t + H: leaf-evaluate only for WDL scoring or the dual-score control.
+        leaf = true;
+        if let Some(net) = net {
+            if a.score == ScoreMode::Wdl || a.agree {
+                let leaf_now = r.time_ms;
+                let leaf_view = View {
+                    me: &st.ps[sb.side],
+                    opp: &st.ps[1 - sb.side],
+                    now: leaf_now,
+                };
+                let leaf_tools = sw_of(&mut bots[sb.side]).encode_tools(&leaf_view, Default::default());
+                let mut leaf_state = Vec::with_capacity(STATE);
+                encode_state(leaf_view.me, leaf_view.opp, leaf_now, &leaf_tools, &mut leaf_state);
+                let so = net.eval_state(&leaf_state, scratch);
+                wdl = wdl_probs(&so.v_wdl);
+            }
+        }
+    }
+
+    RolloutOutcome {
+        killed_or_died,
+        both_dead,
+        d_atk,
+        me_proj_h,
+        opp_proj_h,
+        max_ren,
+        wdl,
+        emp_wdl,
+        leaf,
+        follow_hits,
     }
 }
 
@@ -737,6 +1117,16 @@ struct PosStat {
     elapsed: f64,
     scores0: Vec<f32>,
     scores1: Vec<f32>,
+    ctrl_scores0: Vec<f32>,
+    ctrl_scores1: Vec<f32>,
+    near_futures: u64,
+    near_kills: u64,
+    near_dies: u64,
+    near_alive: u64,
+    near_abs_datk_sum: f64,
+    near_me_danger_sum: f64,
+    near_opp_danger_sum: f64,
+    near_max_ren_sum: f64,
 }
 
 struct GameEval {
@@ -760,56 +1150,120 @@ fn evaluate_sample(
 ) -> GameEval {
     let passes: u32 = if a.agree { 2 } else { 1 };
     let n_cands = sb.cands.len();
+    let ctrl_mode = if a.agree {
+        match a.score {
+            ScoreMode::Near if net.is_some() => Some(ScoreMode::Wdl),
+            ScoreMode::Wdl => Some(ScoreMode::Near),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut recs: Vec<Record> = Vec::new();
     let mut scores_by_pass: Vec<Vec<f32>> = Vec::new();
+    let mut ctrl_scores_by_pass: Vec<Vec<f32>> = Vec::new();
     let mut leaf_total = 0u64;
     let mut futures_total = 0u64;
     let mut pc_follow_total = 0u64;
+    let mut near_futures = 0u64;
+    let mut near_kills = 0u64;
+    let mut near_dies = 0u64;
+    let mut near_alive = 0u64;
+    let mut near_abs_datk_sum = 0.0f64;
+    let mut near_me_danger_sum = 0.0f64;
+    let mut near_opp_danger_sum = 0.0f64;
+    let mut near_max_ren_sum = 0.0f64;
     let t0 = std::time::Instant::now();
+    let k = a.k as u32;
+    let inv = 1.0 / k as f64;
     for pass in 0..passes {
         let pb = pass_base(CHANCE_BASE, pass);
-        let mut sum_y = vec![[0.0f64; 3]; n_cands];
-        let k = a.k as u32;
+        let mut sum_wdl = vec![[0.0f64; 3]; n_cands];
+        let mut sum_emp = vec![[0.0f64; 3]; n_cands];
+        let mut sum_near = vec![0.0f64; n_cands];
         for f in 0..k {
             let cs = chance_seed(pb, sb.seed, sb.dec, f);
             for opt in &sb.opts {
-                let (y, leaf, follow) = rollout_one(pre, sb, opt, cs, base_cfg, a, net, scratch, stats);
-                pc_follow_total += follow;
-                let s = &mut sum_y[opt.ci];
-                s[0] += y[0] as f64;
-                s[1] += y[1] as f64;
-                s[2] += y[2] as f64;
-                if leaf {
+                let o = rollout_one(pre, sb, opt, cs, base_cfg, a, net, scratch, stats);
+                pc_follow_total += o.follow_hits;
+                let y = &mut sum_wdl[opt.ci];
+                y[0] += o.wdl[0] as f64;
+                y[1] += o.wdl[1] as f64;
+                y[2] += o.wdl[2] as f64;
+                let e = &mut sum_emp[opt.ci];
+                e[0] += o.emp_wdl[0] as f64;
+                e[1] += o.emp_wdl[1] as f64;
+                e[2] += o.emp_wdl[2] as f64;
+                sum_near[opt.ci] += near_score_one(&o, a) as f64;
+                near_futures += 1;
+                match o.killed_or_died {
+                    Some(true) => near_kills += 1,
+                    Some(false) => near_dies += 1,
+                    None => {}
+                }
+                if o.leaf {
+                    near_alive += 1;
+                    near_abs_datk_sum += o.d_atk.abs() as f64;
+                    near_me_danger_sum += terminal_danger(o.me_proj_h) as f64;
+                    near_opp_danger_sum += terminal_danger(o.opp_proj_h) as f64;
                     leaf_total += 1;
                 }
+                near_max_ren_sum += o.max_ren.max(0) as f64;
                 futures_total += 1;
             }
         }
-        let forked: Vec<(usize, [f32; 3])> = sb
+        let forked_wdl: Vec<(usize, [f32; 3])> = sb
             .opts
             .iter()
             .map(|o| {
-                let m = sum_y[o.ci];
-                let inv = 1.0 / k as f64;
+                let m = sum_wdl[o.ci];
                 (o.ci, [(m[0] * inv) as f32, (m[1] * inv) as f32, (m[2] * inv) as f32])
             })
             .collect();
-        let scores = advantage_scores(&forked, a.lambda);
-        scores_by_pass.push(scores.clone());
+        let forked_emp: Vec<(usize, [f32; 3])> = sb
+            .opts
+            .iter()
+            .map(|o| {
+                let m = sum_emp[o.ci];
+                (o.ci, [(m[0] * inv) as f32, (m[1] * inv) as f32, (m[2] * inv) as f32])
+            })
+            .collect();
+        let near_scores: Vec<f32> = sb
+            .opts
+            .iter()
+            .map(|o| (sum_near[o.ci] * inv) as f32)
+            .collect();
+        let wdl_scores = advantage_scores(&forked_wdl, a.lambda);
+        let (active_scores, active_wdls) = match a.score {
+            ScoreMode::Wdl => (wdl_scores.clone(), forked_wdl.clone()),
+            ScoreMode::Near => (near_scores.clone(), forked_emp.clone()),
+        };
+        scores_by_pass.push(active_scores.clone());
+        if let Some(cm) = ctrl_mode {
+            let cs = match cm {
+                ScoreMode::Wdl => wdl_scores.clone(),
+                ScoreMode::Near => near_scores.clone(),
+            };
+            ctrl_scores_by_pass.push(cs);
+        }
         if pass == 0 {
-            let (policy, cand_wdl) = target_arrays(n_cands, &forked, a.lambda, a.tau);
+            let scored: Vec<(usize, f32)> = sb
+                .opts
+                .iter()
+                .zip(active_scores.iter())
+                .map(|(o, &s)| (o.ci, s))
+                .collect();
+            let (policy, cand_wdl) =
+                target_arrays_with_scores(n_cands, &scored, &active_wdls, a.tau);
             let mut cands_flat = Vec::with_capacity(n_cands * CAND);
             for (_, ci) in &sb.cands {
                 encode_cand(ci, &mut cands_flat);
             }
-            let mut chosen = sb.opts[0].ci as u32;
-            let mut best = f32::NEG_INFINITY;
-            for (j, o) in sb.opts.iter().enumerate() {
-                if scores[j] > best {
-                    best = scores[j];
-                    chosen = o.ci as u32;
-                }
-            }
+            let chosen = if active_scores.is_empty() {
+                sb.opts.first().map_or(0, |o| o.ci as u32)
+            } else {
+                sb.opts[argmax(&active_scores)].ci as u32
+            };
             let mut flags = FLAG_LABEL_VALID | FLAG_HAS_CAND_WDL;
             if sb.side == 1 {
                 flags |= FLAG_OPP_SIDE;
@@ -833,6 +1287,8 @@ fn evaluate_sample(
     let elapsed = t0.elapsed().as_secs_f64();
     let scores0 = scores_by_pass.get(0).cloned().unwrap_or_default();
     let scores1 = scores_by_pass.get(1).cloned().unwrap_or_default();
+    let ctrl_scores0 = ctrl_scores_by_pass.get(0).cloned().unwrap_or_default();
+    let ctrl_scores1 = ctrl_scores_by_pass.get(1).cloned().unwrap_or_default();
     GameEval {
         records: recs,
         side: sb.side,
@@ -852,6 +1308,16 @@ fn evaluate_sample(
             elapsed,
             scores0,
             scores1,
+            ctrl_scores0,
+            ctrl_scores1,
+            near_futures,
+            near_kills,
+            near_dies,
+            near_alive,
+            near_abs_datk_sum,
+            near_me_danger_sum,
+            near_opp_danger_sum,
+            near_max_ren_sum,
         },
     }
 }
@@ -1067,7 +1533,9 @@ fn run_game(
                         plan.next_sp_target = plan.draw_stack_target();
                     }
                     prev_sp = sp;
-                    if total < sample_cap {
+                    if total < sample_cap
+                        && t_dec.saturating_add(a.horizon_ms) <= cfg.time_cap_ms
+                    {
                         let mut kind_opt: Option<Kind> = None;
                         let mut pc_bonus = false;
                         let mut regular_stack_hit = false;
@@ -1105,7 +1573,17 @@ fn run_game(
                         if let Some(kind) = kind_opt {
                             let mut pre: Pre = (clone_bots(&bots), st.clone());
                             pre.1.tl = None;
-                            if let Some(sb) = build_sample(&pre, g, seed, side, kind, t_dec, n_dec, sp) {
+                            if let Some(sb) = build_sample(
+                                &pre,
+                                g,
+                                seed,
+                                side,
+                                kind,
+                                t_dec,
+                                n_dec,
+                                sp,
+                                a.max_pc_per_game > 0,
+                            ) {
                                 let ev = evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats);
                                 match kind {
                                     Kind::NormalStart => {
@@ -1367,7 +1845,8 @@ fn run(a: &Args) -> Result<RunStats, String> {
         0.0
     };
     println!(
-        "modefork games={} positions={} records={} leaf_eval={}/{} ({:.1}%) wall_s={:.3} core_s_per_pos={:.4} core_s_per_pos_pass={:.4} forced_exact={} forced_fallback={} forced_miss={} pc_positions={} pc_follow_hits={} shards_skipped={} skipped_games={} normal_t_median_s={:.2} stack_sp_median={:.2} stack_sp_max={}",
+        "modefork score={} games={} positions={} records={} leaf_eval={}/{} ({:.1}%) wall_s={:.3} core_s_per_pos={:.4} core_s_per_pos_pass={:.4} forced_exact={} forced_fallback={} forced_miss={} pc_positions={} pc_follow_hits={} shards_skipped={} skipped_games={} normal_t_median_s={:.2} stack_sp_median={:.2} stack_sp_max={}",
+        a.score.name(),
         a.games,
         positions,
         records,
@@ -1388,6 +1867,7 @@ fn run(a: &Args) -> Result<RunStats, String> {
         stack_sp_median,
         stack_sp_max,
     );
+    print_near_stats(&log);
     if a.agree {
         print_agree(&log, a);
     }
@@ -1500,6 +1980,66 @@ fn margin_max_second(v: &[f32]) -> f32 {
     first - second
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct NearAgg {
+    futures: u64,
+    kills: u64,
+    dies: u64,
+    alive: u64,
+    abs_datk: f64,
+    me_danger: f64,
+    opp_danger: f64,
+    max_ren: f64,
+}
+
+fn near_agg(log: &[PosStat], kind: Option<Kind>) -> NearAgg {
+    let mut agg = NearAgg::default();
+    for p in log {
+        if kind.map_or(false, |k| p.kind != k) {
+            continue;
+        }
+        agg.futures += p.near_futures;
+        agg.kills += p.near_kills;
+        agg.dies += p.near_dies;
+        agg.alive += p.near_alive;
+        agg.abs_datk += p.near_abs_datk_sum;
+        agg.me_danger += p.near_me_danger_sum;
+        agg.opp_danger += p.near_opp_danger_sum;
+        agg.max_ren += p.near_max_ren_sum;
+    }
+    agg
+}
+
+fn print_near_stats(log: &[PosStat]) {
+    for (name, kind) in [
+        ("normal_start", Some(Kind::NormalStart)),
+        ("stack_step", Some(Kind::StackStep)),
+        ("all", None),
+    ] {
+        let agg = near_agg(log, kind);
+        if agg.futures == 0 {
+            continue;
+        }
+        let f = agg.futures as f64;
+        let al = agg.alive as f64;
+        let mean_abs_datk = if agg.alive > 0 { agg.abs_datk / al } else { 0.0 };
+        let mean_me_danger = if agg.alive > 0 { agg.me_danger / al } else { 0.0 };
+        let mean_opp_danger = if agg.alive > 0 { agg.opp_danger / al } else { 0.0 };
+        println!(
+            "NEAR_STATS kind={} futures={} kill_pct={:.1} die_pct={:.1} alive_pct={:.1} mean_abs_datk={:.2} mean_me_danger={:.3} mean_opp_danger={:.3} mean_max_ren={:.2}",
+            name,
+            agg.futures,
+            100.0 * agg.kills as f64 / f,
+            100.0 * agg.dies as f64 / f,
+            100.0 * agg.alive as f64 / f,
+            mean_abs_datk,
+            mean_me_danger,
+            mean_opp_danger,
+            agg.max_ren / f,
+        );
+    }
+}
+
 struct AgreeAcc {
     n: usize,
     leaf: u64,
@@ -1518,35 +2058,184 @@ struct KindRow<'a> {
     scores1: Vec<f32>,
 }
 
-fn print_agree(log: &[PosStat], a: &Args) {
-    // Option order: normal_start [Normal, StartStack, (Pc)], stack_step [Stack, Fire, Abort].
+#[derive(Clone, Copy, Debug, Default)]
+struct PairAgreeStats {
+    n: usize,
+    pearson: Option<f64>,
+    spearman: Option<f64>,
+    sign_agree_pct: f64,
+    pos0_pct: f64,
+    margin05_n: usize,
+    margin05_agree_pct: f64,
+    mean_d0: f64,
+    std_d0: f64,
+}
+
+fn pair_agree_stats(d0: &[f64], d1: &[f64]) -> PairAgreeStats {
+    let n = d0.len().min(d1.len());
+    if n == 0 {
+        return PairAgreeStats::default();
+    }
+    let x = &d0[..n];
+    let y = &d1[..n];
+    let mut sign_same = 0usize;
+    let mut pos0 = 0usize;
+    let mut margin_n = 0usize;
+    let mut margin_same = 0usize;
+    for i in 0..n {
+        let a = x[i];
+        let b = y[i];
+        if (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0) || (a == 0.0 && b == 0.0) {
+            sign_same += 1;
+        }
+        if a > 0.0 {
+            pos0 += 1;
+        }
+        if a.abs() >= 0.05 {
+            margin_n += 1;
+            if (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0) {
+                margin_same += 1;
+            }
+        }
+    }
+    let mean = x.iter().sum::<f64>() / n as f64;
+    let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / n as f64;
+    PairAgreeStats {
+        n,
+        pearson: pearson(x, y),
+        spearman: spearman(x, y),
+        sign_agree_pct: 100.0 * sign_same as f64 / n as f64,
+        pos0_pct: 100.0 * pos0 as f64 / n as f64,
+        margin05_n: margin_n,
+        margin05_agree_pct: if margin_n > 0 {
+            100.0 * margin_same as f64 / margin_n as f64
+        } else {
+            0.0
+        },
+        mean_d0: mean,
+        std_d0: var.max(0.0).sqrt(),
+    }
+}
+
+fn fmt_opt(x: Option<f64>) -> String {
+    match x {
+        Some(v) if v.is_finite() => format!("{v:.4}"),
+        _ => "nan".into(),
+    }
+}
+
+fn build_kind_rows(log: &[PosStat], ctrl: bool) -> (Vec<KindRow<'_>>, Vec<KindRow<'_>>, Vec<KindRow<'_>>) {
     let normal_rows: Vec<KindRow> = log
         .iter()
-        .filter(|p| p.kind == Kind::NormalStart && p.scores0.len() >= 2 && p.scores1.len() >= 2)
-        .map(|p| {
+        .filter_map(|p| {
+            let (s0, s1) = if ctrl {
+                (&p.ctrl_scores0, &p.ctrl_scores1)
+            } else {
+                (&p.scores0, &p.scores1)
+            };
             let n = if p.has_pc { 3 } else { 2 };
-            KindRow { stat: p, scores0: p.scores0[..n].to_vec(), scores1: p.scores1[..n].to_vec() }
+            if p.kind == Kind::NormalStart && s0.len() >= n && s1.len() >= n {
+                Some(KindRow {
+                    stat: p,
+                    scores0: s0[..n].to_vec(),
+                    scores1: s1[..n].to_vec(),
+                })
+            } else {
+                None
+            }
         })
         .collect();
     let stack_rows: Vec<KindRow> = log
         .iter()
-        .filter(|p| p.kind == Kind::StackStep && p.scores0.len() >= 3 && p.scores1.len() >= 3)
-        .map(|p| KindRow { stat: p, scores0: p.scores0[..3].to_vec(), scores1: p.scores1[..3].to_vec() })
+        .filter_map(|p| {
+            let (s0, s1) = if ctrl {
+                (&p.ctrl_scores0, &p.ctrl_scores1)
+            } else {
+                (&p.scores0, &p.scores1)
+            };
+            if p.kind == Kind::StackStep && s0.len() >= 3 && s1.len() >= 3 {
+                Some(KindRow {
+                    stat: p,
+                    scores0: s0[..3].to_vec(),
+                    scores1: s1[..3].to_vec(),
+                })
+            } else {
+                None
+            }
+        })
         .collect();
-    let pc_rows: Vec<KindRow> = normal_rows.iter().filter(|r| r.stat.has_pc).map(|r| KindRow {
-        stat: r.stat,
-        scores0: r.scores0.clone(),
-        scores1: r.scores1.clone(),
-    }).collect();
-    print_kind_agree("normal_start", &normal_rows, &[(0, 1)], a);
-    print_kind_agree("stack_step", &stack_rows, &[(0, 1), (0, 2)], a);
-    print_kind_agree("pc", &pc_rows, &[(0, 2)], a);
+    let pc_rows: Vec<KindRow> = normal_rows
+        .iter()
+        .filter(|r| r.stat.has_pc)
+        .map(|r| KindRow {
+            stat: r.stat,
+            scores0: r.scores0.clone(),
+            scores1: r.scores1.clone(),
+        })
+        .collect();
+    (normal_rows, stack_rows, pc_rows)
+}
+
+fn print_pair_agree(score: &str, pair: &str, rows: &[KindRow], pair_a: usize, pair_b: usize) {
+    let mut d0 = Vec::with_capacity(rows.len());
+    let mut d1 = Vec::with_capacity(rows.len());
+    for r in rows {
+        d0.push(r.scores0[pair_b] as f64 - r.scores0[pair_a] as f64);
+        d1.push(r.scores1[pair_b] as f64 - r.scores1[pair_a] as f64);
+    }
+    let st = pair_agree_stats(&d0, &d1);
+    println!(
+        "AGREE_PAIR score={score} pair={pair} n={} pearson_r={} spearman_rho={} sign_agree_pct={:.1} pos0_pct={:.1} margin05_n={} margin05_agree_pct={:.1} mean_d0={:.4} std_d0={:.4}",
+        st.n,
+        fmt_opt(st.pearson),
+        fmt_opt(st.spearman),
+        st.sign_agree_pct,
+        st.pos0_pct,
+        st.margin05_n,
+        st.margin05_agree_pct,
+        st.mean_d0,
+        st.std_d0,
+    );
+}
+
+fn print_mode_block(log: &[PosStat], a: &Args, mode: ScoreMode, ctrl: bool) {
+    let (normal_rows, stack_rows, pc_rows) = build_kind_rows(log, ctrl);
+    let score = mode.name();
+    print_kind_agree("normal_start", &normal_rows, &[(0, 1)], a, score);
+    print_kind_agree("stack_step", &stack_rows, &[(0, 1), (0, 2)], a, score);
+    print_kind_agree("pc", &pc_rows, &[(0, 2)], a, score);
+    print_pair_agree(score, "Start-Normal", &normal_rows, 0, 1);
+    print_pair_agree(score, "Fire-Stack", &stack_rows, 0, 1);
+    print_pair_agree(score, "Abort-Stack", &stack_rows, 0, 2);
+    if !pc_rows.is_empty() {
+        print_pair_agree(score, "Pc-Normal", &pc_rows, 0, 2);
+    }
+}
+
+fn print_agree(log: &[PosStat], a: &Args) {
+    print_mode_block(log, a, a.score, false);
+    let have_ctrl = log
+        .iter()
+        .any(|p| !p.ctrl_scores0.is_empty() && !p.ctrl_scores1.is_empty());
+    if have_ctrl {
+        let ctrl_mode = match a.score {
+            ScoreMode::Near => ScoreMode::Wdl,
+            ScoreMode::Wdl => ScoreMode::Near,
+        };
+        print_mode_block(log, a, ctrl_mode, true);
+    }
 }
 
 /// `pairs` are the (opt_0, opt_1) indices of the advantage pairs of the kind (pc uses Pc - Normal; stack_step is the
 /// flattened `[S(fire) - S(stack), S(abort) - S(stack)]`). Top-1 is over all options in the row's score vector
 /// (2-way for normal_start without Pc, 3-way for stack_step and pc rows).
-fn print_kind_agree(kind: &str, rows: &[KindRow], pairs: &[(usize, usize)], a: &Args) {
+fn print_kind_agree(
+    kind: &str,
+    rows: &[KindRow],
+    pairs: &[(usize, usize)],
+    a: &Args,
+    score: &str,
+) {
     let mut acc = AgreeAcc {
         n: 0,
         leaf: 0,
@@ -1583,10 +2272,6 @@ fn print_kind_agree(kind: &str, rows: &[KindRow], pairs: &[(usize, usize)], a: &
     }
     let pr = pearson(&acc.ds0, &acc.ds1);
     let sr = spearman(&acc.ds0, &acc.ds1);
-    let fmt = |x: Option<f64>| match x {
-        Some(v) if v.is_finite() => format!("{v:.4}"),
-        _ => "nan".into(),
-    };
     let leaf_pct = if acc.futures > 0 {
         100.0 * acc.leaf as f64 / acc.futures as f64
     } else {
@@ -1608,13 +2293,13 @@ fn print_kind_agree(kind: &str, rows: &[KindRow], pairs: &[(usize, usize)], a: &
         0.0
     };
     println!(
-        "AGREE kind={kind} positions={} leaf_eval_pct={:.1} core_s_per_pos={:.4} core_s_per_pos_pass={:.4} pearson_r={} spearman_rho={} top1_agree_pct={:.1} top1_margin05_n={} top1_margin05_agree_pct={:.1} (lambda={} tau={})",
+        "AGREE score={score} kind={kind} positions={} leaf_eval_pct={:.1} core_s_per_pos={:.4} core_s_per_pos_pass={:.4} pearson_r={} spearman_rho={} top1_agree_pct={:.1} top1_margin05_n={} top1_margin05_agree_pct={:.1} (lambda={} tau={})",
         acc.n,
         leaf_pct,
         core,
         if a.agree { core / 2.0 } else { core },
-        fmt(pr),
-        fmt(sr),
+        fmt_opt(pr),
+        fmt_opt(sr),
         top1_pct,
         acc.top1_margin_n,
         margin_pct,
@@ -2036,6 +2721,14 @@ mod tests {
             normal_t_min: 0,
             normal_t_max: 0,
             overwrite,
+            score: ScoreMode::Near,
+            near_atk_w: 0.40,
+            near_atk_scale: 20.0,
+            near_me_danger_w: 0.60,
+            near_opp_danger_w: 0.25,
+            near_ren_w: 0.0,
+            rollout_pred_stride: 4,
+            rollout_surv_min_h: 10,
         };
         let r1 = run(&mk(root.clone(), false)).expect("first shard run");
         assert_eq!(r1.shards_skipped, 0);
@@ -2134,6 +2827,14 @@ mod tests {
             normal_t_min: 5_000,
             normal_t_max: 150_000,
             overwrite: false,
+            score: ScoreMode::Wdl,
+            near_atk_w: 0.40,
+            near_atk_scale: 20.0,
+            near_me_danger_w: 0.60,
+            near_opp_danger_w: 0.25,
+            near_ren_w: 0.0,
+            rollout_pred_stride: 1,
+            rollout_surv_min_h: 0,
         };
         let ra = run(&mk(dir_a.clone())).expect("smoke run a");
         assert!(ra.positions > 0, "no positions sampled");
@@ -2225,6 +2926,435 @@ mod tests {
         for (pa, pb) in fa.iter().zip(fb.iter()) {
             assert_eq!(std::fs::read(pa).unwrap(), std::fs::read(pb).unwrap(), "shard bytes differ between runs");
         }
+        let _ = std::fs::remove_dir_all(&root);
+        restore_cfg(&saved);
+    }
+
+    fn near_test_args(out_dir: PathBuf, vnet: Option<PathBuf>) -> Args {
+        Args {
+            games: 2,
+            threads: 2,
+            seed0: 1,
+            out_dir,
+            me: "own1".into(),
+            opp: DEFAULT_OPP.into(),
+            vnet,
+            k: 2,
+            horizon_ms: 2000,
+            rollout_nodes: 400,
+            max_per_game: 4,
+            kinds: Kinds::Both,
+            lambda: 3.0,
+            tau: 0.15,
+            agree: true,
+            shard_games: 50,
+            allow_bare_env: true,
+            normal_skip_n: 6,
+            max_pc_per_game: 0,
+            normal_t_min: 5_000,
+            normal_t_max: 150_000,
+            overwrite: false,
+            score: ScoreMode::Near,
+            near_atk_w: 0.40,
+            near_atk_scale: 20.0,
+            near_me_danger_w: 0.60,
+            near_opp_danger_w: 0.25,
+            near_ren_w: 0.0,
+            rollout_pred_stride: 4,
+            rollout_surv_min_h: 10,
+        }
+    }
+
+    fn shard_files(dir: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().map_or(false, |x| x == "azd"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn assert_shards_eq(a: &[PathBuf], b: &[PathBuf]) {
+        let na: Vec<String> = a
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let nb: Vec<String> = b
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(na, nb, "shard file names differ");
+        for (pa, pb) in a.iter().zip(b.iter()) {
+            assert_eq!(
+                std::fs::read(pa).unwrap(),
+                std::fs::read(pb).unwrap(),
+                "shard bytes differ: {} vs {}",
+                pa.display(),
+                pb.display()
+            );
+        }
+    }
+
+    fn check_near_shard(path: &Path) {
+        let (fmt, enc, st, ca, naux, _, nrec) = read_azd(path);
+        assert_eq!(fmt, 2);
+        assert_eq!(fmt, azdata::FORMAT_VERSION);
+        assert_eq!(enc, v3core::encode::ENCODE_VERSION);
+        assert_eq!(st as usize, STATE);
+        assert_eq!(ca as usize, CAND);
+        assert_eq!(naux as usize, N_AUX);
+        assert!(nrec > 0, "empty shard {}", path.display());
+        let b = std::fs::read(path).unwrap();
+        let mut off = azdata::HEADER_BYTES;
+        while off < b.len() {
+            let n_cands = u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize;
+            let flags = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap());
+            assert!(flags & FLAG_LABEL_VALID != 0);
+            assert!(flags & FLAG_HAS_CAND_WDL != 0);
+            off += 28 + 4 * N_AUX + 4 * STATE + 4 * n_cands * CAND;
+            let policy: Vec<f32> = (0..n_cands)
+                .map(|i| f32::from_le_bytes(b[off + 4 * i..off + 4 * i + 4].try_into().unwrap()))
+                .collect();
+            off += 4 * n_cands;
+            let wdl: Vec<f32> = (0..n_cands * 3)
+                .map(|i| f32::from_le_bytes(b[off + 4 * i..off + 4 * i + 4].try_into().unwrap()))
+                .collect();
+            off += 12 * n_cands;
+            let unmasked: Vec<usize> = (0..n_cands).filter(|&i| policy[i] >= 0.0).collect();
+            assert!(unmasked.len() >= 2, "need at least 2 forked candidates");
+            let psum: f32 = unmasked.iter().map(|&i| policy[i]).sum();
+            assert!((psum - 1.0).abs() < 1e-4, "policy sum {psum}");
+            for i in 0..n_cands {
+                if policy[i] < 0.0 {
+                    assert_eq!(policy[i], -1.0);
+                    assert_eq!(&wdl[3 * i..3 * i + 3], &[-1.0, -1.0, -1.0]);
+                } else {
+                    assert!(policy[i] <= 1.0);
+                    for k in 0..3 {
+                        let x = wdl[3 * i + k];
+                        assert!((0.0..=1.0).contains(&x), "cand_wdl[{i},{k}] = {x}");
+                    }
+                    let s: f32 = wdl[3 * i..3 * i + 3].iter().sum();
+                    assert!((s - 1.0).abs() < 1e-4, "cand_wdl row sum {s}");
+                }
+            }
+        }
+        assert_eq!(off, b.len(), "trailing bytes in {}", path.display());
+    }
+
+    #[test]
+    fn near_score_formula_bounds_and_asymmetry() {
+        let args = near_test_args(PathBuf::new(), None);
+        let base = RolloutOutcome {
+            killed_or_died: Some(true),
+            both_dead: false,
+            d_atk: 0,
+            me_proj_h: 0,
+            opp_proj_h: 0,
+            max_ren: -1,
+            wdl: [0.0, 1.0, 0.0],
+            emp_wdl: [0.0, 1.0, 0.0],
+            leaf: false,
+            follow_hits: 0,
+        };
+        assert_eq!(near_score_one(&base, &args), 1.0);
+        let die = RolloutOutcome { killed_or_died: Some(false), ..base };
+        assert_eq!(near_score_one(&die, &args), -args.lambda);
+        assert_eq!(near_score_one(&die, &args), -3.0);
+        let both = RolloutOutcome {
+            killed_or_died: None,
+            both_dead: true,
+            ..base
+        };
+        assert_eq!(near_score_one(&both, &args), 0.0);
+
+        let alive_prefix = RolloutOutcome {
+            killed_or_died: None,
+            both_dead: false,
+            wdl: [0.0, 1.0, 0.0],
+            emp_wdl: [0.0, 1.0, 0.0],
+            leaf: true,
+            ..base
+        };
+        let best = RolloutOutcome {
+            d_atk: 1000,
+            me_proj_h: 0,
+            opp_proj_h: 30,
+            max_ren: 0,
+            ..alive_prefix
+        };
+        let sbest = near_score_one(&best, &args);
+        assert!(sbest < 1.0, "best alive {sbest} must be < kill 1.0");
+        assert!(
+            (sbest - (args.near_atk_w + args.near_opp_danger_w)).abs() < 1e-5,
+            "best alive {sbest}"
+        );
+        let worst = RolloutOutcome {
+            d_atk: -1000,
+            me_proj_h: 30,
+            opp_proj_h: 0,
+            max_ren: 0,
+            ..alive_prefix
+        };
+        let sworst = near_score_one(&worst, &args);
+        assert!(sworst > -args.lambda, "worst alive {sworst} must be > -lambda");
+        assert!(
+            (sworst + (args.near_atk_w + args.near_me_danger_w)).abs() < 1e-5,
+            "worst alive {sworst}"
+        );
+
+        for h in 0..=12 {
+            assert_eq!(terminal_danger(h), 0.0, "h={h}");
+        }
+        assert!((terminal_danger(16) - 0.16).abs() < 1e-6);
+        for h in 22..=40 {
+            assert_eq!(terminal_danger(h), 1.0, "h={h}");
+        }
+
+        let mut ren_args = args.clone();
+        ren_args.near_ren_w = 0.1;
+        let ren0 = RolloutOutcome { max_ren: 15, ..alive_prefix };
+        let no_ren = RolloutOutcome { max_ren: 0, ..alive_prefix };
+        assert_eq!(
+            near_score_one(&RolloutOutcome { max_ren: 15, ..alive_prefix }, &args),
+            near_score_one(&no_ren, &args)
+        );
+        assert!(
+            (near_score_one(&ren0, &ren_args) - near_score_one(&no_ren, &ren_args) - 0.1).abs()
+                < 1e-6
+        );
+        assert!(
+            (near_score_one(&RolloutOutcome { max_ren: 20, ..alive_prefix }, &ren_args)
+                - near_score_one(&no_ren, &ren_args)
+                - 0.1)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (near_score_one(&RolloutOutcome { max_ren: -3, ..alive_prefix }, &ren_args)
+                - near_score_one(&no_ren, &ren_args))
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn pair_agree_stats_math() {
+        let d0 = [0.10, -0.20, 0.0, 0.04, -0.05];
+        let d1 = [0.20, -0.10, 0.0, 0.06, 0.05];
+        let st = pair_agree_stats(&d0, &d1);
+        assert_eq!(st.n, 5);
+        assert!((st.pearson.unwrap() - 0.9006481664890555).abs() < 1e-9);
+        assert!((st.spearman.unwrap() - 0.9).abs() < 1e-12);
+        assert!((st.sign_agree_pct - 80.0).abs() < 1e-12);
+        assert!((st.pos0_pct - 40.0).abs() < 1e-12);
+        assert_eq!(st.margin05_n, 3);
+        assert!((st.margin05_agree_pct - 200.0 / 3.0).abs() < 1e-9);
+        assert!((st.mean_d0 + 0.022).abs() < 1e-12);
+        assert!((st.std_d0 - 0.10166612021711069).abs() < 1e-12);
+        // Zero/zero is a sign agreement, but is excluded from the |d0| >= 0.05 filter.
+        let t = pair_agree_stats(&[0.0, 0.0, 0.1], &[0.0, 0.2, 0.1]);
+        assert_eq!(t.n, 3);
+        assert!((t.sign_agree_pct - 200.0 / 3.0).abs() < 1e-9);
+        assert!((t.pos0_pct - 100.0 / 3.0).abs() < 1e-9);
+        assert_eq!(t.margin05_n, 1);
+        assert_eq!(t.margin05_agree_pct, 100.0);
+        // Degenerate and tie cases do not panic and yield nan correlations.
+        let e = pair_agree_stats(&[], &[]);
+        assert_eq!(e.n, 0);
+        assert!(e.pearson.is_none() && e.spearman.is_none());
+        assert_eq!(e.margin05_agree_pct, 0.0);
+        let tie = pair_agree_stats(&[1.0, 1.0, 1.0], &[1.0, 1.0, 1.0]);
+        assert!((tie.sign_agree_pct - 100.0).abs() < 1e-12);
+        assert!((tie.mean_d0 - 1.0).abs() < 1e-12);
+        assert!(tie.std_d0.abs() < 1e-12);
+        assert!(tie.pearson.is_none() && tie.spearman.is_none());
+    }
+
+    #[test]
+    fn rollout_switch_gating_and_restore() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        let (mut sw, _info) = make_switch("own1", 600, 99, None, 20);
+        sw.chooser = None;
+        sw.mode = Mode::Normal;
+        sw.n = 3;
+        let mut rs = RolloutSwitch {
+            inner: Box::new(sw),
+            forced_dec: Some(3),
+            pred_allow_from: 10,
+            pred_stride: 4,
+            surv_min_h: 10,
+        };
+        // A separate Switch is inspected by `should_suppress` so the wrapper's inner borrow does not
+        // collide with the immutable `&self` call; the wrapper around the first switch is exercised below.
+        let (mut gate_sw, _info2) = make_switch("own1", 600, 99, None, 20);
+        gate_sw.chooser = None;
+        let mk_players = |me_h: usize, me_pending: u32, opp_h: usize, opp_ren: i32| {
+            let mut me = PlayerState::new(11, 5);
+            for y in 0..me_h {
+                me.board.rows[y] = 0x3ff;
+            }
+            me.pending = me_pending;
+            let mut opp = PlayerState::new(12, 5);
+            for y in 0..opp_h {
+                opp.board.rows[y] = 0x3ff;
+            }
+            opp.ren = opp_ren;
+            (me, opp)
+        };
+        let (me, opp) = mk_players(0, 0, 0, -1);
+        let v = View { me: &me, opp: &opp, now: 1000 };
+        {
+            gate_sw.mode = Mode::Normal;
+            gate_sw.n = 3;
+            assert!(rs.should_suppress(&gate_sw, &v), "forced decision must suppress");
+            rs.forced_dec = None;
+            gate_sw.skip_at = vec![5];
+            gate_sw.n = 5;
+            assert!(rs.should_suppress(&gate_sw, &v), "skip_at decision must suppress");
+            gate_sw.skip_at.clear();
+            gate_sw.n = 10;
+            assert!(!rs.should_suppress(&gate_sw, &v), "n == pred_allow_from");
+            gate_sw.n = 14;
+            assert!(!rs.should_suppress(&gate_sw, &v), "n == pred_allow_from + 4");
+            for n in [11u32, 12, 13] {
+                gate_sw.n = n;
+                assert!(rs.should_suppress(&gate_sw, &v), "strided Normal n={n}");
+            }
+        }
+        // Mode::Stack gating at the default surv_min_h = 10.
+        gate_sw.mode = Mode::Stack;
+        {
+            gate_sw.sp = 3;
+            let (me, opp) = mk_players(8, 0, 5, -1);
+            let v = View { me: &me, opp: &opp, now: 1000 };
+            assert!(rs.should_suppress(&gate_sw, &v), "low safe stack, quiet opponent");
+        }
+        {
+            gate_sw.sp = 3;
+            let (me, opp) = mk_players(14, 0, 0, -1);
+            let v = View { me: &me, opp: &opp, now: 1000 };
+            assert!(!rs.should_suppress(&gate_sw, &v), "height >= surv_min_h+4 always runs");
+            gate_sw.sp = 4;
+            assert!(!rs.should_suppress(&gate_sw, &v), "height >= surv_min_h+4 regardless sp");
+        }
+        {
+            gate_sw.sp = 3;
+            let (me, opp) = mk_players(8, 0, 5, 0);
+            let v = View { me: &me, opp: &opp, now: 1000 };
+            assert!(!rs.should_suppress(&gate_sw, &v), "opponent RENing always runs V3_SURV");
+        }
+        {
+            let (me, opp) = mk_players(11, 0, 5, -1);
+            let v = View { me: &me, opp: &opp, now: 1000 };
+            gate_sw.sp = 3;
+            assert!(rs.should_suppress(&gate_sw, &v), "moderate height odd sp suppresses");
+            gate_sw.sp = 4;
+            assert!(!rs.should_suppress(&gate_sw, &v), "moderate height even sp runs");
+            rs.surv_min_h = 0;
+            gate_sw.sp = 3;
+            assert!(!rs.should_suppress(&gate_sw, &v), "surv_min_h == 0 disables Stack gating");
+            rs.surv_min_h = 10;
+        }
+        // Choose / choose_action through the wrapper restore surv_off to false.
+        {
+            let (me, opp) = mk_players(0, 0, 0, -1);
+            let v = View { me: &me, opp: &opp, now: 1000 };
+            {
+                let sw = sw_of(&mut rs.inner);
+                sw.mode = Mode::Normal;
+                sw.skip_at = vec![sw.n];
+                sw.surv_off = false;
+            }
+            let _ = rs.choose(&v);
+            assert!(!sw_of(&mut rs.inner).surv_off, "choose leaked surv_off=true");
+            {
+                let sw = sw_of(&mut rs.inner);
+                sw.mode = Mode::Normal;
+                sw.skip_at = vec![sw.n];
+                sw.surv_off = false;
+            }
+            let _ = rs.choose_action(&v);
+            assert!(!sw_of(&mut rs.inner).surv_off, "choose_action leaked surv_off=true");
+        }
+        restore_cfg(&saved);
+    }
+
+    #[test]
+    fn near_mode_smoke_no_vnet_and_dual_score_control() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/modefork_tests")
+            .join(format!("near_smoke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let dir_c = root.join("c");
+        let vnet_path = root.join("random_v3_s1.az");
+        std::fs::write(&vnet_path, v3core::vnet::random_v3_bytes(1)).unwrap();
+
+        let ra = run(&near_test_args(dir_a.clone(), None)).expect("near run a");
+        assert!(ra.positions > 0, "no positions sampled");
+        assert_eq!(ra.records, ra.positions, "one pass-0 record per sampled position");
+        assert_eq!(ra.pc_positions, 0, "PC forks must be dropped when max_pc_per_game == 0");
+        assert_eq!(ra.forced_miss, 0, "forced candidate misses");
+        let fa = shard_files(&dir_a);
+        assert!(!fa.is_empty(), "no .azd shard written");
+        for p in &fa {
+            check_near_shard(p);
+        }
+
+        let rb = run(&near_test_args(dir_b.clone(), None)).expect("near run b");
+        assert_eq!(ra.positions, rb.positions);
+        assert_eq!(ra.records, rb.records);
+        let fb = shard_files(&dir_b);
+        assert_shards_eq(&fa, &fb);
+
+        let rc = run(&near_test_args(dir_c.clone(), Some(vnet_path.clone())))
+            .expect("near dual-score control run");
+        assert!(rc.positions > 0);
+        assert!(rc.leaf_rate > 0.0, "control leaf evaluations did not run: {}", rc.leaf_rate);
+        assert_eq!(rc.positions, ra.positions);
+        assert_eq!(rc.records, ra.records);
+        let fc = shard_files(&dir_c);
+        assert!(!fc.is_empty());
+        for p in &fc {
+            check_near_shard(p);
+        }
+        assert_shards_eq(&fa, &fc);
+
+        let _ = std::fs::remove_dir_all(&root);
+        restore_cfg(&saved);
+    }
+
+    #[test]
+    fn horizon_guard_skips_truncated_positions() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        v3core::cfg::set("V3_TIMECAP", Some("2000"));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/modefork_tests")
+            .join(format!("horizon_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut args = near_test_args(root.clone(), None);
+        args.games = 1;
+        args.threads = 1;
+        args.seed0 = 7;
+        args.k = 1;
+        args.horizon_ms = 2500;
+        args.rollout_nodes = 100;
+        args.max_per_game = 1;
+        args.normal_t_min = 0;
+        args.normal_t_max = 0;
+        args.agree = false;
+        let r = run(&args).expect("horizon guard run");
+        assert_eq!(r.positions, 0, "truncated position was sampled");
+        assert_eq!(r.records, 0, "truncated position wrote a record");
         let _ = std::fs::remove_dir_all(&root);
         restore_cfg(&saved);
     }
