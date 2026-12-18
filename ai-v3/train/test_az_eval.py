@@ -141,6 +141,39 @@ def build_synthetic_azd(path, L):
     return len(records)
 
 
+def build_fork_kind_azd(path, L):
+    """Write 4 FLAG_HAS_CAND_WDL records: normal_start, pc, stack_step, wait_fork."""
+    state_size, cand_size, n_aux = L["STATE"], L["CAND"], 3
+    wait_off = cand_size - 8
+
+    def cand_row(mode, wait=0, extra=0.0):
+        row = np.zeros(cand_size, dtype=np.float32)
+        row[mode] = 1.0
+        row[wait_off + wait] = 1.0
+        row[14] = extra
+        return row
+
+    cases = [
+        ("normal_start", [(0, 0, 0.10), (1, 0, 0.90)]),
+        ("pc", [(6, 0, 0.20), (0, 0, 0.80)]),
+        ("stack_step", [(2, 0, 0.30), (3, 0, 0.70)]),
+        ("wait_fork", [(0, 1, 0.40), (1, 0, 0.60)]),
+    ]
+    records = []
+    for idx, (_kind, specs) in enumerate(cases):
+        cands = np.stack([cand_row(m, w, e) for m, w, e in specs]).astype(np.float32)
+        cand_wdl = np.array([[0.7, 0.2, 0.1], [0.1, 0.3, 0.6]], dtype=np.float32)
+        policy = np.array([0.6, 0.4], dtype=np.float32)
+        records.append(dict(
+            n_cands=2, chosen=0, flags=az_data.FLAG_LABEL_VALID | az_data.FLAG_HAS_CAND_WDL,
+            t_ms=1000 * idx, decision=idx, game_id=idx, result=1,
+            aux=np.zeros((n_aux,), dtype=np.float32),
+            state=np.zeros((state_size,), dtype=np.float32),
+            cands=cands, policy=policy, cand_wdl=cand_wdl))
+    write_v2_azd(path, records, L["ENCODE_VERSION"], state_size, cand_size, n_aux)
+    return [name for name, _specs in cases]
+
+
 def assert_json_close(tc, a, b, path="", tol=1e-6):
     """Recursively assert two parsed JSON values agree (numbers within tol)."""
     if isinstance(a, dict) and isinstance(b, dict):
@@ -502,6 +535,204 @@ class TestAzEval(unittest.TestCase):
         out3 = az_eval._fetch_batch_state_only(adapter, [4])
         self.assertEqual(new.calls[-1], ((4,), True))
         self.assertEqual(out3["state"].shape, (1, 4))
+
+    # 6 -----------------------------------------------------------------
+    def test_val_fold_and_summary_json(self):
+        layout_path = os.path.join(ROOT, "models", "az", "layout.json")
+        # All-records default report still records the default fold 0.
+        self.assertEqual(self._get_report("conv2d", state_only=False)["config"]["val_fold"], 0)
+
+        reports, paths = [], []
+        for fold in range(3):
+            p = os.path.join(self.tmp, f"report_fold_{fold}.json")
+            rc, _out, err = self._run_main([
+                "--model", self.model_paths["conv2d"], "--data", self.data_path,
+                "--layout", layout_path, "--device", "cpu",
+                "--val-mod", "3", "--val-fold", str(fold), "--out", p,
+            ])
+            self.assertEqual(rc, 0, msg=err)
+            with open(p) as f:
+                rep = json.load(f)
+            reports.append(rep)
+            paths.append(p)
+            self.assertEqual(rep["config"]["val_fold"], fold)
+            self.assertEqual(rep["config"]["val_mod"], 3)
+            self.assertEqual(rep["config"]["split"], f"game_id % 3 == {fold}")
+            self.assertFalse(rep["config"]["all_records"])
+            # 21 synthetic games x 6 records: each fold selects 7 games = 42 records; 14 games fit.
+            self.assertEqual(rep["dataset"]["n_eval"], 7 * 6)
+            self.assertEqual(rep["config"]["eval_mask_count"], 7 * 6)
+            self.assertEqual(rep["baselines"]["heuristic"]["fit_n"], 14 * 6)
+            self.assertEqual(rep["calibration_diag"]["overall"]["n"], 7 * 6)
+        # Disjoint per-fold game subsets covering all 21 games (126 records).
+        expected_games = {fold: {g for g in range(21) if g % 3 == fold} for fold in range(3)}
+        self.assertEqual(sum(len(v) for v in expected_games.values()), 21)
+        for a in range(3):
+            for b in range(a + 1, 3):
+                self.assertFalse(expected_games[a] & expected_games[b])
+        self.assertEqual(sum(r["dataset"]["n_eval"] for r in reports), self.n_records)
+
+        # Invalid --val-fold is rejected with EvalError -> exit code 2.
+        rc_bad, _out, err_bad = self._run_main([
+            "--model", self.model_paths["conv2d"], "--data", self.data_path,
+            "--layout", layout_path, "--device", "cpu", "--val-mod", "3", "--val-fold", "3",
+        ])
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("val-fold", err_bad)
+
+        # --summary-json works without --model/--data, prints the table, and writes JSON with --out.
+        out_summary = os.path.join(self.tmp, "summary.json")
+        rc, out, err = self._run_main(["--summary-json"] + paths + ["--out", out_summary])
+        self.assertEqual(rc, 0, msg=err)
+        self.assertIn("multi-fold summary", out)
+        self.assertIn("mean ± std", out)
+        self.assertIn("mean ± se", out)
+        with open(out_summary) as f:
+            summary = json.load(f)
+        self.assertEqual(summary["n_folds"], 3)
+
+        def tte_bin(rep, label):
+            return next(b for b in rep["temporal"]["by_tte_decided"] if b["label"] == label)
+
+        expected = {
+            "wdl_ce": [r["state"]["overall"]["wdl_ce"] for r in reports],
+            "wdl_brier": [r["state"]["overall"]["wdl_brier"] for r in reports],
+            "roc_auc_loss": [r["state"]["overall"]["roc_auc_loss"] for r in reports],
+            "died20_auc": [r["aux"]["died20"]["roc_auc"] for r in reports],
+            "within_loss_died20_auc": [r["temporal"]["died20_within_losses"]["net_roc_auc"]
+                                       for r in reports],
+            "vs_constant.wdl_ce": [r["deltas"]["vs_constant"]["wdl_ce"] for r in reports],
+            "vs_heuristic.wdl_ce": [r["deltas"]["vs_heuristic"]["wdl_ce"] for r in reports],
+            "vs_heuristic.died20_roc_auc": [r["deltas"]["vs_heuristic"]["died20_roc_auc"]
+                                            for r in reports],
+            "tte 0-10s.wdl_ce": [tte_bin(r, "0-10s")["wdl_ce"] for r in reports],
+            "tte 0-10s.heur_wdl_ce": [tte_bin(r, "0-10s")["heur_wdl_ce"] for r in reports],
+            "tte 0-10s.roc_auc_loss": [tte_bin(r, "0-10s")["roc_auc_loss"] for r in reports],
+            "tte 10-20s.wdl_ce": [tte_bin(r, "10-20s")["wdl_ce"] for r in reports],
+            "tte 10-20s.heur_wdl_ce": [tte_bin(r, "10-20s")["heur_wdl_ce"] for r in reports],
+            "tte 10-20s.died20_roc_auc": [tte_bin(r, "10-20s")["died20_roc_auc"] for r in reports],
+            "tte 10-20s.heur_died20_roc_auc": [tte_bin(r, "10-20s")["heur_died20_roc_auc"]
+                                               for r in reports],
+            "tte 20-40s.wdl_ce": [tte_bin(r, "20-40s")["wdl_ce"] for r in reports],
+            "tte 20-40s.heur_wdl_ce": [tte_bin(r, "20-40s")["heur_wdl_ce"] for r in reports],
+            "tte 20-40s.roc_auc_loss": [tte_bin(r, "20-40s")["roc_auc_loss"] for r in reports],
+            "calibration_diag.overall.optimal_T": [r["calibration_diag"]["overall"]["optimal_T"]
+                                                   for r in reports],
+            "calibration_diag.overall.scaled_wdl_ce": [r["calibration_diag"]["overall"]["scaled_wdl_ce"]
+                                                       for r in reports],
+        }
+        self.assertEqual(set(summary["metrics"].keys()), set(expected.keys()))
+        for name, vals in expected.items():
+            self.assertEqual(len(vals), 3)
+            for v in vals:
+                self.assertIsNotNone(v)
+                self.assertTrue(math.isfinite(float(v)), msg=f"{name}: {v}")
+            mean = sum(vals) / 3.0
+            std = math.sqrt(sum((v - mean) ** 2 for v in vals) / 3.0)
+            se = std / math.sqrt(3.0)
+            st = summary["metrics"][name]
+            self.assertEqual(st["n"], 3)
+            for got, want in zip(st["values"], vals):
+                self.assertAlmostEqual(got, want, places=12, msg=name)
+            self.assertAlmostEqual(st["mean"], mean, places=12, msg=name)
+            self.assertAlmostEqual(st["std"], std, places=12, msg=name)
+            self.assertAlmostEqual(st["se"], se, places=12, msg=name)
+            self.assertIn(name, out)
+
+    # 7 -----------------------------------------------------------------
+    def test_per_tte_heuristic_and_temp_diag(self):
+        report = self._get_report("conv2d", state_only=False)
+        bins = report["temporal"]["by_tte_decided"]
+        self.assertTrue(any(b["n"] > 0 for b in bins))
+        for b in bins:
+            for key in ("heur_wdl_ce", "heur_roc_auc_loss", "heur_roc_auc_win"):
+                self.assertIn(key, b)
+            if b["n"] > 0:
+                self.assertIsNotNone(b["heur_wdl_ce"])
+                self.assertTrue(math.isfinite(b["heur_wdl_ce"]))
+            else:
+                self.assertIsNone(b["heur_wdl_ce"])
+        text = az_eval.render_report(report)
+        self.assertIn("hCE", text)
+        self.assertIn("hAUC_L", text)
+
+        # Deliberately overconfident logits: 80% of records right with logit 2.5, then x3.
+        n = 300
+        rng = np.random.RandomState(7)
+        cls = rng.randint(0, 3, size=n)
+        results = np.array([1, 0, -1], dtype=np.int64)[cls]
+        logits = np.zeros((n, 3), dtype=np.float64)
+        for i in range(n):
+            j = cls[i] if i < 240 else (cls[i] + 1) % 3
+            logits[i, j] = 2.5
+        over = 3.0 * logits
+        diag = az_eval.fit_temperature(over, results)
+        for key in ("n", "optimal_T", "raw_wdl_ce", "scaled_wdl_ce", "ce_gain",
+                    "raw_ece", "scaled_ece"):
+            self.assertIn(key, diag)
+        self.assertEqual(diag["n"], n)
+        self.assertGreater(diag["optimal_T"], 2.0)
+        self.assertLess(diag["scaled_wdl_ce"], diag["raw_wdl_ce"])
+        self.assertAlmostEqual(diag["ce_gain"], diag["scaled_wdl_ce"] - diag["raw_wdl_ce"],
+                               places=12)
+        self.assertLess(diag["ce_gain"], 0.0)
+        for key in ("optimal_T", "raw_wdl_ce", "scaled_wdl_ce", "raw_ece", "scaled_ece"):
+            self.assertTrue(math.isfinite(diag[key]))
+        empty = az_eval.fit_temperature(np.zeros((0, 3)), np.zeros((0,), dtype=np.int64))
+        self.assertEqual(empty["n"], 0)
+        self.assertIsNone(empty["raw_wdl_ce"])
+
+        cd = report["calibration_diag"]
+        self.assertEqual(cd["overall"]["n"], report["dataset"]["n_eval"])
+        self.assertGreater(cd["tte_20_80s"]["n"], 0)
+        for scope in ("overall", "tte_20_80s"):
+            for key in ("optimal_T", "raw_wdl_ce", "scaled_wdl_ce", "ce_gain",
+                        "raw_ece", "scaled_ece"):
+                self.assertIn(key, cd[scope])
+                self.assertTrue(math.isfinite(cd[scope][key]))
+        self.assertIn("Calibration diag", text)
+        self.assertIn("optimal_T=", text)
+
+    # 8 -----------------------------------------------------------------
+    def test_fork_by_kind_breakdown(self):
+        # The plain synthetic dataset has no fork records: empty breakdown (also with --state-only).
+        self.assertEqual(self._get_report("conv2d", state_only=False)["candidates"]["fork_by_kind"], {})
+        self.assertEqual(self._get_report("conv2d", state_only=True)["candidates"]["fork_by_kind"], {})
+
+        azd = os.path.join(self.tmp, "fork_kinds.azd")
+        kinds = build_fork_kind_azd(azd, self.L)
+        out_json = os.path.join(self.tmp, "fork_kinds_report.json")
+        rc, _out, err = self._run_main([
+            "--model", self.model_paths["conv2d"], "--data", azd,
+            "--layout", os.path.join(ROOT, "models", "az", "layout.json"),
+            "--device", "cpu", "--all-records", "--out", out_json,
+        ])
+        self.assertEqual(rc, 0, msg=err)
+        with open(out_json) as f:
+            rep = json.load(f)
+        fbk = rep["candidates"]["fork_by_kind"]
+        self.assertEqual(set(fbk.keys()), set(kinds))
+        expected_keys = {"n_positions", "soft_ce_rows", "q_soft_ce", "pearson_r",
+                         "top1_agreement", "pol_ce"}
+        for kind in kinds:
+            b = fbk[kind]
+            self.assertEqual(set(b.keys()), expected_keys, msg=kind)
+            self.assertEqual(b["n_positions"], 1, msg=kind)
+            self.assertEqual(b["soft_ce_rows"], 2, msg=kind)
+            self.assertIsNotNone(b["q_soft_ce"], msg=kind)
+            self.assertTrue(math.isfinite(b["q_soft_ce"]), msg=kind)
+            self.assertIsNotNone(b["top1_agreement"], msg=kind)
+            self.assertTrue(math.isfinite(b["top1_agreement"]), msg=kind)
+            self.assertGreaterEqual(b["top1_agreement"], 0.0)
+            self.assertLessEqual(b["top1_agreement"], 1.0)
+            self.assertIsNotNone(b["pol_ce"], msg=kind)
+            self.assertTrue(math.isfinite(b["pol_ce"]), msg=kind)
+            if b["pearson_r"] is not None:
+                self.assertTrue(math.isfinite(b["pearson_r"]), msg=kind)
+        text = az_eval.render_report(rep)
+        self.assertIn("fork breakdown by decision kind", text)
+        for kind in kinds:
+            self.assertIn(kind, text)
 
 
 if __name__ == "__main__":

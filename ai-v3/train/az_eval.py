@@ -719,6 +719,50 @@ def state_value_metrics(v_logits, results):
                 calibration=cal["bins"], ece=cal["ece"])
 
 
+def fit_temperature(v_logits, results):
+    """Post-hoc scalar temperature T for WDL logits (pure numpy, deterministic golden-section on log T).
+
+    Minimises WDL cross-entropy CE(v_logits / T, cls) over T in [0.25, 4.0] (60 iterations on log T).
+    `ce_gain` is scaled_wdl_ce - raw_wdl_ce (negative when over/under-confidence is corrected).
+    """
+    v = np.asarray(v_logits, dtype=np.float64)
+    r = np.asarray(results)
+    n = int(r.shape[0])
+    if v.ndim == 1:
+        v = v.reshape(-1, 3)
+    if n == 0:
+        return dict(n=0, optimal_T=1.0, raw_wdl_ce=None, scaled_wdl_ce=None,
+                    ce_gain=None, raw_ece=None, scaled_ece=None)
+    cls = class_index(r)
+    row_idx = np.arange(n)
+
+    def ce_at_log(log_t):
+        logp = log_softmax_np(v / math.exp(log_t))
+        return float(-logp[row_idx, cls].mean())
+
+    lo, hi = math.log(0.25), math.log(4.0)
+    gr = (math.sqrt(5.0) - 1.0) / 2.0
+    c = hi - gr * (hi - lo)
+    d = lo + gr * (hi - lo)
+    fc, fd = ce_at_log(c), ce_at_log(d)
+    for _ in range(60):
+        if fc <= fd:
+            hi, d, fd = d, c, fc
+            c = hi - gr * (hi - lo)
+            fc = ce_at_log(c)
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + gr * (hi - lo)
+            fd = ce_at_log(d)
+    optimal_T = float(math.exp(0.5 * (lo + hi)))
+    raw = state_value_metrics(v, r)
+    scaled = state_value_metrics(v / optimal_T, r)
+    return dict(n=n, optimal_T=optimal_T,
+                raw_wdl_ce=raw["wdl_ce"], scaled_wdl_ce=scaled["wdl_ce"],
+                ce_gain=float(scaled["wdl_ce"] - raw["wdl_ce"]),
+                raw_ece=raw["ece"], scaled_ece=scaled["ece"])
+
+
 def auxiliary_metrics(v_aux_pred, aux_true, flags):
     v_aux_pred = np.asarray(v_aux_pred, dtype=np.float64)
     aux_true = np.asarray(aux_true, dtype=np.float64)
@@ -951,6 +995,7 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
     q_ce_sum = 0.0; v_ce_traj_sum = 0.0
     fork_ce_sum = 0.0; fork_ce_count = 0; fork_top_agree = 0; fork_top_count = 0
     fork_pred_scores, fork_targ_scores = [], []
+    fork_by_kind_acc = {}
     cand_positions = 0
     n_state_only = 0
 
@@ -1071,6 +1116,51 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
                     if nv >= 1:
                         fork_top_agree += int(int(np.argmax(pred_sc)) == int(np.argmax(targ_sc)))
                         fork_top_count += 1
+                    # Phase-2 fork breakdown by decoded candidate mode / wait kind.
+                    ca_valid = ca_np[sl][valid]
+                    cand_modes_v = np.argmax(ca_valid[:, :7], axis=1)
+                    wait_off = int(L["CAND"]) - 8
+                    wait_kinds_v = np.argmax(ca_valid[:, wait_off:wait_off + 5], axis=1)
+                    modes_present = set(int(m) for m in cand_modes_v)
+                    if bool(np.any(wait_kinds_v > 0)):
+                        kind = "wait_fork"
+                    elif 6 in modes_present:
+                        kind = "pc"
+                    elif (0 in modes_present) and (1 in modes_present):
+                        kind = "normal_start"
+                    elif any(m in modes_present for m in (2, 3, 5)):
+                        kind = "stack_step"
+                    else:
+                        kind = "other"
+                    acc = fork_by_kind_acc.setdefault(kind, dict(
+                        n_positions=0, ce_sum=0.0, ce_rows=0, pred=[], targ=[],
+                        top1_hits=0, top1_pos=0, pol_sum=0.0, pol_active=0))
+                    acc["n_positions"] += 1
+                    acc["ce_sum"] += float(ce_rows.sum())
+                    acc["ce_rows"] += nv
+                    acc["pred"].append(pred_sc)
+                    acc["targ"].append(targ_sc)
+                    acc["top1_hits"] += int(int(np.argmax(pred_sc)) == int(np.argmax(targ_sc)))
+                    acc["top1_pos"] += 1
+                    pol_rows = policy_np[sl]
+                    pm = pol_rows >= 0.0
+                    if int(pm.sum()) >= 2 and float(pol_rows[pm].sum()) > 0.5:
+                        p_logp = log_softmax_np(pol_np[sl][pm])
+                        acc["pol_sum"] += float(-(pol_rows[pm] * p_logp).sum())
+                        acc["pol_active"] += 1
+
+    fork_by_kind = {}
+    for kind in sorted(fork_by_kind_acc):
+        acc = fork_by_kind_acc[kind]
+        fork_by_kind[kind] = dict(
+            n_positions=int(acc["n_positions"]),
+            soft_ce_rows=int(acc["ce_rows"]),
+            q_soft_ce=(acc["ce_sum"] / acc["ce_rows"]) if acc["ce_rows"] else None,
+            pearson_r=(pearson_r(np.concatenate(acc["pred"]), np.concatenate(acc["targ"]))
+                       if acc["pred"] else None),
+            top1_agreement=(acc["top1_hits"] / acc["top1_pos"]) if acc["top1_pos"] else None,
+            pol_ce=(acc["pol_sum"] / acc["pol_active"]) if acc["pol_active"] else None,
+        )
 
     out = dict(
         v_logits=np.concatenate(v_logits_parts) if v_logits_parts else np.zeros((0, 3)),
@@ -1100,6 +1190,7 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
             if fork_pred_scores else None,
             fork_top1_agreement=(fork_top_agree / fork_top_count) if fork_top_count else None,
             fork_top1_positions=int(fork_top_count),
+            fork_by_kind=fork_by_kind,
         ),
     )
     return out
@@ -1135,8 +1226,10 @@ def heuristic_baseline_metrics(X, flags, results, aux_true, eval_mask, fit_mask)
     y_eval = results[eval_idx]
     # multinomial WDL logistic
     model_wdl = fit_multinomial_logistic(X[fit_idx], class_index(results[fit_idx]), n_classes=3, l2=1.0)
+    wdl_logp_eval_all = None
     if n_eval > 0 and fit_idx.size > 0:
         logp = predict_multinomial_logistic(model_wdl, X_eval)
+        wdl_logp_eval_all = logp
         probs = np.exp(logp)
         onehot = np.zeros((n_eval, 3), dtype=np.float64)
         onehot[np.arange(n_eval), cls_eval] = 1.0
@@ -1192,7 +1285,8 @@ def heuristic_baseline_metrics(X, flags, results, aux_true, eval_mask, fit_mask)
                                died20_roc_auc=died20_auc, died20_bce=died20_bce,
                                died20_brier=died20_brier, died20_n=died20_n),
                 model20=model20,
-                p20_eval_all=p20_eval_all)
+                p20_eval_all=p20_eval_all,
+                wdl_logp_eval_all=wdl_logp_eval_all)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -1302,7 +1396,7 @@ def _died20_subset_metrics(v20_logits_all, aux_true, flags, mask, p20_all=None):
 
 
 def temporal_breakdowns(v_logits, v_aux, results, flags, aux_true, const_prior,
-                        p20_eval_all, tte_s, t_ms):
+                        p20_eval_all, tte_s, t_ms, heur_wdl_logp=None):
     """Time-to-end, within-loss died20, and match-clock breakdowns over the eval records."""
     v_logits = np.asarray(v_logits, dtype=np.float64)
     v_aux = np.asarray(v_aux, dtype=np.float64)
@@ -1312,6 +1406,9 @@ def temporal_breakdowns(v_logits, v_aux, results, flags, aux_true, const_prior,
     n = len(results)
     tte_s = np.asarray(tte_s, dtype=np.float64).reshape(-1)
     t_ms = np.asarray(t_ms, dtype=np.float64).reshape(-1)
+    heur_wdl_logp = None if heur_wdl_logp is None else np.asarray(heur_wdl_logp, dtype=np.float64)
+    if heur_wdl_logp is not None and (heur_wdl_logp.ndim != 2 or heur_wdl_logp.shape != (n, 3)):
+        heur_wdl_logp = None
     if n == 0:
         v20_all = np.zeros((0,), dtype=np.float64)
     elif v_aux.ndim == 2 and v_aux.shape[0] == n and v_aux.shape[1] >= 1:
@@ -1335,12 +1432,17 @@ def temporal_breakdowns(v_logits, v_aux, results, flags, aux_true, const_prior,
         sm = (state_value_metrics(v_logits[sub], results[sub]) if sub.size
               else state_value_metrics(empty_logits, empty_results))
         cm = _const_wdl_metrics(const_prior, results[sub])
+        hm = (state_value_metrics(heur_wdl_logp[sub], results[sub])
+              if (heur_wdl_logp is not None and sub.size) else None)
         d20 = _died20_subset_metrics(v20_all, aux_true, flags, m, p20_all)
         by_tte.append(dict(
             label=label, lo_s=lo, hi_s=hi, n=int(sub.size),
             wdl_ce=sm["wdl_ce"], wdl_brier=sm["wdl_brier"],
             const_wdl_ce=cm["wdl_ce"], const_wdl_brier=cm["wdl_brier"],
+            heur_wdl_ce=(hm["wdl_ce"] if hm is not None else None),
             roc_auc_loss=sm["roc_auc_loss"], roc_auc_win=sm["roc_auc_win"],
+            heur_roc_auc_loss=(hm["roc_auc_loss"] if hm is not None else None),
+            heur_roc_auc_win=(hm["roc_auc_win"] if hm is not None else None),
             died20_n=d20["n"], died20_pos_rate=d20["pos_rate"],
             died20_bce=d20["bce"], died20_roc_auc=d20["roc_auc"],
             heur_died20_roc_auc=d20["heur_roc_auc"]))
@@ -1466,6 +1568,21 @@ def render_report(report):
         lines.append(f"{b['bin']:>3} {rng:<12}{b['count']:>8d}{_f(b['mean_pred'], '{:.4f}'):>11}"
                      f"{_f(b['empirical_loss_rate'], '{:.4f}'):>11}{_f(b['abs_gap'], '{:.4f}'):>10}")
     lines.append(f"ECE (P_V loss) = {_f(report['state']['overall'].get('ece'), '{:.5f}')}")
+    cal_diag = report.get("calibration_diag") or {}
+    cov = cal_diag.get("overall") or {}
+    c20 = cal_diag.get("tte_20_80s") or {}
+    lines.append(
+        f"Calibration diag (post-hoc scalar T on WDL logits): overall n={cov.get('n', 0)}  "
+        f"optimal_T={_f(cov.get('optimal_T'), '{:.4f}')}  "
+        f"WDL_CE {_f(cov.get('raw_wdl_ce'), '{:.5f}')}->{_f(cov.get('scaled_wdl_ce'), '{:.5f}')} "
+        f"(gain {_f(cov.get('ce_gain'), '{:+.5f}')})  "
+        f"ECE {_f(cov.get('raw_ece'), '{:.5f}')}->{_f(cov.get('scaled_ece'), '{:.5f}')}")
+    lines.append(
+        f"  tte 20-80s (decided): n={c20.get('n', 0)}  "
+        f"optimal_T={_f(c20.get('optimal_T'), '{:.4f}')}  "
+        f"WDL_CE {_f(c20.get('raw_wdl_ce'), '{:.5f}')}->{_f(c20.get('scaled_wdl_ce'), '{:.5f}')} "
+        f"(gain {_f(c20.get('ce_gain'), '{:+.5f}')})  "
+        f"ECE {_f(c20.get('raw_ece'), '{:.5f}')}->{_f(c20.get('scaled_ece'), '{:.5f}')}")
     lines.append("")
     lines.append("2) Auxiliary heads (state V head)")
     aux = report["aux"]
@@ -1509,6 +1626,19 @@ def render_report(report):
                  f"soft_ce_rows={c['fork_soft_ce_rows']}  Q soft-CE={_f(c['fork_soft_ce'], '{:.4f}')}  "
                  f"Pearson_r(Q_score,target)={_f(c['fork_pearson_r'], '{:.4f}')}  "
                  f"top1_agreement={_f(c['fork_top1_agreement'], '{:.4f}')}")
+    fbk = c.get("fork_by_kind") or {}
+    if fbk:
+        lines.append("  fork breakdown by decision kind:")
+        hdr_f = (f"{'kind':<13}{'N':>6}{'rows':>7}{'soft_CE':>10}{'pol_CE':>10}"
+                 f"{'Pearson_r':>11}{'top1':>8}")
+        lines.append("  " + hdr_f)
+        lines.append("  " + "-" * len(hdr_f))
+        for kind in sorted(fbk):
+            b = fbk[kind]
+            lines.append(
+                f"  {kind:<13}{b['n_positions']:>6d}{b['soft_ce_rows']:>7d}"
+                f"{_f(b['q_soft_ce'], '{:.4f}'):>10}{_f(b['pol_ce'], '{:.4f}'):>10}"
+                f"{_f(b['pearson_r'], '{:.4f}'):>11}{_f(b['top1_agreement'], '{:.4f}'):>8}")
     lines.append("")
     lines.append("5) Baseline deltas & Gate G5 check  (delta = net - baseline; negative is better)")
     deltas = report.get("deltas", {})
@@ -1536,7 +1666,8 @@ def render_report(report):
     temporal = report.get("temporal", {})
     lines.append(f"  note: {temporal.get('note', TEMPORAL_TTE_NOTE)}")
     lines.append("  A) WDL + died20 by estimated time-to-end (decided games only, result != 0)")
-    hdr = (f"{'tte_bin':<10}{'N':>7}{'WDL_CE':>9}{'Brier':>8}{'cCE':>9}{'cBrier':>8}{'AUC_L':>8}{'AUC_W':>8}"
+    hdr = (f"{'tte_bin':<10}{'N':>7}{'WDL_CE':>9}{'Brier':>8}{'cCE':>9}{'cBrier':>8}{'hCE':>9}"
+           f"{'AUC_L':>8}{'hAUC_L':>8}{'AUC_W':>8}"
            f"{'d20N':>7}{'d20pos':>8}{'d20BCE':>9}{'d20AUC':>8}{'hAUC':>8}")
     lines.append("  " + hdr)
     lines.append("  " + "-" * len(hdr))
@@ -1544,7 +1675,9 @@ def render_report(report):
         lines.append(
             f"  {b['label']:<10}{b['n']:>7d}{_f(b['wdl_ce'], '{:.4f}'):>9}{_f(b['wdl_brier'], '{:.4f}'):>8}"
             f"{_f(b['const_wdl_ce'], '{:.4f}'):>9}{_f(b['const_wdl_brier'], '{:.4f}'):>8}"
-            f"{_f(b['roc_auc_loss'], '{:.4f}'):>8}{_f(b['roc_auc_win'], '{:.4f}'):>8}"
+            f"{_f(b.get('heur_wdl_ce'), '{:.4f}'):>9}"
+            f"{_f(b['roc_auc_loss'], '{:.4f}'):>8}{_f(b.get('heur_roc_auc_loss'), '{:.4f}'):>8}"
+            f"{_f(b['roc_auc_win'], '{:.4f}'):>8}"
             f"{b['died20_n']:>7d}{_f(b['died20_pos_rate'], '{:.3f}'):>8}{_f(b['died20_bce'], '{:.4f}'):>9}"
             f"{_f(b['died20_roc_auc'], '{:.4f}'):>8}{_f(b['heur_died20_roc_auc'], '{:.4f}'):>8}")
     wl = temporal.get("died20_within_losses", {})
@@ -1597,29 +1730,161 @@ def pick_device(arg):
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Offline V/Q evaluator and baseline comparison for v3 AZ nets")
-    ap.add_argument("--model", required=True, help="v3 .az weights file")
-    ap.add_argument("--data", nargs="+", required=True, help=".azd files, directories or globs")
+    ap.add_argument("--model", default=None,
+                    help="v3 .az weights file (required unless --summary-json is given)")
+    ap.add_argument("--data", nargs="+", default=None,
+                    help=".azd files, directories or globs (required unless --summary-json is given)")
     ap.add_argument("--layout", default=os.path.join(ROOT, "models", "az", "layout.json"))
-    ap.add_argument("--val-mod", type=int, default=10, help="validation split is game_id %% val_mod == 0")
+    ap.add_argument("--val-mod", type=int, default=10, help="validation split is game_id %% val_mod == val_fold")
+    ap.add_argument("--val-fold", type=int, default=0,
+                    help="validation fold: game_id %% val_mod == val_fold (default 0)")
     ap.add_argument("--all-records", action="store_true", help="evaluate all valid records instead of the val split")
     ap.add_argument("--batch", type=int, default=256, help="positions per forward batch")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
-    ap.add_argument("--out", default=None, help="optional JSON report path")
+    ap.add_argument("--out", default=None, help="optional JSON report path (or summary JSON path with --summary-json)")
     ap.add_argument("--state-only", action="store_true",
                     help="evaluate only the state V(s)/aux head (skip candidate forward passes; marks candidates skipped)")
     ap.add_argument("--fail-on-g5", action="store_true", default=False,
                     help="exit with code 1 when Gate G5 checks do not pass")
-    return ap.parse_args(argv)
+    ap.add_argument("--summary-json", nargs="+", default=None, metavar="REPORT.json",
+                    help="aggregate existing JSON reports across folds (no --model/--data required)")
+    args = ap.parse_args(argv)
+    if not args.summary_json:
+        missing = []
+        if args.model is None:
+            missing.append("--model")
+        if args.data is None:
+            missing.append("--data")
+        if missing:
+            ap.error("the following arguments are required: " + ", ".join(missing))
+    return args
+
+
+def _dig(obj, *keys):
+    cur = obj
+    for k in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(k)
+        if cur is None:
+            return None
+    return cur
+
+
+def _summary_tte_bin(report, label):
+    bins = _dig(report, "temporal", "by_tte_decided") or []
+    for b in bins:
+        if isinstance(b, dict) and b.get("label") == label:
+            return b
+    return {}
+
+
+def _summary_fold_metrics():
+    """Ordered (metric name, extractor) pairs aggregated across fold JSON reports."""
+    specs = [
+        ("wdl_ce", lambda r: _dig(r, "state", "overall", "wdl_ce")),
+        ("wdl_brier", lambda r: _dig(r, "state", "overall", "wdl_brier")),
+        ("roc_auc_loss", lambda r: _dig(r, "state", "overall", "roc_auc_loss")),
+        ("died20_auc", lambda r: _dig(r, "aux", "died20", "roc_auc")),
+        ("within_loss_died20_auc", lambda r: _dig(r, "temporal", "died20_within_losses", "net_roc_auc")),
+        ("vs_constant.wdl_ce", lambda r: _dig(r, "deltas", "vs_constant", "wdl_ce")),
+        ("vs_heuristic.wdl_ce", lambda r: _dig(r, "deltas", "vs_heuristic", "wdl_ce")),
+        ("vs_heuristic.died20_roc_auc", lambda r: _dig(r, "deltas", "vs_heuristic", "died20_roc_auc")),
+        ("tte 0-10s.wdl_ce", lambda r: _summary_tte_bin(r, "0-10s").get("wdl_ce")),
+        ("tte 0-10s.heur_wdl_ce", lambda r: _summary_tte_bin(r, "0-10s").get("heur_wdl_ce")),
+        ("tte 0-10s.roc_auc_loss", lambda r: _summary_tte_bin(r, "0-10s").get("roc_auc_loss")),
+        ("tte 10-20s.wdl_ce", lambda r: _summary_tte_bin(r, "10-20s").get("wdl_ce")),
+        ("tte 10-20s.heur_wdl_ce", lambda r: _summary_tte_bin(r, "10-20s").get("heur_wdl_ce")),
+        ("tte 10-20s.died20_roc_auc", lambda r: _summary_tte_bin(r, "10-20s").get("died20_roc_auc")),
+        ("tte 10-20s.heur_died20_roc_auc", lambda r: _summary_tte_bin(r, "10-20s").get("heur_died20_roc_auc")),
+        ("tte 20-40s.wdl_ce", lambda r: _summary_tte_bin(r, "20-40s").get("wdl_ce")),
+        ("tte 20-40s.heur_wdl_ce", lambda r: _summary_tte_bin(r, "20-40s").get("heur_wdl_ce")),
+        ("tte 20-40s.roc_auc_loss", lambda r: _summary_tte_bin(r, "20-40s").get("roc_auc_loss")),
+        ("calibration_diag.overall.optimal_T", lambda r: _dig(r, "calibration_diag", "overall", "optimal_T")),
+        ("calibration_diag.overall.scaled_wdl_ce", lambda r: _dig(r, "calibration_diag", "overall", "scaled_wdl_ce")),
+    ]
+    return specs
+
+
+def _agg_mean_std_se(values):
+    clean = []
+    nums = []
+    for v in values:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            clean.append(None)
+        else:
+            fv = float(v)
+            clean.append(fv)
+            nums.append(fv)
+    n = len(nums)
+    if n == 0:
+        return dict(values=clean, n=0, mean=None, std=None, se=None)
+    mean = sum(nums) / n
+    std = math.sqrt(sum((x - mean) ** 2 for x in nums) / n)
+    se = std / math.sqrt(n)
+    return dict(values=clean, n=n, mean=float(mean), std=float(std), se=float(se))
+
+
+def summarize_reports(paths, out_path=None):
+    """Load per-fold JSON reports, print a fold comparison table, and return the aggregated dict."""
+    paths = list(paths)
+    reports = []
+    for p in paths:
+        with open(p) as f:
+            rep = json.load(f)
+        if not isinstance(rep, dict):
+            raise EvalError(f"{p}: report JSON is not an object")
+        reports.append(rep)
+    n_folds = len(reports)
+    metrics = {}
+    rows = []
+    for name, getter in _summary_fold_metrics():
+        stats = _agg_mean_std_se([getter(rep) for rep in reports])
+        metrics[name] = stats
+        rows.append((name, stats))
+    summary = dict(n_folds=int(n_folds),
+                   fold_paths=[os.path.abspath(p) for p in paths],
+                   metrics=metrics)
+    for name, st in metrics.items():
+        summary[name] = st
+    lines = [f"=== multi-fold summary ({n_folds} report{'s' if n_folds != 1 else ''}) ==="]
+    fold_cols = "".join(f"{('fold' + str(i)):>10}" for i in range(n_folds))
+    hdr = f"{'metric':<38}{fold_cols}  {'mean ± std':>21}  {'mean ± se':>21}"
+    lines.append(hdr)
+    lines.append("-" * len(hdr))
+    for name, st in rows:
+        fvals = "".join(f"{_f(v, '{:.5f}'):>10}" for v in st["values"])
+        if st["mean"] is None:
+            ms, mse = "n/a", "n/a"
+        else:
+            ms = f"{st['mean']:.5f} ± {st['std']:.5f}"
+            mse = f"{st['mean']:.5f} ± {st['se']:.5f}"
+        lines.append(f"{name:<38}{fvals}  {ms:>21}  {mse:>21}")
+    print("\n".join(lines))
+    if out_path:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        with open(out_path, "w") as f:
+            json.dump(_json_safe(summary), f, indent=2)
+            f.write("\n")
+        print(f"\nwrote summary JSON: {out_path}")
+    return summary
 
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     t0 = time.time()
     try:
+        if args.summary_json:
+            summarize_reports(args.summary_json, out_path=args.out)
+            return 0
         if args.batch < 1:
             raise EvalError("--batch must be >= 1")
         if args.val_mod < 0:
             raise EvalError("--val-mod must be >= 0")
+        if (not args.all_records) and args.val_mod > 0:
+            if not (0 <= args.val_fold < args.val_mod):
+                raise EvalError(f"--val-fold must satisfy 0 <= val_fold < val_mod "
+                                f"(got val_fold={args.val_fold}, val_mod={args.val_mod})")
         if not os.path.exists(args.layout):
             raise EvalError(f"layout file missing: {args.layout}")
         L = load_layout_file(args.layout)
@@ -1648,8 +1913,8 @@ def main(argv=None):
                 eval_mask = np.ones(N, dtype=bool)
                 split_desc = "all_valid" + ("" if args.all_records else " (val_mod=0)")
             else:
-                eval_mask = (game_ids % args.val_mod) == 0
-                split_desc = f"game_id % {args.val_mod} == 0"
+                eval_mask = (game_ids % args.val_mod) == args.val_fold
+                split_desc = f"game_id % {args.val_mod} == {args.val_fold}"
             if not eval_mask.any():
                 raise EvalError(f"validation split {split_desc} selected 0 of {N} valid records")
             if (not args.all_records) and args.val_mod > 0 and (~eval_mask).any():
@@ -1708,13 +1973,20 @@ def main(argv=None):
                 fm = np.zeros(len(X_all), dtype=bool); fm[n_eval:] = True
             heur = heuristic_baseline_metrics(X_all, flags2, results2, aux2, em, fm)
             p20_eval_all = heur.pop("p20_eval_all", None)
+            heur_wdl_logp = heur.pop("wdl_logp_eval_all", None)
             heur.pop("model20", None)  # fitted logistic params stay internal; p20_eval_all feeds temporal tables
             heur["constant"]["fit_note"] = fit_note
             t_ms_eval = np.asarray(t_ms_all[eval_indices], dtype=np.int64)
             temporal = temporal_breakdowns(
                 res["v_logits"], res["v_aux"], res["results"], res["flags"], res["aux_true"],
-                heur["constant"].get("prior"), p20_eval_all, tte_s, t_ms_eval)
+                heur["constant"].get("prior"), p20_eval_all, tte_s, t_ms_eval,
+                heur_wdl_logp=heur_wdl_logp)
             deltas, g5 = compute_deltas_and_g5(state_overall, aux_metrics, heur)
+            m_20_80 = (res["results"] != 0) & (tte_s >= 20.0) & (tte_s < 80.0)
+            calibration_diag = dict(
+                overall=fit_temperature(res["v_logits"], res["results"]),
+                tte_20_80s=fit_temperature(res["v_logits"][m_20_80], res["results"][m_20_80]),
+            )
         finally:
             try:
                 ds.close()
@@ -1725,7 +1997,7 @@ def main(argv=None):
             config=dict(model=os.path.abspath(args.model), net_impl=getattr(net, "_az_eval_source", "unknown"),
                         variant=arch["variant"], param_count=int(arch["n_params"]), device=str(device),
                         layout=dict(L), feature_offsets=off, split=split_desc, val_mod=args.val_mod,
-                        all_records=bool(args.all_records), batch=int(args.batch),
+                        val_fold=int(args.val_fold), all_records=bool(args.all_records), batch=int(args.batch),
                         state_only=bool(args.state_only), eval_mask_count=int(n_eval)),
             dataset=dict(paths=dataset_paths, n_files=len(dataset_paths),
                          n_valid=int(N), n_eval=int(n_eval)),
@@ -1735,6 +2007,7 @@ def main(argv=None):
             deltas=deltas,
             g5=g5,
             temporal=temporal,
+            calibration_diag=calibration_diag,
             candidates=res["candidates"],
             timing=dict(elapsed_s=float(time.time() - t0)),
         )
