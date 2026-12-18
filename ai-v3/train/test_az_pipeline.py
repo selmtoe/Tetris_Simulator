@@ -4,12 +4,16 @@ Run with either:
   py -3.11 train/test_az_pipeline.py
   py -3.11 -m unittest train/test_az_pipeline.py -v
 """
+import contextlib
+import io
 import os
 import re
+import statistics
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -685,6 +689,793 @@ class TestAzPipeline(unittest.TestCase):
             self.assertLess(final_m["val_v_ce"], init_m["val_v_ce"], msg=proc.stdout)
             self.assertLess(final_m["val_q_ce"], init_m["val_q_ce"], msg=proc.stdout)
             self.assertGreater(final_m["val_loss_auc"], init_m["val_loss_auc"], msg=proc.stdout)
+
+
+# ---------------------------------------------------------------------- W1 tests/helpers
+def _w1_write_full(data_dir, records, name="shard_00.azd"):
+    os.makedirs(data_dir, exist_ok=True)
+    path = os.path.join(data_dir, name)
+    write_v2_file(path, records, encode_version=5, state_size=780, cand_size=299, n_aux=3)
+    return path
+
+
+def _w1_write_mixed_full(data_dir, games=(1, 2), records_per_game=12, name="mixed.azd"):
+    recs = []
+    for gid in games:
+        for r in range(records_per_game):
+            recs.append(make_synthetic_record(gid, r))
+    return _w1_write_full(data_dir, recs, name=name)
+
+
+def _expected_offsets(paths, valid_only):
+    offs = []
+    for p in paths:
+        with open(p, "rb") as f:
+            data = f.read()
+        hdr = az_data.HEADER_STRUCT.unpack_from(data, 0)
+        magic, fmt, enc, st, ca, na, reserved = hdr
+        off = az_data.HEADER_BYTES
+        while off < len(data):
+            nc, chosen, flags, t_ms, decision, game_id, result = az_data.REC_PRE.unpack_from(data, off)
+            off += az_data.REC_PRE_BYTES
+            payload = off
+            need = 4 * na + 4 * st + 4 * nc * ca + 4 * nc
+            if flags & az_data.FLAG_HAS_CAND_WDL:
+                need += 12 * nc
+            off += need
+            if valid_only and not (flags & az_data.FLAG_LABEL_VALID):
+                continue
+            offs.append(payload)
+    return np.asarray(offs, dtype=np.int64)
+
+
+def _to_i32_arr(values):
+    v = np.asarray(values, dtype=np.int64) & 0xFFFFFFFF
+    return np.where(v >= 0x80000000, v - 0x100000000, v).astype(np.int64)
+
+
+def _expected_batch_from_load(ld, idx):
+    idx = np.asarray(idx, dtype=np.int64).reshape(-1)
+    B = int(idx.size)
+    nc = ld["n_cands"][idx].astype(np.int64)
+    M = int(nc.sum())
+    starts = np.concatenate([[0], np.cumsum(ld["n_cands"].astype(np.int64))])
+    owner = np.repeat(np.arange(B, dtype=np.int64), nc)
+    chosen_row = np.full((B,), -1, dtype=np.int64)
+    chosen_s = _to_i32_arr(ld["chosen"][idx]) if B else np.zeros((0,), dtype=np.int64)
+    cand_parts, pol_parts, cw_parts = [], [], []
+    row = 0
+    for b, i in enumerate(idx):
+        n = int(nc[b])
+        s = int(starts[int(i)])
+        e = s + n
+        ch = int(chosen_s[b])
+        if 0 <= ch < n:
+            chosen_row[b] = row + ch
+        row += n
+        cand_parts.append(ld["cands"][s:e])
+        pol_parts.append(ld["policy"][s:e])
+        cw_parts.append(ld["cand_wdl"][s:e])
+    ca_sz = ld["cands"].shape[1] if ld["cands"].ndim == 2 else 0
+    cands = np.concatenate(cand_parts, axis=0) if M else np.zeros((0, ca_sz), np.float32)
+    policy = np.concatenate(pol_parts) if M else np.zeros((0,), np.float32)
+    cand_wdl = np.concatenate(cw_parts, axis=0) if M else np.zeros((0, 3), np.float32)
+    return dict(state=ld["state"][idx], cands=cands, owner=owner, policy=policy,
+                cand_wdl=cand_wdl, chosen_row=chosen_row,
+                flags=ld["flags"][idx].astype(np.uint32),
+                result=ld["result"][idx].astype(np.int8),
+                aux=ld["aux"][idx], game_id=ld["game_id"][idx].astype(np.int32))
+
+
+class TestW1Features(unittest.TestCase):
+    def _run_main(self, argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            az_train.main(argv)
+        return buf.getvalue()
+
+    def _assert_batch_matches_load(self, batch, ld, idx):
+        exp = _expected_batch_from_load(ld, idx)
+        dtypes = dict(state=np.float32, cands=np.float32, owner=np.int64, policy=np.float32,
+                      cand_wdl=np.float32, chosen_row=np.int64, flags=np.uint32,
+                      result=np.int8, aux=np.float32, game_id=np.int32)
+        self.assertEqual(set(batch.keys()), set(dtypes.keys()))
+        for k, dt in dtypes.items():
+            got = np.asarray(batch[k])
+            self.assertEqual(got.dtype, np.dtype(dt), k)
+            self.assertEqual(got.shape, exp[k].shape, k)
+            want = np.ascontiguousarray(exp[k], dtype=dt)
+            self.assertEqual(got.tobytes(), want.tobytes(), f"{k} bit mismatch")
+
+    # W1-1 ----------------------------------------------------------------
+    def test_w1_single_pass_parity_and_handles(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_size, cand_size, n_aux = 9, 5, 3
+            rng = np.random.default_rng(1234)
+            for shard in range(3):
+                recs = []
+                for j in range(7):
+                    kind = (shard * 7 + j) % 4  # 0 state-only, 1 traj, 2 fork, 3 traj
+                    flags = az_data.FLAG_LABEL_VALID
+                    if kind == 2:
+                        flags |= az_data.FLAG_HAS_CAND_WDL
+                    if j == 5:
+                        flags &= ~az_data.FLAG_LABEL_VALID  # one invalid record per shard
+                    if j % 3 == 0:
+                        flags |= az_data.FLAG_WAKE
+                    if j % 2 == 0:
+                        flags |= az_data.FLAG_CENSORED_20S
+                    gid = shard * 10 + (j // 3) + 1
+                    nc = 0 if kind == 0 else 1 + ((shard + j) % 4)
+                    chosen = 0xFFFFFFFF if nc == 0 else int(rng.integers(0, nc))
+                    rec = dict(
+                        n_cands=nc, chosen=chosen, flags=flags,
+                        t_ms=shard * 100000 + j * 100 + 7,
+                        decision=j + 1, game_id=gid,
+                        result=int(rng.integers(-1, 2)),
+                        aux=rng.standard_normal(n_aux).astype(np.float32),
+                        state=rng.standard_normal(state_size).astype(np.float32),
+                        cands=rng.standard_normal((nc, cand_size)).astype(np.float32),
+                        policy=np.where(rng.random(nc) < 0.25, -1.0,
+                                        rng.random(nc)).astype(np.float32),
+                    )
+                    if kind == 2:
+                        cw = rng.random((nc, 3)).astype(np.float32)
+                        if nc >= 2:
+                            cw[-1] = -1.0
+                        rec["cand_wdl"] = cw
+                    recs.append(rec)
+                write_v2_file(os.path.join(td, f"shard_{shard:02d}.azd"), recs,
+                              encode_version=5, state_size=state_size,
+                              cand_size=cand_size, n_aux=n_aux)
+            paths = [os.path.join(td, f"shard_{s:02d}.azd") for s in range(3)]
+            for valid_only in (False, True):
+                ld = az_data.load(td, valid_only=valid_only)
+                exp_off = _expected_offsets(paths, valid_only)
+                # expected file_idx from per-file record counts
+                fi_parts = []
+                for fi, p in enumerate(paths):
+                    with open(p, "rb") as f:
+                        data = f.read()
+                    off = az_data.HEADER_BYTES
+                    n = 0
+                    while off < len(data):
+                        nc, chosen, flags, *_ = az_data.REC_PRE.unpack_from(data, off)
+                        off += az_data.REC_PRE_BYTES
+                        need = 4 * n_aux + 4 * state_size + 4 * nc * cand_size + 4 * nc
+                        if flags & az_data.FLAG_HAS_CAND_WDL:
+                            need += 12 * nc
+                        off += need
+                        if valid_only and not (flags & az_data.FLAG_LABEL_VALID):
+                            continue
+                        n += 1
+                    fi_parts.append(np.full(n, fi, dtype=np.int32))
+                exp_fidx = np.concatenate(fi_parts) if fi_parts else np.zeros((0,), np.int32)
+                for cache in (False, True):
+                    for max_open in (2, 64):
+                        with az_data.open_dataset(td, valid_only=valid_only, max_open=max_open,
+                                                  cache_states=cache) as ds:
+                            N = len(ds)
+                            self.assertEqual(N, int(ld["n_cands"].size))
+                            self.assertEqual(ds._fast_handles is not None, len(paths) <= max_open)
+                            meta = dict(
+                                file_idx=(ds.file_idx, exp_fidx.astype(np.int32), np.int32),
+                                offset=(ds.offset, exp_off, np.int64),
+                                n_cands=(ds.n_cands, ld["n_cands"], np.int32),
+                                chosen=(ds.chosen, _to_i32_arr(ld["chosen"]), np.int32),
+                                flags=(ds.flags, ld["flags"], np.uint32),
+                                t_ms=(ds.t_ms, ld["t_ms"], np.int32),
+                                decision=(ds.decision, ld["decision"], np.int32),
+                                game_id=(ds.game_id, ld["game_id"], np.int32),
+                                result=(ds.result, ld["result"], np.int8),
+                            )
+                            for name, (got, ref, dt) in meta.items():
+                                self.assertEqual(got.dtype, np.dtype(dt), name)
+                                want = np.ascontiguousarray(np.asarray(ref).astype(dt))
+                                self.assertEqual(np.ascontiguousarray(got).tobytes(), want.tobytes(), name)
+                            self.assertEqual(ds.aux.dtype, np.dtype(np.float32))
+                            self.assertEqual(ds.aux.tobytes(),
+                                             np.ascontiguousarray(ld["aux"], dtype=np.float32).tobytes())
+                            self.assertIsNotNone(ds.header)
+                            if cache:
+                                self.assertIsNotNone(ds._state_cache)
+                                self.assertEqual(ds.state_cache_bytes(), N * state_size * 4)
+                                self.assertEqual(ds._state_cache.dtype, np.dtype(np.float32))
+                                self.assertEqual(ds._state_cache.shape, (N, state_size))
+                                self.assertEqual(ds._state_cache.tobytes(),
+                                                 np.ascontiguousarray(ld["state"], dtype=np.float32).tobytes())
+                                obj = ds._state_cache
+                                ds.enable_state_cache()  # idempotent
+                                self.assertIs(ds._state_cache, obj)
+                            else:
+                                self.assertIsNone(ds._state_cache)
+                            test_indices = [
+                                np.arange(N, dtype=np.int64),
+                                np.array([N - 1, 0, min(2, N - 1), min(2, N - 1)], dtype=np.int64),
+                                np.array([N - 1], dtype=np.int64),
+                            ]
+                            if N >= 4:
+                                test_indices.append(np.array([3, 1, 3, 0], dtype=np.int64))
+                            for idx in test_indices:
+                                self._assert_batch_matches_load(ds.fetch_batch(idx), ld, idx)
+                        self.assertIsNone(ds._fast_handles[0] if ds._fast_handles is not None else None)
+                        self.assertEqual(len(ds._lru), 0)
+
+    # W1-2 ----------------------------------------------------------------
+    def test_w1_state_only_parity(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_size, cand_size, n_aux = 7, 4, 2
+            rng = np.random.default_rng(77)
+            recs = []
+            for j in range(9):
+                nc = 0 if j in (1, 4) else 1 + (j % 3)
+                flags = az_data.FLAG_LABEL_VALID | (az_data.FLAG_HAS_CAND_WDL if j in (2, 6) else 0)
+                rec = dict(n_cands=nc, chosen=0xFFFFFFFF if nc == 0 else j % nc,
+                           flags=flags, t_ms=j * 10, decision=j, game_id=1 + j // 3,
+                           result=int(rng.integers(-1, 2)),
+                           aux=rng.standard_normal(n_aux).astype(np.float32),
+                           state=rng.standard_normal(state_size).astype(np.float32),
+                           cands=rng.standard_normal((nc, cand_size)).astype(np.float32),
+                           policy=rng.random(nc).astype(np.float32))
+                if j in (2, 6):
+                    rec["cand_wdl"] = rng.random((nc, 3)).astype(np.float32)
+                recs.append(rec)
+            path = write_v2_file(os.path.join(td, "so.azd"), recs, encode_version=5,
+                                 state_size=state_size, cand_size=cand_size, n_aux=n_aux)
+            idx = np.array([6, 2, 1, 0, 7, 2], dtype=np.int64)
+            for cache in (False, True):
+                with az_data.open_dataset(path, valid_only=False, cache_states=cache) as ds:
+                    full = ds.fetch_batch(idx)
+                    so = ds.fetch_batch(idx, state_only=True)
+                    self.assertEqual(so["state"].dtype, np.dtype(np.float32))
+                    self.assertEqual(so["state"].tobytes(), full["state"].tobytes())
+                    self.assertEqual(so["cands"].shape, (0, cand_size))
+                    self.assertEqual(so["owner"].shape, (0,))
+                    self.assertEqual(so["policy"].shape, (0,))
+                    self.assertEqual(so["cand_wdl"].shape, (0, 3))
+                    self.assertEqual(so["cands"].dtype, np.dtype(np.float32))
+                    self.assertEqual(so["owner"].dtype, np.dtype(np.int64))
+                    self.assertEqual(so["policy"].dtype, np.dtype(np.float32))
+                    self.assertEqual(so["cand_wdl"].dtype, np.dtype(np.float32))
+                    self.assertEqual(so["chosen_row"].dtype, np.dtype(np.int64))
+                    self.assertEqual(so["chosen_row"].shape, (idx.size,))
+                    self.assertTrue(bool(np.all(so["chosen_row"] == -1)))
+                    for k in ("flags", "result", "aux", "game_id"):
+                        self.assertEqual(so[k].tobytes(), full[k].tobytes(), k)
+                    if cache:
+                        self.assertIsNotNone(ds._state_cache)
+                    else:
+                        self.assertIsNone(ds._state_cache)
+                        ds.enable_state_cache()
+                        self.assertIsNotNone(ds._state_cache)
+                        so2 = ds.fetch_batch(idx, state_only=True)
+                        self.assertEqual(so2["state"].tobytes(), full["state"].tobytes())
+                        self.assertEqual(ds.state_cache_bytes(), len(ds) * state_size * 4)
+                    empty = ds.fetch_batch(np.zeros((0,), dtype=np.int64), state_only=True)
+                    self.assertEqual(empty["state"].shape, (0, state_size))
+                    self.assertEqual(empty["cands"].shape, (0, cand_size))
+                    self.assertEqual(empty["cand_wdl"].shape, (0, 3))
+
+    # W1-3 ----------------------------------------------------------------
+    def test_w1_v_only_prefetch_identity_and_weight_decay(self):
+        L = az_model.load_layout()
+        with tempfile.TemporaryDirectory() as td:
+            dd = os.path.join(td, "data")
+            _w1_write_mixed_full(dd)
+            layout = os.path.join(td, "layout.json")
+            import json
+            with open(layout, "w") as f:
+                json.dump(L, f)
+            common = ["--data", dd, "--device", "cpu", "--layout", layout,
+                      "--steps", "3", "--batch", "8", "--seed", "0", "--val-mod", "0",
+                      "--q-weight", "0", "--pol-weight", "0"]
+            ck_paths = []
+            for pf in ("0", "1"):
+                out = os.path.join(td, f"vonly_{pf}.az")
+                iop = os.path.join(td, f"vonly_{pf}.io")
+                ck = os.path.join(td, f"vonly_{pf}.pt")
+                self._run_main(common + ["--out", out, "--io", iop, "--save-ckpt", ck,
+                                         "--prefetch", pf])
+                ck_paths.append(ck)
+            s0 = torch.load(ck_paths[0], map_location="cpu", weights_only=False)["state_dict"]
+            s1 = torch.load(ck_paths[1], map_location="cpu", weights_only=False)["state_dict"]
+            self.assertEqual(set(s0.keys()), set(s1.keys()))
+            for k in s0:
+                self.assertTrue(torch.equal(s0[k], s1[k]), f"prefetch parity failed for {k}")
+
+            # weight decay must not touch the unused candidate branch in V-only training
+            torch.manual_seed(2024)
+            init_net = az_model.AzNet(L)
+            init_az = os.path.join(td, "init_vonly.az")
+            init_net.export(init_az)
+            out = os.path.join(td, "vonly_wd.az")
+            iop = os.path.join(td, "vonly_wd.io")
+            ck = os.path.join(td, "vonly_wd.pt")
+            self._run_main(["--data", dd, "--device", "cpu", "--layout", layout,
+                            "--out", out, "--io", iop, "--save-ckpt", ck,
+                            "--init-az", init_az, "--steps", "3", "--batch", "8",
+                            "--seed", "0", "--val-mod", "0", "--q-weight", "0",
+                            "--pol-weight", "0", "--weight-decay", "0.1", "--lr", "1e-2",
+                            "--prefetch", "1"])
+            trained = torch.load(ck, map_location="cpu", weights_only=False)["state_dict"]
+            base = init_net.state_dict()
+            candidate_prefixes = ("cand.", "joint.", "dq_wdl.", "pol.")
+            other_max = 0.0
+            for k in base:
+                diff = float((trained[k].float() - base[k].float()).abs().max())
+                if k.startswith(candidate_prefixes):
+                    self.assertEqual(diff, 0.0, f"candidate parameter changed: {k}")
+                else:
+                    other_max = max(other_max, diff)
+            self.assertGreater(other_max, 0.0)
+
+    # W1-4 ----------------------------------------------------------------
+    def test_w1_init_az_and_init_ckpt_roundtrip(self):
+        L = az_model.load_layout()
+        with tempfile.TemporaryDirectory() as td:
+            dd = os.path.join(td, "data")
+            _w1_write_full(dd, [make_synthetic_record(1, r) for r in range(4)])
+            layout = os.path.join(td, "layout.json")
+            import json
+            with open(layout, "w") as f:
+                json.dump(L, f)
+            for vi, variant in enumerate(("conv2d", "conv1d")):
+                torch.manual_seed(100 + vi)
+                net = az_model.AzNet(L, variant=variant)
+                az_path = os.path.join(td, f"init_{variant}.az")
+                net.export(az_path)
+                state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+                ckpt_path = os.path.join(td, f"init_{variant}.pt")
+                torch.save({"state_dict": state}, ckpt_path)
+                raw_path = os.path.join(td, f"init_{variant}_raw.pt")
+                torch.save(state, raw_path)
+
+                # --init-az
+                out_az = os.path.join(td, f"out_az_{variant}.az")
+                txt = self._run_main(["--data", dd, "--out", out_az,
+                                      "--io", os.path.join(td, f"out_az_{variant}.io"),
+                                      "--device", "cpu", "--layout", layout,
+                                      "--variant", variant, "--init-az", az_path,
+                                      "--epochs", "0", "--val-mod", "0"])
+                self.assertIn("initialized weights", txt)
+                with open(az_path, "rb") as f:
+                    az_bytes = f.read()
+                with open(out_az, "rb") as f:
+                    out_bytes = f.read()
+                self.assertEqual(out_bytes, az_bytes)
+                fresh = az_model.AzNet(L, variant=variant)
+                az_train.load_az_weights(fresh, out_az)
+                md = max(float((fresh.state_dict()[k].float() - state[k].float()).abs().max())
+                         for k in state)
+                self.assertEqual(md, 0.0, f"init-az {variant} max diff {md}")
+
+                # --init-ckpt (checkpoint dict and raw state dict)
+                for tag, pt in (("ckpt", ckpt_path), ("raw", raw_path)):
+                    out_pt = os.path.join(td, f"out_{tag}_{variant}.az")
+                    txt = self._run_main(["--data", dd, "--out", out_pt,
+                                          "--io", os.path.join(td, f"out_{tag}_{variant}.io"),
+                                          "--device", "cpu", "--layout", layout,
+                                          "--variant", variant, "--init-ckpt", pt,
+                                          "--epochs", "0", "--val-mod", "0"])
+                    self.assertIn("initialized weights", txt)
+                    fresh2 = az_model.AzNet(L, variant=variant)
+                    az_train.load_az_weights(fresh2, out_pt)
+                    md2 = max(float((fresh2.state_dict()[k].float() - state[k].float()).abs().max())
+                              for k in state)
+                    self.assertEqual(md2, 0.0, f"init-ckpt {tag} {variant} max diff {md2}")
+
+                # wrong variant is rejected by load_az_weights
+                wrong = "conv1d" if variant == "conv2d" else "conv2d"
+                with self.assertRaises(ValueError):
+                    az_train.load_az_weights(az_model.AzNet(L, variant=wrong), az_path)
+
+            # mutually exclusive flags
+            with self.assertRaises(SystemExit):
+                az_train.main(["--data", dd, "--out", os.path.join(td, "x.az"),
+                               "--device", "cpu", "--layout", layout,
+                               "--init-ckpt", os.path.join(td, "init_conv2d.pt"),
+                               "--init-az", os.path.join(td, "init_conv2d.az")])
+
+    # W1-5 ----------------------------------------------------------------
+    def test_w1_freeze_v_trains_only_fork_branch(self):
+        L = az_model.load_layout()
+        with tempfile.TemporaryDirectory() as td:
+            dd = os.path.join(td, "data")
+            recs = []
+            for gid in range(1, 6):
+                for r in (3, 9):  # all FLAG_HAS_CAND_WDL fork records
+                    recs.append(make_synthetic_record(gid, r))
+            self.assertTrue(all(int(x["flags"]) & az_data.FLAG_HAS_CAND_WDL for x in recs))
+            _w1_write_full(dd, recs)
+            layout = os.path.join(td, "layout.json")
+            import json
+            with open(layout, "w") as f:
+                json.dump(L, f)
+            torch.manual_seed(77)
+            init_net = az_model.AzNet(L)
+            init_az = os.path.join(td, "init_freeze.az")
+            init_net.export(init_az)
+            base = {k: v.detach().cpu().clone() for k, v in init_net.state_dict().items()}
+
+            args = az_train.build_parser().parse_args([
+                "--data", dd, "--out", "x.az", "--device", "cpu", "--layout", layout,
+                "--freeze-v", "--q-weight", "1.0", "--pol-weight", "0.5",
+                "--val-mod", "5", "--steps", "5", "--batch", "8", "--lr", "0.01",
+                "--weight-decay", "0.0", "--prefetch", "0"])
+            ds = az_data.open_dataset(dd, valid_only=True)
+            try:
+                train_idx, _val_idx = az_train.game_split(ds.game_id, 5)
+                batch = ds.fetch_batch(train_idx)
+            finally:
+                ds.close()
+            tb = az_train._to_torch_batch(batch, torch.device("cpu"))
+            net0 = az_model.AzNet(L)
+            az_train.load_az_weights(net0, init_az)
+            net0.train()
+            with torch.no_grad():
+                _, _, _, lq0, lp0 = az_train._batch_losses(net0, tb, args)
+
+            out = os.path.join(td, "freeze.az")
+            iop = os.path.join(td, "freeze.io")
+            ck = os.path.join(td, "freeze.pt")
+            txt = self._run_main(["--data", dd, "--save-ckpt", ck, "--device", "cpu",
+                                  "--layout", layout, "--out", out, "--io", iop,
+                                  "--init-az", init_az, "--freeze-v",
+                                  "--q-weight", "1.0", "--pol-weight", "0.5",
+                                  "--val-mod", "5", "--steps", "5", "--batch", "8",
+                                  "--lr", "0.01", "--weight-decay", "0.0", "--prefetch", "0"])
+            state = torch.load(ck, map_location="cpu", weights_only=False)["state_dict"]
+            frozen_prefixes = ("conv1.", "conv2.", "convs.", "state.", "v_wdl.", "v_aux.")
+            trainable_prefixes = ("cand.", "joint.", "dq_wdl.", "pol.")
+            for k in base:
+                diff = float((state[k].float() - base[k].float()).abs().max())
+                if k.startswith(frozen_prefixes):
+                    self.assertEqual(diff, 0.0, f"frozen parameter changed: {k}")
+            for pref in trainable_prefixes:
+                keys = [k for k in base if k.startswith(pref)]
+                self.assertTrue(keys, pref)
+                md = max(float((state[k].float() - base[k].float()).abs().max()) for k in keys)
+                self.assertGreater(md, 0.0, f"trainable branch {pref} did not change")
+
+            net1 = az_model.AzNet(L)
+            net1.load_state_dict(state)
+            net1.train()
+            with torch.no_grad():
+                _, _, _, lq1, lp1 = az_train._batch_losses(net1, tb, args)
+            self.assertLess(float(lq1), float(lq0), "fork Q loss did not decrease")
+            self.assertLess(float(lp1), float(lp0), "fork policy loss did not decrease")
+            self.assertIn("val_fork_q_ce=", txt)
+
+    # W1-6 ----------------------------------------------------------------
+    def test_w1_q_fork_only_and_pol_fork_only(self):
+        L = az_model.load_layout()
+        with tempfile.TemporaryDirectory() as td:
+            dd = os.path.join(td, "data")
+            # r=1,4 trajectory records; r=3,9 fork records
+            recs = [make_synthetic_record(1, r) for r in (1, 3, 4, 9)]
+            path = _w1_write_full(dd, recs)
+            ds = az_data.open_dataset(path, valid_only=True)
+            try:
+                batch = ds.fetch_batch(np.arange(len(ds), dtype=np.int64))
+            finally:
+                ds.close()
+            tb_a = az_train._to_torch_batch(batch, torch.device("cpu"))
+            net = az_model.AzNet(L)
+            net.train()
+            args = az_train.build_parser().parse_args([
+                "--data", dd, "--out", "x.az", "--device", "cpu",
+                "--q-weight", "1.0", "--pol-weight", "0.5",
+                "--q-fork-only", "--pol-fork-only"])
+
+            def clone_tb(tb):
+                return {k: (v.clone() if torch.is_tensor(v) else v) for k, v in tb.items()}
+
+            tb_b = clone_tb(tb_a)
+            is_fork_pos = (tb_a["flags"].long() & az_data.FLAG_HAS_CAND_WDL) != 0
+            traj_pos = torch.nonzero(~is_fork_pos, as_tuple=False).squeeze(1)
+            self.assertGreater(int(traj_pos.numel()), 0)
+            self.assertGreater(int(is_fork_pos.sum().item()), 0)
+            # change result/class and policy of trajectory records only
+            tb_b["cls"][traj_pos] = (tb_b["cls"][traj_pos] + 1) % 3
+            row_sel = torch.isin(tb_a["owner"].long(), traj_pos)
+            tb_b["policy"][row_sel] = torch.where(tb_b["policy"][row_sel] >= 0.0,
+                                                  torch.full_like(tb_b["policy"][row_sel], 0.2),
+                                                  tb_b["policy"][row_sel])
+            tb_b["chosen_row"][traj_pos] = torch.where(
+                tb_b["chosen_row"][traj_pos] >= 0,
+                tb_b["chosen_row"][traj_pos] - 1,
+                tb_b["chosen_row"][traj_pos])
+            total_a, lv_a, la_a, lq_a, lp_a = az_train._batch_losses(net, tb_a, args)
+            total_b, lv_b, la_b, lq_b, lp_b = az_train._batch_losses(net, tb_b, args)
+            self.assertTrue(torch.equal(lq_a, lq_b), "q_fork_only l_q changed with trajectory targets")
+            self.assertTrue(torch.equal(lp_a, lp_b), "pol_fork_only l_pol changed with trajectory policy")
+            self.assertFalse(torch.equal(lv_a, lv_b))
+            # sanity: without the flags these losses ARE affected by trajectory targets
+            args_off = az_train.build_parser().parse_args([
+                "--data", dd, "--out", "x.az", "--device", "cpu",
+                "--q-weight", "1.0", "--pol-weight", "0.5"])
+            _, _, _, lq_off_a, lp_off_a = az_train._batch_losses(net, tb_a, args_off)
+            _, _, _, lq_off_b, lp_off_b = az_train._batch_losses(net, tb_b, args_off)
+            self.assertFalse(torch.equal(lq_off_a, lq_off_b))
+            self.assertFalse(torch.equal(lp_off_a, lp_off_b))
+
+            # masked cand_wdl rows get exact zero Q gradient under fork_only
+            torch.manual_seed(3)
+            owner = torch.tensor([0, 0, 0, 0, 1, 1, 1, 2, 2, 2], dtype=torch.long)
+            M = int(owner.numel())
+            q = torch.randn(M, 3, requires_grad=True)
+            v = torch.randn(3, 3)
+            cand_wdl = torch.full((M, 3), -1.0)
+            cand_wdl[5] = torch.tensor([0.2, 0.3, 0.5])
+            cand_wdl[6] = torch.tensor([0.6, 0.2, 0.2])
+            flags = torch.tensor([az_data.FLAG_LABEL_VALID,
+                                  az_data.FLAG_LABEL_VALID | az_data.FLAG_HAS_CAND_WDL,
+                                  az_data.FLAG_LABEL_VALID | az_data.FLAG_HAS_CAND_WDL],
+                                 dtype=torch.long)
+            chosen_row = torch.tensor([2, -1, 8], dtype=torch.long)
+            cls = torch.tensor([0, 1, 2], dtype=torch.long)
+            loss = az_train.q_loss(q, v, owner, cand_wdl, flags, chosen_row, cls,
+                                   dq_reg=0.0, fork_only=True)
+            loss.backward()
+            masked = cand_wdl[:, 0] < 0.0
+            self.assertEqual(float(q.grad[masked].abs().max()), 0.0)
+            self.assertGreater(float(q.grad[~masked].abs().max()), 0.0)
+            # changing trajectory result has exact zero effect on fork-only Q loss
+            q2 = q.detach().clone().requires_grad_(True)
+            cls2 = cls.clone()
+            cls2[0] = (cls2[0] + 1) % 3
+            loss2 = az_train.q_loss(q2, v, owner, cand_wdl, flags, chosen_row, cls2,
+                                    dq_reg=0.0, fork_only=True)
+            loss2.backward()
+            self.assertTrue(torch.equal(loss.detach(), loss2.detach()))
+            self.assertTrue(torch.equal(q.grad, q2.grad))
+
+            # masked policy rows (including trajectory rows under pol_fork_only) get zero gradient
+            pol_owner = torch.tensor([0, 0, 1, 1, 1, 2, 2], dtype=torch.long)
+            pol_policy = torch.tensor([0.5, 0.5, 0.4, 0.6, -1.0, 0.3, 0.7],
+                                      dtype=torch.float32)
+            fork_pos = np.array([False, True, True])  # only positions 1 and 2 are fork
+            row_keep = fork_pos[pol_owner.numpy()]
+            policy_fork = torch.from_numpy(np.where(row_keep, pol_policy.numpy(), -1.0))
+            pol = torch.randn(7, requires_grad=True)
+            lpol = az_train.masked_policy_loss(pol, policy_fork, pol_owner, num_positions=3)
+            lpol.backward()
+            self.assertEqual(float(pol.grad[policy_fork < 0.0].abs().max()), 0.0)
+            self.assertGreater(float(pol.grad[policy_fork >= 0.0].abs().max()), 0.0)
+
+    # W1-7 ----------------------------------------------------------------
+    def test_w1_fork_batch_frac_and_fork_validation_metrics(self):
+        with tempfile.TemporaryDirectory() as td:
+            dd = os.path.join(td, "data")
+            traj_rs = [1, 2, 4, 5, 7, 8, 10, 11, 13, 14]
+            recs = []
+            for gid in (1, 2, 3, 4):
+                for r in traj_rs:
+                    recs.append(make_synthetic_record(gid, r))
+            for gid in (1, 2, 3, 4):
+                recs.append(make_synthetic_record(gid, 3))
+            for gid in (5, 10):
+                for r in (3, 9):
+                    recs.append(make_synthetic_record(gid, r))
+            _w1_write_full(dd, recs)
+            out = os.path.join(td, "frac.az")
+            iop = os.path.join(td, "frac.io")
+            recorded = []
+            orig_losses = az_train._batch_losses
+
+            def wrapped(net, tb, args):
+                fl = tb["flags"].detach().cpu().numpy()
+                recorded.append((int(fl.size),
+                                 int(np.sum((fl & az_data.FLAG_HAS_CAND_WDL) != 0))))
+                return orig_losses(net, tb, args)
+
+            buf = io.StringIO()
+            with mock.patch.object(az_train, "_batch_losses", new=wrapped):
+                with contextlib.redirect_stdout(buf):
+                    az_train.main(["--data", dd, "--out", out, "--io", iop,
+                                   "--device", "cpu", "--variant", "conv2d",
+                                   "--epochs", "1", "--batch", "8", "--seed", "0",
+                                   "--val-mod", "5", "--fork-batch-frac", "0.5",
+                                   "--q-weight", "1.0", "--pol-weight", "0.5"])
+            txt = buf.getvalue()
+            self.assertIn("fork_train 4 fork_val 4", txt)
+            # 40 traj records, 4 traj per batch -> 10 steps/epoch, every batch has fork rows
+            self.assertEqual(len(recorded), 10)
+            for bsz, nfork in recorded:
+                self.assertGreaterEqual(nfork, 1)
+                self.assertEqual(bsz, 8)
+                self.assertLessEqual(nfork, 4)
+            epoch_lines = [l for l in txt.splitlines() if l.startswith("epoch ")]
+            self.assertEqual(len(epoch_lines), 1)
+            for line in epoch_lines:
+                self.assertRegex(line, r"fetch=[0-9.]+s step=[0-9.]+s")
+            val_lines = [l for l in txt.splitlines() if l.startswith("val epoch")]
+            self.assertEqual(len(val_lines), 1)
+            found_fork = False
+            for line in val_lines:
+                d = {k: float(v) for k, v in re.findall(
+                    r"(\w+)=([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan)", line)}
+                for key in ("val_fork_q_ce", "val_fork_pol_ce", "val_fork_top1", "val_fork_r"):
+                    self.assertIn(key, d, line)
+                    self.assertTrue(np.isfinite(d[key]), f"{key} not finite in {line}")
+                found_fork = True
+            self.assertTrue(found_fork)
+
+    # W1-8 ----------------------------------------------------------------
+    def test_w1_cli_selftest_and_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = write_v2_file(os.path.join(td, "tiny.azd"),
+                                 [make_synthetic_record(1, r) for r in range(4)],
+                                 encode_version=5, state_size=780, cand_size=299, n_aux=3)
+            # in-process equivalents of `az_model.py selftest <td>` and `az_data.py --check <path>`
+            az_model.selftest(td)
+            self.assertTrue(os.path.exists(os.path.join(td, "selftest.az")))
+            self.assertTrue(os.path.exists(os.path.join(td, "selftest.io")))
+            self.assertTrue(os.path.exists(os.path.join(td, "selftest2d.az")))
+            self.assertTrue(os.path.exists(os.path.join(td, "selftest2d.io")))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = az_data.main(["--check", path])
+            out = buf.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertIn("format_version=2", out)
+            self.assertIn("records=4", out)
+            self.assertIn("hash=", out)
+
+
+# ---------------------------------------------------------------------- W1 synthetic throughput benchmark
+def _w1_write_benchmark_azd(path, n_records=4000, n_cands=8, state_size=780, cand_size=299, n_aux=3):
+    """Write a ~51 MB synthetic v2 .azd with 8 candidates per record (mixed trajectory/fork)."""
+    rng = np.random.default_rng(2026)
+    state = rng.standard_normal(state_size).astype(np.float32)
+    cands = rng.standard_normal((n_cands, cand_size)).astype(np.float32)
+    aux = rng.standard_normal(n_aux).astype(np.float32)
+    policy = np.full(n_cands, 1.0 / n_cands, dtype=np.float32)
+    cw = rng.random((n_cands, 3)).astype(np.float32)
+
+    def gen():
+        for i in range(n_records):
+            flags = az_data.FLAG_LABEL_VALID
+            rec = dict(n_cands=n_cands, chosen=i % n_cands, flags=flags, t_ms=i * 10,
+                       decision=i, game_id=i // 50 + 1,
+                       result=(1 if i % 3 == 0 else (-1 if i % 3 == 1 else 0)),
+                       aux=aux, state=state, cands=cands, policy=policy)
+            if i % 8 == 0:
+                rec["flags"] = flags | az_data.FLAG_HAS_CAND_WDL
+                rec["cand_wdl"] = cw
+            yield rec
+
+    write_v2_file(path, gen(), encode_version=5, state_size=state_size,
+                  cand_size=cand_size, n_aux=n_aux)
+    return path
+
+
+def _w1_time_fetch(ds, indices, batch_size, state_only, repeats=3):
+    times = []
+    for _ in range(repeats):
+        t = time.perf_counter()
+        for start in range(0, int(indices.size), batch_size):
+            ds.fetch_batch(indices[start:start + batch_size], state_only=state_only)
+        times.append(time.perf_counter() - t)
+    return min(times), statistics.median(times)
+
+
+def run_throughput_benchmark(out_dir=None, n_records=4000, batch_size=256, repeats=3):
+    """Measure 1 synthetic epoch (4000 records, batch 256, CPU); returns a dict of timings."""
+    import json
+    import torch.nn.functional as F
+    owned = out_dir is None
+    td = tempfile.mkdtemp(prefix="az_w1_bench_") if owned else out_dir
+    os.makedirs(td, exist_ok=True)
+    try:
+        path = os.path.join(td, "bench_4000.azd")
+        t_write = time.perf_counter()
+        _w1_write_benchmark_azd(path, n_records=n_records)
+        write_s = time.perf_counter() - t_write
+        size_mb = os.path.getsize(path) / (1024.0 * 1024.0)
+
+        # fetch_batch full vs state_only, cold cache vs RAM cache
+        with az_data.open_dataset(path, valid_only=False, cache_states=False) as ds:
+            N = len(ds)
+            indices = np.arange(N, dtype=np.int64)
+            full_min, full_med = _w1_time_fetch(ds, indices, batch_size, False, repeats)
+            so_nocache_min, so_nocache_med = _w1_time_fetch(ds, indices, batch_size, True, repeats)
+            t_cache = time.perf_counter()
+            ds.enable_state_cache()
+            cache_build_s = time.perf_counter() - t_cache
+            so_cache_after_enable_min, _ = _w1_time_fetch(ds, indices, batch_size, True, repeats)
+        with az_data.open_dataset(path, valid_only=False, cache_states=True) as ds_c:
+            so_cache_min, so_cache_med = _w1_time_fetch(ds_c, indices, batch_size, True, repeats)
+            full_cache_min, _ = _w1_time_fetch(ds_c, indices, batch_size, False, repeats)
+
+        # network step timing: old full-forward V-only path vs new V-only fast path
+        L = az_model.load_layout()
+        device = torch.device("cpu")
+        args = az_train.build_parser().parse_args([
+            "--data", path, "--out", os.path.join(td, "bench_out.az"),
+            "--device", "cpu", "--q-weight", "0", "--pol-weight", "0",
+            "--batch", str(batch_size)])
+        old_num_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        torch.manual_seed(0)
+        net_old = az_model.AzNet(L)
+        net_new = az_model.AzNet(L)
+        net_new.load_state_dict(net_old.state_dict())
+        opt_old = torch.optim.AdamW(net_old.parameters(), lr=args.lr,
+                                    weight_decay=args.weight_decay)
+        opt_new = torch.optim.AdamW(net_new.parameters(), lr=args.lr,
+                                    weight_decay=args.weight_decay)
+        ds = az_data.open_dataset(path, valid_only=False, cache_states=True)
+        try:
+            full_tbs, fast_tbs = [], []
+            for start in range(0, N, batch_size):
+                idx = indices[start:start + batch_size]
+                full_tbs.append(az_train._to_torch_batch(ds.fetch_batch(idx, state_only=False), device))
+                fast_tbs.append(az_train._to_torch_batch(ds.fetch_batch(idx, state_only=True), device))
+
+            def old_step(net, opt, tb):
+                st, ca, owner = tb["st"], tb["ca"], tb["owner"]
+                v_wdl, v_aux, _q_wdl, _pol = net(st, ca, owner, detach_v=True)
+                l_v = F.cross_entropy(v_wdl, tb["cls"])
+                l_aux = az_train.aux_loss(v_aux, tb["aux"], tb["flags"])
+                total = args.wdl_weight * l_v + args.aux_weight * l_aux
+                opt.zero_grad(set_to_none=True)
+                total.backward()
+                if args.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), args.grad_clip)
+                opt.step()
+                return float(total.detach())
+
+            def new_step(net, opt, tb):
+                total, l_v, l_aux, l_q, l_pol = az_train._batch_losses(net, tb, args)
+                opt.zero_grad(set_to_none=True)
+                total.backward()
+                if args.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), args.grad_clip)
+                opt.step()
+                return float(total.detach())
+
+            net_old.train()
+            net_new.train()
+            t = time.perf_counter()
+            loss_old = sum(old_step(net_old, opt_old, tb) for tb in full_tbs)
+            step_old_s = time.perf_counter() - t
+            t = time.perf_counter()
+            loss_new = sum(new_step(net_new, opt_new, tb) for tb in fast_tbs)
+            step_new_s = time.perf_counter() - t
+            weight_diff = max(float((a.detach() - b.detach()).abs().max())
+                              for a, b in zip(net_old.state_dict().values(),
+                                              net_new.state_dict().values()))
+        finally:
+            ds.close()
+            torch.set_num_threads(old_num_threads)
+        res = dict(
+            n_records=N, file_mb=size_mb, write_s=write_s, batch_size=batch_size,
+            repeats=repeats, n_batches=int((N + batch_size - 1) // batch_size),
+            fetch_full_ms_min=full_min * 1000.0, fetch_full_ms_med=full_med * 1000.0,
+            fetch_state_only_nocache_ms_min=so_nocache_min * 1000.0,
+            fetch_state_only_cache_ms_min=so_cache_min * 1000.0,
+            fetch_state_only_cache_ms_med=so_cache_med * 1000.0,
+            fetch_state_only_cache_after_enable_ms=so_cache_after_enable_min * 1000.0,
+            fetch_full_with_cache_ms=full_cache_min * 1000.0,
+            cache_build_s=cache_build_s,
+            state_cache_mb=ds.state_cache_bytes() / (1024.0 * 1024.0),
+            fetch_speedup_state_only_cache=full_min / so_cache_min if so_cache_min > 0 else float("inf"),
+            fetch_speedup_state_only_nocache=full_min / so_nocache_min if so_nocache_min > 0 else float("inf"),
+            fetch_speedup_cache_over_nocache=so_nocache_min / so_cache_min if so_cache_min > 0 else float("inf"),
+            v_only_epoch_full_forward_s=step_old_s,
+            v_only_epoch_fast_path_s=step_new_s,
+            v_only_step_speedup=step_old_s / step_new_s if step_new_s > 0 else float("inf"),
+            v_only_final_weight_max_abs_diff=weight_diff,
+            v_only_loss_old_last=loss_old / max(1, len(full_tbs)),
+            v_only_loss_new_last=loss_new / max(1, len(fast_tbs)),
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return res
+    finally:
+        if owned:
+            import shutil
+            shutil.rmtree(td, ignore_errors=True)
 
 
 if __name__ == "__main__":

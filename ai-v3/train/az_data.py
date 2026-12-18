@@ -260,25 +260,30 @@ class AzDataset:
     decision int32, game_id int32, result int8, aux float32[N, n_aux].
     """
 
-    def __init__(self, patterns, valid_only=False, max_open=MAX_OPEN_FILES):
+    def __init__(self, patterns, valid_only=False, max_open=MAX_OPEN_FILES, cache_states=False):
         self.patterns = patterns
         self.paths = expand_paths(patterns)
         if not self.paths:
             raise AzDataError(f"no data files: {patterns}")
         self.valid_only = bool(valid_only)
         self.max_open = max(1, int(max_open))
+        self._state_cache = None
         self._lru = OrderedDict()
         # aliases for convenience/introspection; all refer to the same LRU cache
         self._cache = self._lru
         self._handles = self._lru
+        # flat O(1) handle table when all files fit under max_open; LRU otherwise
+        self._fast_handles = ([None] * len(self.paths)) if len(self.paths) <= self.max_open else None
         self._scan()
+        if cache_states:
+            self.enable_state_cache()
 
-    # -- scan headers/records and fill exact-sized compact metadata arrays
+    # -- scan headers/records once and fill exact-sized compact metadata arrays
     def _scan(self):
         paths = self.paths
         header = None
-        counts = []
-        for p in paths:
+        per_file = []
+        for fi, p in enumerate(paths):
             with open(p, "rb") as f:
                 size = os.fstat(f.fileno()).st_size
                 if size < HEADER_BYTES:
@@ -292,81 +297,85 @@ class AzDataset:
                     if k1 != k0:
                         raise AzDataError(f"{p}: layout differs from {paths[0]}")
                 st, ca, na = hdr["state_size"], hdr["cand_size"], hdr["n_aux"]
-                kept = 0
+                f_off, f_nc, f_chosen, f_flags = [], [], [], []
+                f_t, f_dec, f_gid, f_res, f_aux = [], [], [], [], []
                 mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
                 try:
                     off = HEADER_BYTES
                     while off < size:
                         if off + REC_PRE_BYTES > size:
                             raise AzDataError(f"{p}: truncated record header at {off}")
-                        n_cands, chosen, flags, t_ms, decision, game_id, result = REC_PRE.unpack_from(mm, off)
                         rec_start = off
+                        n_cands, chosen, flags, t_ms, decision, game_id, result = REC_PRE.unpack_from(mm, off)
                         off += REC_PRE_BYTES
                         need = 4 * na + 4 * st + 4 * n_cands * ca + 4 * n_cands
                         if flags & FLAG_HAS_CAND_WDL:
                             need += 12 * n_cands
                         if off + need > size:
                             raise AzDataError(f"{p}: truncated record at {rec_start} (need {need} bytes)")
+                        payload = off
                         off += need
-                        if not self.valid_only or (flags & FLAG_LABEL_VALID):
-                            kept += 1
+                        if self.valid_only and not (flags & FLAG_LABEL_VALID):
+                            continue
+                        f_off.append(payload)
+                        f_nc.append(n_cands)
+                        f_chosen.append(_to_i32(chosen))
+                        f_flags.append(flags)
+                        f_t.append(_to_i32(t_ms))
+                        f_dec.append(_to_i32(decision))
+                        f_gid.append(_to_i32(game_id))
+                        f_res.append(result)
+                        if na:
+                            f_aux.append(np.frombuffer(mm, dtype="<f4", count=na, offset=payload).copy())
                     if off != size:
                         raise AzDataError(f"{p}: trailing data at {off}")
                 finally:
                     mm.close()
-                counts.append(kept)
-        total = int(sum(counts))
+                kept = len(f_nc)
+                a_off = np.asarray(f_off, dtype=np.int64)
+                a_nc = np.asarray(f_nc, dtype=np.int32)
+                a_chosen = np.asarray(f_chosen, dtype=np.int32)
+                a_flags = np.asarray(f_flags, dtype=np.uint32)
+                a_t = np.asarray(f_t, dtype=np.int32)
+                a_dec = np.asarray(f_dec, dtype=np.int32)
+                a_gid = np.asarray(f_gid, dtype=np.int32)
+                a_res = np.asarray(f_res, dtype=np.int8)
+                if na:
+                    a_aux = (np.stack(f_aux).astype(np.float32, copy=False) if kept
+                             else np.zeros((0, na), dtype=np.float32))
+                else:
+                    a_aux = np.zeros((kept, 0), dtype=np.float32)
+                per_file.append((np.full(kept, fi, dtype=np.int32), kept, a_off, a_nc,
+                                 a_chosen, a_flags, a_t, a_dec, a_gid, a_res, a_aux))
+
         self.header = header
         self.state_size = int(header["state_size"])
         self.cand_size = int(header["cand_size"])
         self.n_aux = int(header["n_aux"])
-        self.file_idx = np.empty(total, dtype=np.int32)
-        self.offset = np.empty(total, dtype=np.int64)
-        self.n_cands = np.empty(total, dtype=np.int32)
-        self.chosen = np.empty(total, dtype=np.int32)
-        self.flags = np.empty(total, dtype=np.uint32)
-        self.t_ms = np.empty(total, dtype=np.int32)
-        self.decision = np.empty(total, dtype=np.int32)
-        self.game_id = np.empty(total, dtype=np.int32)
-        self.result = np.empty(total, dtype=np.int8)
-        self.aux = np.empty((total, self.n_aux), dtype=np.float32)
+        na = self.n_aux
+        total = int(sum(pf[1] for pf in per_file))
 
-        # second pass: fill metadata values (only the selected rows)
-        cursor = 0
-        st, ca, na = self.state_size, self.cand_size, self.n_aux
-        for fi, p in enumerate(paths):
-            if counts[fi] == 0:
-                continue
-            with open(p, "rb") as f:
-                size = os.fstat(f.fileno()).st_size
-                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-                try:
-                    off = HEADER_BYTES
-                    while off < size and cursor < total:
-                        n_cands, chosen, flags, t_ms, decision, game_id, result = REC_PRE.unpack_from(mm, off)
-                        off += REC_PRE_BYTES
-                        payload = off
-                        need = 4 * na + 4 * st + 4 * n_cands * ca + 4 * n_cands
-                        if flags & FLAG_HAS_CAND_WDL:
-                            need += 12 * n_cands
-                        off += need
-                        if self.valid_only and not (flags & FLAG_LABEL_VALID):
-                            continue
-                        self.file_idx[cursor] = fi
-                        self.offset[cursor] = payload
-                        self.n_cands[cursor] = n_cands
-                        self.chosen[cursor] = _to_i32(chosen)
-                        self.flags[cursor] = flags
-                        self.t_ms[cursor] = _to_i32(t_ms)
-                        self.decision[cursor] = _to_i32(decision)
-                        self.game_id[cursor] = _to_i32(game_id)
-                        self.result[cursor] = result
-                        if na:
-                            self.aux[cursor] = np.frombuffer(mm, dtype="<f4", count=na, offset=payload)
-                        cursor += 1
-                finally:
-                    mm.close()
-        assert cursor == total
+        def _cat(field, dtype):
+            parts = [pf[field] for pf in per_file if pf[1]]
+            if not parts:
+                return np.zeros((total,), dtype=dtype)
+            return np.concatenate(parts).astype(dtype, copy=False)
+
+        self.file_idx = _cat(0, np.int32)
+        self.offset = _cat(2, np.int64)
+        self.n_cands = _cat(3, np.int32)
+        self.chosen = _cat(4, np.int32)
+        self.flags = _cat(5, np.uint32)
+        self.t_ms = _cat(6, np.int32)
+        self.decision = _cat(7, np.int32)
+        self.game_id = _cat(8, np.int32)
+        self.result = _cat(9, np.int8)
+        if na:
+            aux_parts = [pf[10] for pf in per_file if pf[1]]
+            self.aux = (np.concatenate(aux_parts, axis=0) if aux_parts
+                        else np.zeros((total, na), dtype=np.float32))
+        else:
+            self.aux = np.zeros((total, na), dtype=np.float32)
 
     # -- lifecycle / LRU handles
     def __len__(self):
@@ -391,7 +400,39 @@ class AzDataset:
         except Exception:
             pass
 
+    def state_cache_bytes(self):
+        """Bytes needed to hold all `state` rows as float32 in RAM."""
+        return int(len(self) * self.state_size * 4)
+
+    def enable_state_cache(self):
+        """Read all state rows sequentially by file into one contiguous float32 array (idempotent)."""
+        if self._state_cache is not None:
+            return
+        N = len(self)
+        st = self.state_size
+        cache = np.empty((N, st), dtype=np.float32)
+        if N and st:
+            base = 4 * self.n_aux
+            start = 0
+            while start < N:
+                fi = int(self.file_idx[start])
+                end = start + 1
+                while end < N and int(self.file_idx[end]) == fi:
+                    end += 1
+                _, mm = self._get_handle(fi)
+                for k in range(start, end):
+                    so = int(self.offset[k]) + base
+                    cache[k] = np.frombuffer(mm, dtype="<f4", count=st, offset=so)
+                start = end
+        self._state_cache = cache
+
     def close(self):
+        fh = getattr(self, "_fast_handles", None)
+        if fh is not None:
+            for i, pair in enumerate(fh):
+                if pair is not None:
+                    self._close_pair(pair)
+                    fh[i] = None
         for pair in list(self._lru.values()):
             self._close_pair(pair)
         self._lru.clear()
@@ -403,6 +444,20 @@ class AzDataset:
             pass
 
     def _get_handle(self, fi):
+        fh = getattr(self, "_fast_handles", None)
+        if fh is not None:
+            pair = fh[fi]
+            if pair is not None:
+                return pair
+            f = open(self.paths[fi], "rb")
+            try:
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            except Exception:
+                f.close()
+                raise
+            pair = (f, mm)
+            fh[fi] = pair
+            return pair
         pair = self._lru.get(fi)
         if pair is not None:
             self._lru.move_to_end(fi)
@@ -421,12 +476,15 @@ class AzDataset:
         return pair
 
     # -- batch fetch
-    def fetch_batch(self, indices):
+    def fetch_batch(self, indices, state_only=False):
         """Read a batch of record indices; returns a dict/Batch of numpy arrays.
 
         Keys: state [B, STATE], cands [M, CAND], owner [M] (local 0..B-1), policy [M],
         cand_wdl [M, 3] (-1 where no FLAG_HAS_CAND_WDL), chosen_row [B] (batch row in 0..M,
         or -1), flags [B], result [B], aux [B, n_aux], game_id [B].
+
+        With state_only=True only `state` is read; candidate arrays are empty and chosen_row
+        is all -1.
         """
         idx = np.asarray(indices, dtype=np.int64).reshape(-1)
         N = len(self)
@@ -447,31 +505,61 @@ class AzDataset:
                 aux=np.zeros((0, na), dtype=np.float32),
                 game_id=np.zeros((0,), dtype=np.int32),
             )
-        n_cands_b = self.n_cands[idx].astype(np.int64)
-        M = int(n_cands_b.sum())
-        state = np.empty((B, st_sz), dtype=np.float32)
-        cands = np.empty((M, ca_sz), dtype=np.float32)
-        policy = np.empty((M,), dtype=np.float32)
-        cand_wdl = np.full((M, 3), -1.0, dtype=np.float32)
-        owner = np.empty((M,), dtype=np.int64)
-        chosen_row = np.full((B,), -1, dtype=np.int64)
         flags = self.flags[idx].copy()
         result = self.result[idx].copy()
         aux = self.aux[idx].copy()
         game_id = self.game_id[idx].copy()
+        cache = self._state_cache
+        base = 4 * na
+
+        if state_only:
+            if cache is not None:
+                state = cache[idx]
+            else:
+                state = np.empty((B, st_sz), dtype=np.float32)
+                if st_sz:
+                    for b in range(B):
+                        i = int(idx[b])
+                        _, mm = self._get_handle(int(self.file_idx[i]))
+                        state[b] = np.frombuffer(
+                            mm, dtype="<f4", count=st_sz,
+                            offset=int(self.offset[i]) + base)
+            return Batch(
+                state=state,
+                cands=np.zeros((0, ca_sz), dtype=np.float32),
+                owner=np.zeros((0,), dtype=np.int64),
+                policy=np.zeros((0,), dtype=np.float32),
+                cand_wdl=np.zeros((0, 3), dtype=np.float32),
+                chosen_row=np.full((B,), -1, dtype=np.int64),
+                flags=flags, result=result, aux=aux, game_id=game_id,
+            )
+
+        n_cands_b = self.n_cands[idx].astype(np.int64)
+        M = int(n_cands_b.sum())
+        if cache is not None:
+            state = cache[idx]
+        else:
+            state = np.empty((B, st_sz), dtype=np.float32)
+            if st_sz:
+                for b in range(B):
+                    i = int(idx[b])
+                    _, mm = self._get_handle(int(self.file_idx[i]))
+                    state[b] = np.frombuffer(
+                        mm, dtype="<f4", count=st_sz,
+                        offset=int(self.offset[i]) + base)
+        cands = np.empty((M, ca_sz), dtype=np.float32)
+        policy = np.empty((M,), dtype=np.float32)
+        cand_wdl = np.full((M, 3), -1.0, dtype=np.float32)
+        owner = np.repeat(np.arange(B, dtype=np.int64), n_cands_b)
+        chosen_row = np.full((B,), -1, dtype=np.int64)
 
         row = 0
         for b in range(B):
-            i = int(idx[b])
             nc = int(n_cands_b[b])
-            fi = int(self.file_idx[i])
-            payload = int(self.offset[i])
-            _, mm = self._get_handle(fi)
-            so = payload + 4 * na
-            if st_sz:
-                state[b] = np.frombuffer(mm, dtype="<f4", count=st_sz, offset=so)
             if nc > 0:
-                owner[row:row + nc] = b
+                i = int(idx[b])
+                _, mm = self._get_handle(int(self.file_idx[i]))
+                so = int(self.offset[i]) + base
                 ch = int(self.chosen[i])
                 if 0 <= ch < nc:
                     chosen_row[b] = row + ch
@@ -481,7 +569,7 @@ class AzDataset:
                         mm, dtype="<f4", count=nc * ca_sz, offset=co).reshape(nc, ca_sz)
                 po = co + 4 * nc * ca_sz
                 policy[row:row + nc] = np.frombuffer(mm, dtype="<f4", count=nc, offset=po)
-                if int(self.flags[i]) & FLAG_HAS_CAND_WDL:
+                if int(flags[b]) & FLAG_HAS_CAND_WDL:
                     wo = po + 4 * nc
                     cand_wdl[row:row + nc] = np.frombuffer(
                         mm, dtype="<f4", count=3 * nc, offset=wo).reshape(nc, 3)

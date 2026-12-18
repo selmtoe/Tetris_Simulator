@@ -18,10 +18,13 @@ Best checkpoint by val_v_ce (or val_v_ce + val_q_ce when q_weight > 0 and fork r
 exported to --out and to the .io check file via write_io.
 """
 import argparse
+import concurrent.futures
+import struct
 import math
 import os
 import random
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -111,8 +114,8 @@ def aux_loss(v_aux, aux_t, flags):
     return l_d20 + l_a30 + l_r60
 
 
-def q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls):
-    """Per-supervised-row Q loss: fork soft CE rows + trajectory chosen-row CE rows."""
+def q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls, fork_only=False):
+    """Per-supervised-row Q loss: fork soft CE rows + (unless fork_only) trajectory chosen-row CE rows."""
     M = q_wdl.shape[0]
     terms = []
     if M > 0:
@@ -123,6 +126,8 @@ def q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls):
     is_fork = (flags.to(torch.long) & FLAG_HAS_CAND_WDL) != 0
     ch = chosen_row.long()
     traj = (~is_fork) & (ch >= 0)
+    if fork_only:
+        traj = torch.zeros_like(traj)
     if bool(traj.any().item()):
         traj_pos = torch.nonzero(traj, as_tuple=False).squeeze(1)
         chosen_rows = ch[traj_pos]
@@ -132,10 +137,10 @@ def q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls):
     return torch.cat(terms)
 
 
-def q_loss(q_wdl, v_wdl, owner, cand_wdl, flags, chosen_row, cls, dq_reg=1e-4):  # noqa: E501
+def q_loss(q_wdl, v_wdl, owner, cand_wdl, flags, chosen_row, cls, dq_reg=1e-4, fork_only=False):  # noqa: E501
     """Supervised Q loss (mean over all supervised Q rows, 0 if none) + dq regularization."""
     owner = owner.long()
-    losses = q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls)
+    losses = q_supervised_losses(q_wdl, cand_wdl, flags, chosen_row, cls, fork_only=fork_only)
     if losses.numel() > 0:
         total = losses.mean()
     else:
@@ -181,8 +186,29 @@ def roc_auc_mann_whitney(y_true, scores):
     return float((rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
-def evaluate(net, ds, indices, batch_size=256, device=None):
-    """Validate `net` over record indices of an AzDataset; returns metric dict."""
+def _pearson_r(x, y):
+    x = np.asarray(x, dtype=np.float64).ravel()
+    y = np.asarray(y, dtype=np.float64).ravel()
+    if x.size != y.size or x.size < 2:
+        return float("nan")
+    if np.all(x == x[0]) or np.all(y == y[0]):
+        return float("nan")
+    xm = x - x.mean()
+    ym = y - y.mean()
+    sx = float(np.sqrt(np.sum(xm * xm)))
+    sy = float(np.sqrt(np.sum(ym * ym)))
+    if sx <= 0.0 or sy <= 0.0:
+        return float("nan")
+    r = float(np.sum(xm * ym) / (sx * sy))
+    return r if math.isfinite(r) else float("nan")
+
+
+def evaluate(net, ds, indices, batch_size=256, device=None, state_only=False):
+    """Validate `net` over record indices of an AzDataset; returns metric dict.
+
+    With state_only=True only the V branch is evaluated: candidate/fork metrics are NaN and
+    their row/position counts are 0.
+    """
     indices = np.asarray(indices, dtype=np.int64).reshape(-1)
     if device is None:
         device = next(net.parameters()).device
@@ -196,24 +222,33 @@ def evaluate(net, ds, indices, batch_size=256, device=None):
     pol_loss_sum, pol_active_pos = 0.0, 0
     q_std_sum, q_std_pos = 0.0, 0
     rank_sum, rank_pos = 0.0, 0
+    fork_q_sum, fork_rows = 0.0, 0
+    fork_pol_sum, fork_pol_active = 0.0, 0
+    fork_positions = 0
+    fork_top1_hits, fork_top1_pos = 0, 0
+    fork_pred_parts, fork_tgt_parts = [], []
     with torch.no_grad():
         for start in range(0, len(indices), batch_size):
             idx = indices[start:start + batch_size]
-            batch = ds.fetch_batch(idx)
+            batch = ds.fetch_batch(idx, state_only=bool(state_only))
             st = torch.from_numpy(np.ascontiguousarray(batch["state"], dtype=np.float32)).to(device)
-            ca = torch.from_numpy(np.ascontiguousarray(batch["cands"], dtype=np.float32)).to(device)
-            owner = torch.from_numpy(np.ascontiguousarray(batch["owner"], dtype=np.int64)).to(device)
-            flags = torch.from_numpy(np.ascontiguousarray(batch["flags"], dtype=np.int64)).to(device)
             res_np = batch["result"].astype(np.int64)
             res = torch.from_numpy(np.ascontiguousarray(res_np)).to(device)
             cls = torch.where(res > 0, torch.zeros_like(res),
                               torch.where(res < 0, torch.full_like(res, 2), torch.ones_like(res))).long()
-            policy_t = torch.from_numpy(np.ascontiguousarray(batch["policy"], dtype=np.float32)).to(device)
-            cw_t = torch.from_numpy(np.ascontiguousarray(batch["cand_wdl"], dtype=np.float32)).to(device)
-            chosen_row_t = torch.from_numpy(np.ascontiguousarray(batch["chosen_row"], dtype=np.int64)).to(device)
+            flags_np = batch["flags"]
             aux_np = batch["aux"].astype(np.float32)
-
-            v_wdl, v_aux, q_wdl, pol = net(st, ca, owner, detach_v=False)
+            if state_only:
+                _, v_wdl, v_aux = net.eval_state(st)
+            else:
+                ca = torch.from_numpy(np.ascontiguousarray(batch["cands"], dtype=np.float32)).to(device)
+                owner = torch.from_numpy(np.ascontiguousarray(batch["owner"], dtype=np.int64)).to(device)
+                flags = torch.from_numpy(np.ascontiguousarray(flags_np, dtype=np.int64)).to(device)
+                policy_t = torch.from_numpy(np.ascontiguousarray(batch["policy"], dtype=np.float32)).to(device)
+                cw_t = torch.from_numpy(np.ascontiguousarray(batch["cand_wdl"], dtype=np.float32)).to(device)
+                chosen_row_t = torch.from_numpy(
+                    np.ascontiguousarray(batch["chosen_row"], dtype=np.int64)).to(device)
+                v_wdl, v_aux, q_wdl, pol = net(st, ca, owner, detach_v=False)
             B = int(st.shape[0])
 
             v_ce_sum += float(F.cross_entropy(v_wdl, cls, reduction="sum").detach().cpu())
@@ -224,12 +259,14 @@ def evaluate(net, ds, indices, batch_size=256, device=None):
             loss_scores.append(probs[:, 2].detach().cpu().numpy())
             loss_true.append(res_np == -1)
 
-            flags_np = batch["flags"]
             unc20 = (flags_np & FLAG_CENSORED_20S) == 0
             if bool(np.any(unc20)):
                 p20 = torch.sigmoid(v_aux[:, 0]).detach().cpu().numpy()[unc20]
                 d20_scores.append(p20)
                 d20_true.append(aux_np[unc20, 0] > 0.5)
+
+            if state_only:
+                continue
 
             ql = q_supervised_losses(q_wdl, cw_t, flags, chosen_row_t, cls)
             if ql.numel() > 0:
@@ -270,6 +307,44 @@ def evaluate(net, ds, indices, batch_size=256, device=None):
                     rank_pos += 1
                 row += nc
 
+            # separated fork metrics (rows with soft cand_wdl targets and fork-flagged positions)
+            flags64 = flags_np.astype(np.int64)
+            is_fork_pos = (flags64 & FLAG_HAS_CAND_WDL) != 0
+            fork_positions += int(is_fork_pos.sum())
+            cw_np = batch["cand_wdl"].astype(np.float32)
+            vf_idx = np.nonzero(cw_np[:, 0] >= 0.0)[0]
+            if vf_idx.size:
+                vf_t = torch.from_numpy(vf_idx).to(device)
+                logp_f = F.log_softmax(q_wdl[vf_t], dim=-1)
+                ce_f = -(cw_t[vf_t] * logp_f).sum(-1)
+                fork_q_sum += float(ce_f.sum().detach().cpu())
+                fork_rows += int(vf_idx.size)
+                probs_f = F.softmax(q_wdl[vf_t], dim=-1)
+                pred_f = (probs_f[:, 0] - 3.0 * probs_f[:, 2]).detach().cpu().numpy().astype(np.float64)
+                tgt_f = (cw_np[vf_idx, 0] - 3.0 * cw_np[vf_idx, 2]).astype(np.float64)
+                fork_pred_parts.append(pred_f)
+                fork_tgt_parts.append(tgt_f)
+                owner_rows = owner_np[vf_idx]
+                for b in np.unique(owner_rows):
+                    b_int = int(b)
+                    if not bool(is_fork_pos[b_int]):
+                        continue
+                    sel = owner_rows == b
+                    if int(sel.sum()) >= 2:
+                        fork_top1_pos += 1
+                        if int(np.argmax(pred_f[sel])) == int(np.argmax(tgt_f[sel])):
+                            fork_top1_hits += 1
+            if bool(is_fork_pos.any()):
+                row_fork = is_fork_pos[owner_np] if owner_np.size else np.zeros((0,), dtype=bool)
+                rf_t = torch.from_numpy(row_fork).to(device)
+                policy_fork = torch.where(rf_t, policy_t, torch.full_like(policy_t, -1.0))
+                active_f = _policy_active_mask(policy_fork, owner, B)
+                nact_f = int(active_f.sum().item())
+                if nact_f > 0:
+                    lpol_f = masked_policy_loss(pol, policy_fork, owner, B)
+                    fork_pol_sum += float(lpol_f.detach().cpu()) * nact_f
+                    fork_pol_active += nact_f
+
     def _mean(total, cnt):
         return float(total / cnt) if cnt > 0 else float("nan")
 
@@ -281,6 +356,14 @@ def evaluate(net, ds, indices, batch_size=256, device=None):
         died20_auc = float("nan")
     q_std = _mean(q_std_sum, q_std_pos)
     chosen_rank = _mean(rank_sum, rank_pos)
+    if fork_pred_parts:
+        fork_pred = np.concatenate(fork_pred_parts)
+        fork_tgt = np.concatenate(fork_tgt_parts)
+    else:
+        fork_pred = np.zeros((0,), dtype=np.float64)
+        fork_tgt = np.zeros((0,), dtype=np.float64)
+    fork_r = _pearson_r(fork_pred, fork_tgt)
+    fork_top1 = float(fork_top1_hits / fork_top1_pos) if fork_top1_pos > 0 else float("nan")
     return {
         "val_v_ce": _mean(v_ce_sum, n_positions),
         "val_v_brier": _mean(brier_sum, n_positions),
@@ -296,6 +379,13 @@ def evaluate(net, ds, indices, batch_size=256, device=None):
         "val_n": n_positions,
         "val_q_rows": q_rows,
         "val_pol_positions": pol_active_pos,
+        # separated fork validation metrics
+        "val_fork_q_ce": _mean(fork_q_sum, fork_rows),
+        "val_fork_pol_ce": _mean(fork_pol_sum, fork_pol_active),
+        "val_fork_top1": fork_top1,
+        "val_fork_r": fork_r,
+        "val_fork_rows": int(fork_rows),
+        "val_fork_positions": int(fork_positions),
     }
 
 
@@ -310,6 +400,18 @@ def format_metrics(metrics):
         except Exception:
             ok = False
         parts.append(f"{k}={float(v):.6f}" if ok else f"{k}=nan")
+    try:
+        has_fork_rows = int(metrics.get("val_fork_rows", 0)) > 0
+    except Exception:
+        has_fork_rows = False
+    if has_fork_rows:
+        for k in ("val_fork_q_ce", "val_fork_pol_ce", "val_fork_top1", "val_fork_r"):
+            v = metrics.get(k, float("nan"))
+            try:
+                ok = math.isfinite(float(v))
+            except Exception:
+                ok = False
+            parts.append(f"{k}={float(v):.6f}" if ok else f"{k}=nan")
     return " ".join(parts)
 
 
@@ -389,48 +491,228 @@ def _parse_int_tuple(s):
     return tuple(int(part.strip()) for part in s.split(",") if part.strip() != "")
 
 
-def _to_torch_batch(batch, device):
-    st = torch.from_numpy(np.ascontiguousarray(batch["state"], dtype=np.float32)).to(device)
-    ca = torch.from_numpy(np.ascontiguousarray(batch["cands"], dtype=np.float32)).to(device)
-    owner = torch.from_numpy(np.ascontiguousarray(batch["owner"], dtype=np.int64)).to(device)
-    flags = torch.from_numpy(np.ascontiguousarray(batch["flags"], dtype=np.int64)).to(device)
-    res = torch.from_numpy(np.ascontiguousarray(batch["result"], dtype=np.int64)).to(device)
+def _to_torch_batch(batch, device, pin_memory=False, non_blocking=False):
+    def _conv(arr, dtype):
+        t = torch.from_numpy(np.ascontiguousarray(arr, dtype=dtype))
+        if pin_memory:
+            t = t.pin_memory()
+        return t.to(device, non_blocking=non_blocking)
+
+    st = _conv(batch["state"], np.float32)
+    ca = _conv(batch["cands"], np.float32)
+    owner = _conv(batch["owner"], np.int64)
+    flags = _conv(batch["flags"], np.int64)
+    res = _conv(batch["result"], np.int64)
     cls = torch.where(res > 0, torch.zeros_like(res),
                       torch.where(res < 0, torch.full_like(res, 2), torch.ones_like(res))).long()
-    aux = torch.from_numpy(np.ascontiguousarray(batch["aux"], dtype=np.float32)).to(device)
-    policy = torch.from_numpy(np.ascontiguousarray(batch["policy"], dtype=np.float32)).to(device)
-    cand_wdl = torch.from_numpy(np.ascontiguousarray(batch["cand_wdl"], dtype=np.float32)).to(device)
-    chosen_row = torch.from_numpy(np.ascontiguousarray(batch["chosen_row"], dtype=np.int64)).to(device)
+    aux = _conv(batch["aux"], np.float32)
+    policy = _conv(batch["policy"], np.float32)
+    cand_wdl = _conv(batch["cand_wdl"], np.float32)
+    chosen_row = _conv(batch["chosen_row"], np.int64)
     return dict(st=st, ca=ca, owner=owner, flags=flags, cls=cls, aux=aux,
                 policy=policy, cand_wdl=cand_wdl, chosen_row=chosen_row)
 
 
 def _batch_losses(net, tb, args):
     st, ca, owner = tb["st"], tb["ca"], tb["owner"]
-    v_wdl, v_aux, q_wdl, pol = net(st, ca, owner, detach_v=True)
+    q_weight = float(args.q_weight)
+    pol_weight = float(args.pol_weight)
+    freeze_v = bool(getattr(args, "freeze_v", False))
     B = int(st.shape[0])
-    if B > 0:
-        l_v = F.cross_entropy(v_wdl, tb["cls"])
+    if q_weight == 0.0 and pol_weight == 0.0:
+        # V-only fast path: never execute the candidate branch.
+        _, v_wdl, v_aux = net.eval_state(st)
+        if B > 0:
+            l_v = F.cross_entropy(v_wdl, tb["cls"])
+        else:
+            l_v = v_wdl.sum() * 0.0
+        l_aux = aux_loss(v_aux, tb["aux"], tb["flags"])
+        total = args.wdl_weight * l_v + args.aux_weight * l_aux
+        zero = v_wdl.sum() * 0.0
+        return total, l_v, l_aux, zero, zero
+
+    if freeze_v:
+        # Frozen V branch: compute (hs, v_wdl, v_aux) without gradients and without dropout,
+        # then train only the candidate/fork branch on top of detached V features.
+        saved_dropout = float(net.dropout)
+        net.dropout = 0.0
+        try:
+            with torch.no_grad():
+                hs, v_wdl, v_aux = net.eval_state(st)
+        finally:
+            net.dropout = saved_dropout
+        owner_l = owner.long()
+        q_wdl, pol = net.cand_out(hs[owner_l], v_wdl[owner_l], ca, detach_v=True)
+        zero = v_wdl.sum() * 0.0
+        l_v = zero
+        l_aux = zero
     else:
-        l_v = v_wdl.sum() * 0.0
-    l_aux = aux_loss(v_aux, tb["aux"], tb["flags"])
+        v_wdl, v_aux, q_wdl, pol = net(st, ca, owner, detach_v=True)
+        if B > 0:
+            l_v = F.cross_entropy(v_wdl, tb["cls"])
+        else:
+            l_v = v_wdl.sum() * 0.0
+        l_aux = aux_loss(v_aux, tb["aux"], tb["flags"])
+
     l_q = q_loss(q_wdl, v_wdl, owner, tb["cand_wdl"], tb["flags"],
-                 tb["chosen_row"], tb["cls"], dq_reg=args.dq_reg)
-    l_pol = masked_policy_loss(pol, tb["policy"], owner, num_positions=B)
+                 tb["chosen_row"], tb["cls"], dq_reg=args.dq_reg,
+                 fork_only=bool(getattr(args, "q_fork_only", False)))
+    pol_policy = tb["policy"]
+    if bool(getattr(args, "pol_fork_only", False)):
+        has_fork_pos = (tb["flags"].to(torch.long) & FLAG_HAS_CAND_WDL) != 0
+        row_keep = has_fork_pos[owner.long()]
+        pol_policy = torch.where(row_keep, pol_policy, torch.full_like(pol_policy, -1.0))
+    l_pol = masked_policy_loss(pol, pol_policy, owner, num_positions=B)
     total = (args.wdl_weight * l_v + args.aux_weight * l_aux +
-             args.q_weight * l_q + args.pol_weight * l_pol)
+             q_weight * l_q + pol_weight * l_pol)
     return total, l_v, l_aux, l_q, l_pol
 
 
-def _best_score(metrics, q_weight, has_fork):
+def _best_score(metrics, q_weight, has_fork, freeze_v=False, pol_weight=0.0, q_fork_only=False):
+    """Checkpoint selection score (backwards compatible when optional kwargs are omitted)."""
+    fork_q = metrics.get("val_fork_q_ce", float("nan"))
+    try:
+        fork_q_finite = math.isfinite(float(fork_q))
+    except Exception:
+        fork_q_finite = False
+    if freeze_v and fork_q_finite:
+        score = float(fork_q)
+        if pol_weight > 0.0:
+            fork_p = metrics.get("val_fork_pol_ce", float("nan"))
+            try:
+                if math.isfinite(float(fork_p)):
+                    score += float(pol_weight) * float(fork_p)
+            except Exception:
+                pass
+        return score
     v = metrics.get("val_v_ce", float("nan"))
-    if not math.isfinite(float(v)):
+    try:
+        v_finite = math.isfinite(float(v))
+    except Exception:
+        v_finite = False
+    if not v_finite:
         return float("inf")
+    if q_weight > 0.0 and has_fork and fork_q_finite:
+        return float(v) + float(q_weight) * float(fork_q)
     if q_weight > 0.0 and has_fork:
         q = metrics.get("val_q_ce", float("nan"))
         if math.isfinite(float(q)):
             return float(v) + float(q)
     return float(v)
+
+
+# ---------------------------------------------------------------------- weight initialization / freezing
+def _load_ckpt_cpu(path):
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location="cpu")
+
+
+def load_init_checkpoint(net, path):
+    """Load a training checkpoint (ckpt['state_dict'] or a raw state dict) into `net` strictly."""
+    ckpt = _load_ckpt_cpu(path)
+    if isinstance(ckpt, dict) and "state_dict" in ckpt and isinstance(ckpt["state_dict"], dict):
+        state = ckpt["state_dict"]
+    else:
+        state = ckpt
+    net.load_state_dict(state, strict=True)
+    return net
+
+
+def load_az_weights(net, path):
+    """Parse a v3 'V3AZ' weight file, verify layout/variant/shape against `net`, load it.
+
+    Tensor order matches `az_model.AzNet.export`: convs (or conv1/conv2), state, v_wdl, v_aux,
+    cand, joint, dq_wdl, pol; each module contributes weight then bias.  The load is verified by
+    exporting `net` to a temporary file and comparing bytes exactly.
+    """
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 4 or data[:4] != az_model.MAGIC:
+        raise ValueError(f"{path}: bad magic {data[:4]!r}")
+    if len(data) < 4 + 36:
+        raise ValueError(f"{path}: truncated V3AZ header")
+    (version, enc, st_sz, ca_sz, hs, hc, hj, naux, variant_id) = struct.unpack_from("<9I", data, 4)
+    if version != az_model.FILE_VERSION:
+        raise ValueError(f"{path}: weight version {version}, expected {az_model.FILE_VERSION}")
+    L, s = net.L, net.sizes
+    if enc != L["ENCODE_VERSION"]:
+        raise ValueError(f"{path}: ENCODE_VERSION {enc} != net {L['ENCODE_VERSION']}")
+    if (st_sz, ca_sz) != (L["STATE"], L["CAND"]):
+        raise ValueError(f"{path}: state/cand sizes {st_sz}/{ca_sz} != net {L['STATE']}/{L['CAND']}")
+    if (hs, hc, hj, naux) != (s["hs"], s["hc"], s["hj"], s["naux"]):
+        raise ValueError(f"{path}: widths {(hs, hc, hj, naux)} != net {(s['hs'], s['hc'], s['hj'], s['naux'])}")
+    expect_variant = az_model.VARIANT_CONV1D if net.variant == "conv1d" else az_model.VARIANT_CONV2D
+    if variant_id != expect_variant:
+        raise ValueError(f"{path}: variant {variant_id} != net {net.variant} ({expect_variant})")
+    off = 40
+    if net.variant == "conv1d":
+        if len(data) < off + 8:
+            raise ValueError(f"{path}: truncated conv1d header")
+        c1, c2 = struct.unpack_from("<2I", data, off)
+        off += 8
+        if (c1, c2) != (net.c1, net.c2):
+            raise ValueError(f"{path}: conv1d channels {c1}/{c2} != net {net.c1}/{net.c2}")
+        mods = [net.conv1, net.conv2, net.state, net.v_wdl, net.v_aux,
+                net.cand, net.joint, net.dq_wdl, net.pol]
+    else:
+        if len(data) < off + 4:
+            raise ValueError(f"{path}: truncated conv2d header")
+        nconv = struct.unpack_from("<I", data, off)[0]
+        off += 4
+        if nconv != len(net.channels):
+            raise ValueError(f"{path}: conv2d layers {nconv} != net {len(net.channels)}")
+        need = off + 4 * nconv + 4 * nconv + 8
+        if len(data) < need:
+            raise ValueError(f"{path}: truncated conv2d header")
+        channels = struct.unpack_from("<" + "I" * nconv, data, off)
+        off += 4 * nconv
+        strides = struct.unpack_from("<" + "I" * nconv, data, off)
+        off += 4 * nconv
+        pool = struct.unpack_from("<2I", data, off)
+        off += 8
+        if tuple(channels) != tuple(int(x) for x in net.channels):
+            raise ValueError(f"{path}: channels {channels} != net {net.channels}")
+        if tuple(strides) != tuple(int(x) for x in net.strides):
+            raise ValueError(f"{path}: strides {strides} != net {net.strides}")
+        if tuple(pool) != tuple(int(x) for x in net.pool):
+            raise ValueError(f"{path}: pool {pool} != net {net.pool}")
+        mods = list(net.convs) + [net.state, net.v_wdl, net.v_aux,
+                                  net.cand, net.joint, net.dq_wdl, net.pol]
+    with torch.no_grad():
+        for m in mods:
+            for p in (m.weight, m.bias):
+                shape = tuple(p.shape)
+                numel = int(p.numel())
+                end = off + 4 * numel
+                if end > len(data):
+                    raise ValueError(f"{path}: truncated tensor data at byte {off}")
+                arr = np.frombuffer(data, dtype="<f4", count=numel, offset=off).reshape(shape)
+                p.copy_(torch.from_numpy(arr.copy()))
+                off = end
+    if off != len(data):
+        raise ValueError(f"{path}: {len(data) - off} trailing bytes after weights")
+    # exact roundtrip verification through net.export()
+    with tempfile.TemporaryDirectory() as td:
+        tmp = os.path.join(td, "roundtrip.az")
+        net.export(tmp)
+        with open(tmp, "rb") as f:
+            check = f.read()
+    if check != data:
+        raise ValueError(f"{path}: export roundtrip mismatch after loading weights")
+    return net
+
+
+def freeze_v_branch(net):
+    """Freeze trunk + state + v_wdl + v_aux parameters (requires_grad=False)."""
+    if net.variant == "conv1d":
+        mods = [net.conv1, net.conv2, net.state, net.v_wdl, net.v_aux]
+    else:
+        mods = list(net.convs) + [net.state, net.v_wdl, net.v_aux]
+    for m in mods:
+        for p in m.parameters():
+            p.requires_grad_(False)
 
 
 def build_parser():
@@ -466,11 +748,66 @@ def build_parser():
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--eval-every", type=int, default=1)
     ap.add_argument("--save-ckpt", default=None, help="optional best checkpoint .pt path")
+    # W1: Phase-2 initialization, freezing, fork-only supervision, fork oversampling, RAM/prefetch
+    ap.add_argument("--init-ckpt", default=None, help="initialize weights from a .pt checkpoint state_dict")
+    ap.add_argument("--init-az", default=None, help="initialize weights from a v3 .az weight file")
+    ap.add_argument("--freeze-v", action="store_true", help="freeze trunk/state/v_wdl/v_aux; train fork branch only")
+    ap.add_argument("--q-fork-only", action="store_true", help="supervise Q only on soft cand_wdl fork rows")
+    ap.add_argument("--pol-fork-only", action="store_true", help="supervise policy only on FLAG_HAS_CAND_WDL positions")
+    ap.add_argument("--fork-batch-frac", type=float, default=0.0, help="fraction of each batch drawn from fork_train (0..1)")
+    ap.add_argument("--cache-states-mb", type=int, default=1500, help="RAM state cache budget in MB (0 disables)")
+    ap.add_argument("--prefetch", type=int, default=1, help="1 = one background fetch thread, 0 = synchronous")
     return ap
+
+
+def _plain_batches(ds, idx_iter, state_only):
+    for idx in idx_iter:
+        yield idx, ds.fetch_batch(idx, state_only=state_only)
+
+
+def _prefetched_batches(executor, ds, idx_iter, state_only):
+    """Yield (idx, batch) while one background thread fetches the next batch."""
+    it = iter(idx_iter)
+    try:
+        cur_idx = next(it)
+    except StopIteration:
+        return
+    future = executor.submit(ds.fetch_batch, cur_idx, state_only=state_only)
+    while True:
+        try:
+            next_idx = next(it)
+        except StopIteration:
+            next_idx = None
+        next_future = None
+        if next_idx is not None:
+            next_future = executor.submit(ds.fetch_batch, next_idx, state_only=state_only)
+        batch = future.result()
+        yield cur_idx, batch
+        if next_idx is None:
+            return
+        cur_idx = next_idx
+        future = next_future
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.init_ckpt and args.init_az:
+        raise SystemExit("--init-ckpt and --init-az are mutually exclusive")
+    if args.freeze_v and args.q_weight == 0.0 and args.pol_weight == 0.0:
+        raise SystemExit("--freeze-v cannot be combined with V-only training (--q-weight 0 --pol-weight 0)")
+    try:
+        fork_frac = float(args.fork_batch_frac)
+    except Exception:
+        raise SystemExit("--fork-batch-frac must be in [0.0, 1.0]")
+    if not (0.0 <= fork_frac <= 1.0):
+        raise SystemExit("--fork-batch-frac must be in [0.0, 1.0]")
+    if 0.0 < fork_frac < 1.0 and args.batch < 2:
+        raise SystemExit("--fork-batch-frac between 0 and 1 requires --batch >= 2")
+    if args.cache_states_mb < 0:
+        raise SystemExit("--cache-states-mb must be >= 0")
+    if args.prefetch < 0:
+        raise SystemExit("--prefetch must be >= 0")
+    v_only = (args.q_weight == 0.0 and args.pol_weight == 0.0)
     if not os.path.exists(args.layout):
         raise SystemExit(f"layout file missing: {args.layout}; run `azcheck layout > {args.layout}`")
     L = load_layout(args.layout)
@@ -501,6 +838,9 @@ def main(argv=None):
             raise SystemExit("no usable records (check flags/label valid, or pass --include-invalid)")
         if args.batch <= 0:
             raise SystemExit("--batch must be > 0")
+        if args.cache_states_mb > 0 and ds.state_cache_bytes() <= args.cache_states_mb * 1024 * 1024:
+            ds.enable_state_cache()
+            print(f"state_cache enabled ({ds.state_cache_bytes() / (1024.0 * 1024.0):.1f} MB)")
 
         train_idx, val_idx = game_split(ds.game_id, args.val_mod)
         if train_idx.size == 0:
@@ -518,19 +858,58 @@ def main(argv=None):
         print(f"W/D/L share {np.mean(res > 0):.2f}/{np.mean(res == 0):.2f}/{np.mean(res < 0):.2f} "
               f"state_only {int(np.sum(ds.n_cands == 0))} val_mod {args.val_mod}")
 
+        train_fork_mask = (flags_all[train_idx] & np.uint64(FLAG_HAS_CAND_WDL)) != 0
+        fork_train = train_idx[train_fork_mask]
+        traj_train = train_idx[~train_fork_mask]
+        if val_idx.size:
+            val_fork_mask = (flags_all[val_idx] & np.uint64(FLAG_HAS_CAND_WDL)) != 0
+            fork_val = val_idx[val_fork_mask]
+        else:
+            fork_val = np.zeros((0,), dtype=np.int64)
+        print(f"fork_train {int(fork_train.size)} fork_val {int(fork_val.size)}")
+
         channels = _parse_int_tuple(args.channels)
         strides = _parse_int_tuple(args.strides)
         pool = _parse_int_tuple(args.pool)
         net = AzNet(L, c1=args.c1, c2=args.c2, hs=args.hs, hc=args.hc, hj=args.hj, naux=naux,
                     variant=args.variant, channels=channels, strides=strides, pool=pool, dropout=args.dropout)
+        if args.init_ckpt:
+            load_init_checkpoint(net, args.init_ckpt)
+            print(f"initialized weights from checkpoint {args.init_ckpt}")
+        elif args.init_az:
+            load_az_weights(net, args.init_az)
+            print(f"initialized weights from az file {args.init_az}")
+        if args.freeze_v:
+            freeze_v_branch(net)
+            print("freeze_v enabled: trunk/state/v_wdl/v_aux frozen")
         net.to(device)
         n_params = int(sum(p.numel() for p in net.parameters()))
+        trainable = [p for p in net.parameters() if p.requires_grad]
         print(f"model variant {args.variant} channels {channels} strides {strides} pool {pool} "
               f"hs {args.hs} hc {args.hc} hj {args.hj} naux {naux} params {n_params}")
 
-        opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-        steps_per_epoch = int(math.ceil(train_idx.size / args.batch))
+        fork_mode = "none"
+        n_fork_batch = 0
+        n_traj_batch = 0
+        if fork_frac > 0.0 and fork_train.size > 0 and traj_train.size > 0:
+            if fork_frac >= 1.0:
+                fork_mode = "pure"
+                n_fork_batch = args.batch
+                n_traj_batch = 0
+                eff_steps = int(math.ceil(fork_train.size / args.batch))
+            else:
+                fork_mode = "mix"
+                n_fork_batch = max(1, min(args.batch - 1, int(round(args.batch * fork_frac))))
+                n_traj_batch = args.batch - n_fork_batch
+                eff_steps = int(math.ceil(traj_train.size / n_traj_batch))
+        else:
+            eff_steps = int(math.ceil(train_idx.size / args.batch))
+        steps_per_epoch = int(max(1, eff_steps))
+        if fork_mode != "none":
+            print(f"fork_batch_frac {fork_frac:.3f} mode {fork_mode} n_fork {n_fork_batch} "
+                  f"n_traj {n_traj_batch} steps_per_epoch {steps_per_epoch}")
         total_steps = args.steps if args.steps > 0 else max(1, args.epochs * steps_per_epoch)
+        opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(
             opt, T_max=max(1, total_steps), eta_min=args.lr * 0.05)
     except Exception:
@@ -543,25 +922,83 @@ def main(argv=None):
     best_score = float("inf")
     best_metrics = None
 
-    # Baseline validation (reported for measurements; not a best-checkpoint candidate in epochs mode).
-    if val_idx.size > 0:
-        init_metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device)
-        print(f"val init: {format_metrics(init_metrics)}")
+    fork_order = None
+    fork_pos = 0
 
-    net.train()
-    try:
-        if args.steps > 0:
-            # exact step count; random batches with replacement-like sampling from train indices
-            for step in range(args.steps):
+    def take_fork(n):
+        nonlocal fork_order, fork_pos
+        if n <= 0 or fork_train.size == 0:
+            return np.zeros((0,), dtype=np.int64)
+        size = int(fork_train.size)
+        parts = []
+        need = int(n)
+        while need > 0:
+            if fork_order is None or fork_pos >= size:
+                fork_order = rng.permutation(fork_train)
+                fork_pos = 0
+            take = min(need, size - fork_pos)
+            parts.append(fork_order[fork_pos:fork_pos + take])
+            fork_pos += take
+            need -= take
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+    def _steps_index_iter():
+        for step in range(args.steps):
+            if fork_mode == "pure":
+                take = min(args.batch, int(fork_train.size))
+                idx = rng.choice(fork_train, size=take, replace=False)
+            elif fork_mode == "mix":
+                f_idx = take_fork(n_fork_batch)
+                n_t = min(n_traj_batch, int(traj_train.size))
+                t_idx = rng.choice(traj_train, size=n_t, replace=False)
+                idx = np.concatenate([f_idx, t_idx])
+            else:
                 take = min(args.batch, int(train_idx.size))
                 idx = rng.choice(train_idx, size=take, replace=False)
-                batch = ds.fetch_batch(idx)
-                tb = _to_torch_batch(batch, device)
+            yield idx
+
+    def _epoch_index_iter():
+        if fork_mode == "pure":
+            perm = rng.permutation(fork_train)
+            for start in range(0, int(perm.size), args.batch):
+                yield perm[start:start + args.batch]
+        elif fork_mode == "mix":
+            traj_perm = rng.permutation(traj_train)
+            n_steps = int(math.ceil(traj_perm.size / n_traj_batch))
+            for s in range(n_steps):
+                t_idx = traj_perm[s * n_traj_batch:(s + 1) * n_traj_batch]
+                f_idx = take_fork(n_fork_batch)
+                yield np.concatenate([f_idx, t_idx])
+        else:
+            perm = rng.permutation(train_idx)
+            for start in range(0, int(perm.size), args.batch):
+                yield perm[start:start + args.batch]
+
+    pin = (device.type == "cuda")
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1) if args.prefetch > 0 else None
+
+    def _batch_iter(idx_iter):
+        if executor is not None:
+            return _prefetched_batches(executor, ds, idx_iter, v_only)
+        return _plain_batches(ds, idx_iter, v_only)
+
+    try:
+        # Baseline validation (reported for measurements; not a best-checkpoint candidate in epochs mode).
+        if val_idx.size > 0:
+            init_metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
+                                    state_only=v_only)
+            print(f"val init: {format_metrics(init_metrics)}")
+
+        net.train()
+        if args.steps > 0:
+            # exact step count; random batches with replacement-like sampling from train indices
+            for step, (idx, batch) in enumerate(_batch_iter(_steps_index_iter())):
+                tb = _to_torch_batch(batch, device, pin_memory=pin, non_blocking=pin)
                 total, l_v, l_aux, l_q, l_pol = _batch_losses(net, tb, args)
                 opt.zero_grad(set_to_none=True)
                 total.backward()
                 if args.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(net.parameters(), args.grad_clip)
+                    torch.nn.utils.clip_grad_norm_(trainable, args.grad_clip)
                 opt.step()
                 sched.step()
                 if (step == 0 or (step + 1) % max(1, args.steps // 10) == 0 or
@@ -571,29 +1008,40 @@ def main(argv=None):
                           f"l_aux {float(l_aux.detach()):.4f} l_q {float(l_q.detach()):.4f} "
                           f"l_pol {float(l_pol.detach()):.4f} ({time.time() - t0:.1f}s)")
             if val_idx.size > 0:
-                metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device)
+                metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
+                                   state_only=v_only)
                 print(f"val final: {format_metrics(metrics)}")
                 best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
                 best_epoch = args.steps
                 best_metrics = metrics
-                best_score = _best_score(metrics, args.q_weight, has_fork)
+                best_score = _best_score(metrics, args.q_weight, has_fork,
+                                         freeze_v=args.freeze_v, pol_weight=args.pol_weight,
+                                         q_fork_only=args.q_fork_only)
         else:
             for epoch in range(1, args.epochs + 1):
                 net.train()
-                perm = rng.permutation(train_idx)
                 loss_sum = lv_sum = laux_sum = lq_sum = lpol_sum = 0.0
                 seen = 0
-                for start in range(0, int(perm.size), args.batch):
-                    idx = perm[start:start + args.batch]
-                    batch = ds.fetch_batch(idx)
-                    tb = _to_torch_batch(batch, device)
+                fetch_t = 0.0
+                step_t = 0.0
+                batch_it = iter(_batch_iter(_epoch_index_iter()))
+                while True:
+                    t_f0 = time.perf_counter()
+                    try:
+                        idx, batch = next(batch_it)
+                    except StopIteration:
+                        break
+                    tb = _to_torch_batch(batch, device, pin_memory=pin, non_blocking=pin)
+                    fetch_t += time.perf_counter() - t_f0
+                    t_s0 = time.perf_counter()
                     total, l_v, l_aux, l_q, l_pol = _batch_losses(net, tb, args)
                     opt.zero_grad(set_to_none=True)
                     total.backward()
                     if args.grad_clip > 0:
-                        torch.nn.utils.clip_grad_norm_(net.parameters(), args.grad_clip)
+                        torch.nn.utils.clip_grad_norm_(trainable, args.grad_clip)
                     opt.step()
                     sched.step()
+                    step_t += time.perf_counter() - t_s0
                     bsz = int(idx.size)
                     seen += bsz
                     loss_sum += float(total.detach()) * bsz
@@ -605,14 +1053,18 @@ def main(argv=None):
                 print(f"epoch {epoch}/{args.epochs} lr {opt.param_groups[0]['lr']:.3e} "
                       f"loss {loss_sum / seen:.4f} l_v {lv_sum / seen:.4f} "
                       f"l_aux {laux_sum / seen:.4f} l_q {lq_sum / seen:.4f} "
-                      f"l_pol {lpol_sum / seen:.4f} ({time.time() - t0:.1f}s)")
+                      f"l_pol {lpol_sum / seen:.4f} fetch={fetch_t:.1f}s step={step_t:.1f}s "
+                      f"({time.time() - t0:.1f}s)")
 
                 do_eval = val_idx.size > 0 and (
                     (args.eval_every > 0 and epoch % args.eval_every == 0) or epoch == args.epochs)
                 if do_eval:
-                    metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device)
+                    metrics = evaluate(net, ds, val_idx, batch_size=args.batch, device=device,
+                                       state_only=v_only)
                     print(f"val epoch {epoch}: {format_metrics(metrics)}")
-                    score = _best_score(metrics, args.q_weight, has_fork)
+                    score = _best_score(metrics, args.q_weight, has_fork,
+                                        freeze_v=args.freeze_v, pol_weight=args.pol_weight,
+                                        q_fork_only=args.q_fork_only)
                     if best_state is None or score < best_score:
                         best_score = score
                         best_epoch = epoch
@@ -623,7 +1075,7 @@ def main(argv=None):
             best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
             best_epoch = args.steps if args.steps > 0 else args.epochs
             best_metrics = None
-            print(f"best weights: final (no validation split)")
+            print("best weights: final (no validation split)")
         else:
             net.load_state_dict(best_state)
         net.to(device)
@@ -655,6 +1107,8 @@ def main(argv=None):
               f"io {io_path} ({bp} positions, {bn} candidates) in {time.time() - t0:.1f}s")
         print(f"run: azcheck check {args.out} {io_path}")
     finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
         ds.close()
 
 
