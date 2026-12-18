@@ -18,7 +18,10 @@
 #   THREADS (default: nproc), SEED (seed0 override), OUT_DIR,
 #   GATE_ME, GATE_OPP (bot spec overrides), GATE_BASE_VNET (baseline weights .az; default unset = rule chooser),
 #   GATE_BASE_ONLY=1 (run only the baseline pass; no candidate weights needed),
-#   V3_VNET_LAMBDA / V3_VNET_EPS (passed through to the chooser),
+#   V3_VNET_LAMBDA / V3_VNET_EPS / V3_VNET_SCOPE / V3_VNET_WAIT / V3_VNET_POL_W / V3_VNET_MAX_DLOSS
+#     (passed through to the chooser unchanged; defaults lambda=3 eps=0 scope=all wait=0 pol_w=0 max_dloss=0.02;
+#      unset defensively for the baseline pass),
+#   $OUT/gate_meta.txt records ME/GATE_OPP/WEIGHTS/BASE_VNET/SEED0/GAMES/NODES and all V3_VNET_* env values,
 #   GATE_MAX_DRAW_DELTA / GATE_MIN_REN_RATIO (gate_stats guards; defaults 0.08 / 0.50),
 #   GATE_BIN (override the abortfork binary path; mainly for tests),
 #   GATE_SUITE=1: run the paired evaluation on pool:switch, pool:openren, pool:atk, pool:pc and print a combined
@@ -44,7 +47,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 ORIG_PWD="$PWD"
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    sed -n '2,39p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,42p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 
@@ -145,6 +148,34 @@ STAMP="$(date +%Y%m%d_%H%M%S)"
 OUT="${OUT_DIR:-$ROOT/runs/az/out/gate_${STAMP}_$$}"
 mkdir -p "$OUT" || exit 1
 
+# write_gate_meta <outdir>: record the exact candidate-pass environment for reproducibility.
+# Always writes $OUT/gate_meta.txt; in GATE_SUITE mode a copy is also placed next to each pass.
+write_gate_meta() {
+    local odir="${1:-$OUT}"
+    local meta="$OUT/gate_meta.txt"
+    mkdir -p "$OUT" || return 1
+    {
+        printf 'ME=%s\n' "$ME"
+        printf 'GATE_OPP=%s\n' "$GATE_OPP"
+        printf 'WEIGHTS=%s\n' "$WEIGHTS"
+        printf 'BASE_VNET=%s\n' "${BASE_VNET:-}"
+        printf 'SEED0=%s\n' "$SEED0"
+        printf 'GAMES=%s\n' "$GAMES"
+        printf 'NODES=%s\n' "$NODES"
+        printf 'V3_VNET=%s\n' "${V3_VNET-<unset>}"
+        printf 'V3_VNET_SCOPE=%s\n' "${V3_VNET_SCOPE-<unset>}"
+        printf 'V3_VNET_WAIT=%s\n' "${V3_VNET_WAIT-<unset>}"
+        printf 'V3_VNET_POL_W=%s\n' "${V3_VNET_POL_W-<unset>}"
+        printf 'V3_VNET_MAX_DLOSS=%s\n' "${V3_VNET_MAX_DLOSS-<unset>}"
+        printf 'V3_VNET_LAMBDA=%s\n' "${V3_VNET_LAMBDA-<unset>}"
+        printf 'V3_VNET_EPS=%s\n' "${V3_VNET_EPS-<unset>}"
+    } > "$meta" || return 1
+    if [ "$odir" != "$OUT" ]; then
+        cp "$meta" "$odir/gate_meta.txt" 2>/dev/null || true
+    fi
+    return 0
+}
+
 # run_pass <label> <games> <seed0> <vnet-or-empty> <opp> <outdir>
 # Writes <outdir>/<label>_games.csv, <label>_rows.csv, <label>.log. Returns abortfork's exit code.
 run_pass() {
@@ -152,9 +183,10 @@ run_pass() {
     mkdir -p "$odir" || return 1
     local rows="$odir/${label}_rows.csv" csv="$odir/${label}_games.csv" log="$odir/${label}.log"
     if [ -n "$vnet" ]; then
+        write_gate_meta "$odir" || return 1
         ( export V3_VNET="$vnet"; "$BIN" "$ME" "$opp" "$games" "$seed0" 0 "$THREADS" 1 0 "$rows" "$csv" ) > "$log" 2>&1
     else
-        ( unset V3_VNET; "$BIN" "$ME" "$opp" "$games" "$seed0" 0 "$THREADS" 1 0 "$rows" "$csv" ) > "$log" 2>&1
+        ( unset V3_VNET V3_VNET_SCOPE V3_VNET_WAIT V3_VNET_POL_W V3_VNET_MAX_DLOSS V3_VNET_LAMBDA V3_VNET_EPS; "$BIN" "$ME" "$opp" "$games" "$seed0" 0 "$THREADS" 1 0 "$rows" "$csv" ) > "$log" 2>&1
     fi
     local st=$?
     if [ "$st" -ne 0 ]; then
@@ -219,7 +251,7 @@ run_pair() {
 }
 
 echo "gate: games=$GAMES nodes=$NODES seed0=$SEED0 threads=$THREADS"
-echo "gate: candidate  $ME  (V3_VNET=${WEIGHTS:-<none>} lambda=${V3_VNET_LAMBDA:-3} eps=${V3_VNET_EPS:-0})"
+echo "gate: candidate  $ME  (V3_VNET=${WEIGHTS:-<none>} lambda=${V3_VNET_LAMBDA:-3} eps=${V3_VNET_EPS:-0} scope=${V3_VNET_SCOPE:-all} wait=${V3_VNET_WAIT:-0} pol_w=${V3_VNET_POL_W:-0} max_dloss=${V3_VNET_MAX_DLOSS:-0.02})"
 echo "gate: baseline   V3_VNET=${BASE_VNET:-<unset>}"
 echo "gate: opponent   ${GATE_OPP}"
 echo "gate: output     $OUT"
