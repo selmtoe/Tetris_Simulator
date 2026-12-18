@@ -1,0 +1,65 @@
+# Night log (Claude)
+- 07:42 main collection restarted (died20 fix), seed0 200000, Neon check-2 settings.
+- 08:02 shard_0000: 200 games in 20 min (limit 16 -> per Neon: no stop, 10:50 hard stop decides), 243.2 MB (limit 280),
+  died20 sanity: losing records 5848, died20=1 687 (11.7%, Neon range 10-25%), non-losing died20=1: 0.
+- 08:13 W1-W4 DeepSeek jobs launched (ds-night-W1..W4).
+- 08:15 GPU exp0 (shard_0000 only, conv2d hs128 dropout .2, 8 ep, 24 s total, ~3 s/epoch under actor load):
+  best ep7 val_v_ce 1.044 brier 0.619 loss_auc 0.680 died20_auc 0.810.
+  const baseline on that val (20 games, shares L/D/W .08/.49/.43): ce 1.150 brier 0.690 -> deltas -0.106 / -0.071.
+- 08:45 W3 integrated (cd103e1; bench lib 33, fixed20 same), W2 integrated (9d9b091; 5 tests). W5 launched.
+- 09:00 W4 integrated (8b5606ee4880; modefork 8 tests; frozen run/modefork-8b5606ee4880.exe)
+- 09:02 W1 integrated (15 tests); exp0 rerun 24.3 s -> 12.5 s, val ep7 ce 1.040 vs 1.044 (dropout RNG order), azcheck ok
+- 09:05 C1 arch sweep A1-A6 on shards 0-2 (600 games, 60 val games), 10 ep each ~25 s:
+    s3 A1 params 156098 val epoch 7: val_v_ce=0.976642 val_v_brier=0.573967 val_loss_auc=0.687345 val_died20_auc=0.851589 val_q_ce=nan val_pol_ce=nan 
+    s3 A2 params 156098 val epoch 7: val_v_ce=0.974707 val_v_brier=0.572682 val_loss_auc=0.689138 val_died20_auc=0.853711 val_q_ce=nan val_pol_ce=nan 
+    s3 A3 params 104898 val epoch 7: val_v_ce=0.972425 val_v_brier=0.571860 val_loss_auc=0.684871 val_died20_auc=0.850011 val_q_ce=nan val_pol_ce=nan 
+    s3 A4 params 112410 val epoch 7: val_v_ce=0.974346 val_v_brier=0.573619 val_loss_auc=0.686385 val_died20_auc=0.853388 val_q_ce=nan val_pol_ce=nan 
+    s3 A5 params 76258 val epoch 7: val_v_ce=0.978863 val_v_brier=0.576438 val_loss_auc=0.683181 val_died20_auc=0.849769 val_q_ce=nan val_pol_ce=nan v
+    s3 A6 params 126674 val epoch 7: val_v_ce=0.974782 val_v_brier=0.572827 val_loss_auc=0.690107 val_died20_auc=0.849147 val_q_ce=nan val_pol_ce=nan 
+  reg sweep (A2/A3 x dropout .1/.3, wd 1e-3, aux 1.0):
+    reg_A2_dropout0.1 best_ep 7 val_v_ce=0.972662 val_v_brier=0.571186 val_loss_auc=0.690893 val_died20_auc=0.846698
+    reg_A2_dropout0.3 best_ep 10 val_v_ce=0.976856 val_v_brier=0.573937 val_loss_auc=0.687811 val_died20_auc=0.856792
+    reg_A2_wd1e-3 best_ep 7 val_v_ce=0.975048 val_v_brier=0.572830 val_loss_auc=0.689565 val_died20_auc=0.852894
+    reg_A2_aux1.0 best_ep 7 val_v_ce=0.975041 val_v_brier=0.573556 val_loss_auc=0.687858 val_died20_auc=0.852251
+    reg_A3_dropout0.1 best_ep 7 val_v_ce=0.969534 val_v_brier=0.570074 val_loss_auc=0.688015 val_died20_auc=0.847192
+    reg_A3_dropout0.3 best_ep 7 val_v_ce=0.973375 val_v_brier=0.572748 val_loss_auc=0.685335 val_died20_auc=0.848392
+    reg_A3_wd1e-3 best_ep 7 val_v_ce=0.972604 val_v_brier=0.571965 val_loss_auc=0.685165 val_died20_auc=0.849207
+    reg_A3_aux1.0 best_ep 7 val_v_ce=0.974705 val_v_brier=0.573725 val_loss_auc=0.686208 val_died20_auc=0.847164
+  -> all within 0.01 ce / 0.01 AUC (noise on 60 val games); no arch wins clearly. Best ep ~7 of 10.
+- 09:20 W5 integrated (c5f5900d4971; waitfork 3 tests; frozen)
+- 09:30 Neon check 2d: 5-fold CV arch probe (8 configs incl. V4 candidates) by Claude; W6a/W6b/W7 DeepSeek launched
+- 09:47 arch_probe (8 configs x 5 folds, 800 games) started; azcheck speed under actor load: conv2d A1/A2 9.7 ms, A3 8.2, A4 17.4, A5 4.8, conv1d A6 1.3 ms per 32-cand position
+- W7 integrated (tests pass)
+- W6b integrated (8 tests)
+- 09:42 arch_probe 5-fold (792 games, 86,899 records) done:
+    V3_A2              params  156098 ce 0.9432}0.0161 (const 1.0476) brier 0.5640 lossAUC 0.6518 d20AUC 0.8741 wl_d20AUC 0.8570 0-20s ce 0.5046 auc 0.9187 20-40s ce 0.9355 auc 0.5773 a30r 0.551 r60r 0.626 ep 8.4 [82s]
+    V3_A3              params  104898 ce 0.9417}0.0154 (const 1.0476) brier 0.5626 lossAUC 0.6521 d20AUC 0.8806 wl_d20AUC 0.8653 0-20s ce 0.5054 auc 0.9187 20-40s ce 0.9504 auc 0.5771 a30r 0.553 r60r 0.630 ep 9.2 [75s]
+    V3_A7_deep4        params  110106 ce 0.9407}0.0153 (const 1.0476) brier 0.5620 lossAUC 0.6531 d20AUC 0.8810 wl_d20AUC 0.8659 0-20s ce 0.5029 auc 0.9211 20-40s ce 0.9483 auc 0.5773 a30r 0.554 r60r 0.630 ep 9.2 [84s]
+    V3_A3_BN_EMA       params   80494 ce 0.9509}0.0151 (const 1.0476) brier 0.5691 lossAUC 0.6459 d20AUC 0.8598 wl_d20AUC 0.8456 0-20s ce 0.5113 auc 0.9130 20-40s ce 0.9553 auc 0.5712 a30r 0.540 r60r 0.606 ep 2.6 [103s]
+    V3_A6_conv1d       params  126674 ce 0.9436}0.0154 (const 1.0476) brier 0.5640 lossAUC 0.6505 d20AUC 0.8775 wl_d20AUC 0.8622 0-20s ce 0.5068 auc 0.9145 20-40s ce 0.9588 auc 0.5653 a30r 0.546 r60r 0.629 ep 9.2 [61s]
+    DIAG_scalar_mlp2   params   55814 ce 0.9391}0.0155 (const 1.0476) brier 0.5611 lossAUC 0.6506 d20AUC 0.8767 wl_d20AUC 0.8631 0-20s ce 0.5058 auc 0.9074 20-40s ce 0.9612 auc 0.5684 a30r 0.547 r60r 0.631 ep 8.6 [48s]
+    V4_mlp2_plain      params   97262 ce 0.9472}0.0140 (const 1.0476) brier 0.5657 lossAUC 0.6505 d20AUC 0.8735 wl_d20AUC 0.8569 0-20s ce 0.4931 auc 0.9157 20-40s ce 0.9684 auc 0.5702 a30r 0.549 r60r 0.624 ep 4.8 [100s]
+    V4_siamese         params   98726 ce 0.9544}0.0151 (const 1.0476) brier 0.5711 lossAUC 0.6450 d20AUC 0.8612 wl_d20AUC 0.8454 0-20s ce 0.5030 auc 0.9180 20-40s ce 0.9560 auc 0.5733 a30r 0.535 r60r 0.614 ep 2.4 [122s]
+      vs V3_A3 V3_A2              folds won: ce 1/5  0-20s ce 2/5  wl_d20AUC 0/5
+      vs V3_A3 V3_A3              folds won: ce 0/5  0-20s ce 0/5  wl_d20AUC 0/5
+      vs V3_A3 V3_A7_deep4        folds won: ce 4/5  0-20s ce 4/5  wl_d20AUC 2/5
+      vs V3_A3 V3_A3_BN_EMA       folds won: ce 0/5  0-20s ce 2/5  wl_d20AUC 0/5
+      vs V3_A3 V3_A6_conv1d       folds won: ce 0/5  0-20s ce 3/5  wl_d20AUC 1/5
+      vs V3_A3 DIAG_scalar_mlp2   folds won: ce 4/5  0-20s ce 2/5  wl_d20AUC 1/5
+      vs V3_A3 V4_mlp2_plain      folds won: ce 0/5  0-20s ce 3/5  wl_d20AUC 0/5
+      vs V3_A3 V4_siamese         folds won: ce 0/5  0-20s ce 2/5  wl_d20AUC 0/5
+    wrote logs/arch_probe_800.json
+  -> V4 gate NOT met (V4_mlp2 0/5, siamese 0/5 on ce). V3 continues (FILE_VERSION 3). Best V3: A7_deep4 (ce 4/5 vs A3, -0.001). BN/EMA models peak at ep 2-3 (overfit). DIAG scalar-only (no board plane) = conv models: the plane adds ~nothing at this data size.
+- 09:47 W6a integrated (pipeline 20, eval 8, e2e 2 tests pass)
+- 10:26 C2-confirm 5-fold on 1,000 games (az_train/az_eval W6a/W6b), means:
+    tag               ce     brier   lossAUC    d20AUC    wl_d20  ce_wins_vs_A7_d1
+    A7_d1         0.9433    0.5625    0.6613    0.8729    0.8538  0/5
+    A7_d2         0.9422    0.5621    0.6617    0.8733    0.8538  5/5
+    A7_d1_w3      0.9441    0.5633    0.6609    0.8844    0.8686  1/5
+    A3_d1         0.9434    0.5628    0.6602    0.8726    0.8535  3/5
+    A7_d1_ema     0.9449    0.5633    0.6620    0.8754    0.8565  0/5
+    C1D_d1        0.9446    0.5638    0.6595    0.8675    0.8473  1/5
+    A7_d2_w3: ce 0.9436 d20 0.885 wl 0.870 lossAUC 0.661
+  -> Step D choice (Neon rule: ce min, close -> died20 max): A7 (16,24,24,16 s1,2,1,1 p2,5 hs128) + dropout 0.2 + d20-weight 3.0 (ce +0.0014 vs best = far below se 0.011; died20 +0.012, within-loss +0.016). No BN/EMA (lost).
+- 10:58 actor stopped (9 shards, 1,800 games); swfixed 20/20 identical to after-P8 (production unchanged after W1-W7)
+- 11:00 Step D: models/az/v1_best.az (A7, dropout .2, d20w 3, 12 ep, best ep 8; all 1,800 games, val-mod 9 fold 0). azcheck 7.2e-7; eval_state 0.21 ms, 32 cands 3.6 ms. G5 PASS (ce -0.111 vs const, -0.035 vs heur; died20 AUC +0.103 vs heur; loss AUC target 0.70 not met). Within-loss died20 AUC 0.876 vs heur 0.767.
