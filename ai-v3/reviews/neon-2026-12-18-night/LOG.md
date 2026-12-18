@@ -65,3 +65,11 @@
 - 11:00 Step D: models/az/v1_best.az (A7, dropout .2, d20w 3, 12 ep, best ep 8; all 1,800 games, val-mod 9 fold 0). azcheck 7.2e-7; eval_state 0.21 ms, 32 cands 3.6 ms. G5 PASS (ce -0.111 vs const, -0.035 vs heur; died20 AUC +0.103 vs heur; loss AUC target 0.70 not met). Within-loss died20 AUC 0.876 vs heur 0.767.
 - 11:19 G6 k=4 (40 games, 134 positions, 18.7 min, forced_miss 0, leaf 93.8%): normal_start r 0.708 rho 0.44 top1 59%; stack_step r 0.330 rho 0.27 top1 87%; pc (12) r -0.22. stack_step < 0.70 -> case A k=8; only 20 games (same seed0) to fit before 12:00 (deviation from Neon's 40 for time).
 - 11:34 G6 k=8 (20 games, 60 pos): normal_start r 0.54 rho 0.49 top1 68%; stack_step r 0.52 rho 0.47 top1 90%; core 79 s/pos/pass. Still below Neon's re-pass bar (rho >= 0.60 / 0.55) -> Phase-2A NO-GO until target fix (Neon check 4).
+- 20:22 check-5 Step 1 (10 games, near score, k=4, H=25 s): caps A (nodes 3000, pred stride 4, surv min h 10) vs none B
+  (nodes 6000, stride 1, surv 0): core-s/pos/pass 35.9 vs 91.2 (2.5x); stack die% 14.0 vs 13.1 (ok) BUT Start-Normal
+  pos0 (Start better) 10% vs 60% and mean_d0 -0.60 vs -0.19 -> caps change the measured Start/Normal decision -> NOT
+  safe; Step 2 runs uncapped (B flags). Fire-Stack pos0 5% / 0% in both (Fire almost never better at sampled sp~6).
+- 21:03 check-5 G6 (50 games, 155 positions, near vs wdl on the same rollouts, k=4, H=25 s, uncapped): FAIL.
+  Start-Normal rho near 0.21 / wdl 0.39 (sign agree 58 / 63%); Fire-Stack near 0.42 / wdl 0.25 (Fire better in 1% only);
+  Abort-Stack near 0.35 / wdl 0.22; cost 105 core-s/pos/pass (bar 35). Near improves stack pairs by +0.14..0.17 but
+  is below the bar; Start-Normal is not reproducible with either score.
