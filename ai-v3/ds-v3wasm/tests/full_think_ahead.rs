@@ -26,6 +26,10 @@ fn init() {
     // replay needs the bot to follow the recorded game, so pin the setting it was recorded with; this file
     // tests the think-ahead machinery, not the start policy.
     v3core::cfg::set("V3_PRED_THR_RE", Some("2"));
+    // the corpus was also recorded without the Arm C chooser; with it the Stack decisions go to the blocking
+    // chooser path (`Switch::stack_step_begin` declines), so this file tests the stepped machinery with it off.
+    // The chooser itself is checked against the native bench switch in tests/abi.rs (same_position_native_vs_abi).
+    v3core::cfg::set("V3_VNET", Some(""));
 }
 
 // ---------------------------------------------------------------------------

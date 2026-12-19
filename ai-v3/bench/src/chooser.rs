@@ -26,6 +26,12 @@ pub fn random_weights_bytes(seed: u32) -> Vec<u8> {
     v3core::vnet::random_v3_bytes(seed)
 }
 
+/// A net built into the program (the browser build has no file system): `V3_VNET=embedded:<name>` uses it.
+static EMBEDDED_NET: std::sync::OnceLock<VNet> = std::sync::OnceLock::new();
+
+/// Register the embedded net (first call wins).
+pub fn register_embedded_net(net: VNet) { let _ = EMBEDDED_NET.set(net); }
+
 pub struct VNetChooser {
     net: VNet,
     scratch: Scratch,
@@ -65,7 +71,17 @@ impl VNetChooser {
     /// `V3_VNET_SCOPE` / `V3_VNET_PC` (default `all` / `1`; invalid values panic).
     pub fn from_env() -> VNetChooser {
         let path = v3core::cfg::var("V3_VNET").unwrap_or_else(|_| panic!("V3_VNET: no weights file"));
-        let net = VNet::load(path.trim()).unwrap_or_else(|e| panic!("V3_VNET: {e}"));
+        let net = if path.trim().starts_with("embedded:") {
+            EMBEDDED_NET.get().unwrap_or_else(|| panic!("V3_VNET={path}: no embedded net registered")).clone()
+        } else {
+            VNet::load(path.trim()).unwrap_or_else(|e| panic!("V3_VNET: {e}"))
+        };
+        VNetChooser::from_env_with_net(net)
+    }
+
+    /// [`VNetChooser::from_env`] with an already loaded net (the browser build embeds the weights; there is no
+    /// file system): reads the same `V3_VNET_*` settings.
+    pub fn from_env_with_net(net: VNet) -> VNetChooser {
         let mut ch = VNetChooser::new(net, env_f32("V3_VNET_LAMBDA", 3.0), env_f32("V3_VNET_EPS", 0.0));
         ch.pol_w = env_f32("V3_VNET_POL_W", 0.0);
         ch.max_dloss = env_f32("V3_VNET_MAX_DLOSS", 0.02);

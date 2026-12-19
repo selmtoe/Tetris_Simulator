@@ -82,9 +82,10 @@ thread_local! { static PLANNER: std::cell::RefCell<Option<PcPlanner>> = const { 
 pub fn plan_now(me: &PlayerState, now: u32) -> Option<PcPlan> {
     let n = me.last_pieces_ms.len() as u32;
     let piece_ms = if n == 0 { 300 } else { me.last_pieces_ms.iter().sum::<u32>() / n };
-    let t0 = std::time::Instant::now();
+    // the clock only for the debug line: std::time::Instant::now panics in the browser build (wasm32-unknown-unknown)
+    let t0 = v3core::cfg::var("V3_PC_DBG").is_ok().then(std::time::Instant::now);
     let r = PLANNER.with(|c| c.borrow_mut().get_or_insert_with(PcPlanner::new).plan(me, now.max(me.ready_at), piece_ms));
-    if v3core::cfg::var("V3_PC_DBG").is_ok() {
+    if let Some(t0) = t0 {
         eprintln!("PCDBG t{now} h{} us {} plan {}", me.board.height_max(), t0.elapsed().as_micros(), r.as_ref().map_or(0, |p| p.pieces));
     }
     r

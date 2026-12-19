@@ -94,7 +94,24 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("V3_SURV", "2"),
     ("V3_SURV_LEAD", "500"),
     ("V3_SURV_ME_NODES", "5000"),
+    // Phase-2A R1 "Arm C" (2026-12-19): the chooser net decides the REN mode (start / keep stacking / fire / abort)
+    // and never picks a move with a higher predicted loss rate than the rule's. 120k nodes, 800 paired games vs
+    // switch / strong / atk / pc: losses 115 -> 67 (ai-v3/reviews/neon-2026-12-18-night/neon_check15.md).
+    // The weights are embedded (ARMC_WEIGHTS); V3_VNET="" (v3_set_setting) turns the chooser off.
+    ("V3_VNET", "embedded:v2a_stage2"),
+    ("V3_VNET_SCOPE", "mode"),
+    ("V3_VNET_LAMBDA", "10.0"),
+    ("V3_VNET_EPS", "0.15"),
+    ("V3_VNET_MAX_DLOSS", "0.0"),
+    ("V3_VNET_POL_W", "0"),
+    ("V3_VNET_WAIT", "0"),
+    ("V3_VNET_PC", "0"),
 ];
+
+/// The Arm C chooser net (models/az/p2a/r1/v2a_stage2.az, sha256 e04ac0ba99197d8c...).
+pub const ARMC_WEIGHTS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../models/az/p2a/r1/v2a_stage2.az"));
+
+
 
 static INIT: std::sync::Once = std::sync::Once::new();
 
@@ -111,6 +128,9 @@ pub fn install_settings() {
         v3core::cfg::set("V3_SURV_SPEC", Some(&format!("2#theta={};pc=0", THETA_JSON.trim())));
         v3core::cfg::set("V3_FC_THETA", Some(THETA_JSON.trim()));
         v3core::cfg::set("V3_ABORT", Some(&format!("inline:{ABORT_TXT}")));
+        // V3_VNET=embedded:v2a_stage2 resolves to this net (bench::chooser::VNetChooser::from_env)
+        bench::chooser::register_embedded_net(
+            v3core::vnet::VNet::from_bytes(ARMC_WEIGHTS).expect("embedded Arm C VNet weights"));
     });
 }
 
@@ -271,6 +291,11 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         bg_next: None,
         bg_stack: None,
         last_stack_seed_plan: None,
+        // as bench::make_switch for production (only pool:openren enforces the target)
+        enforce_target: false,
+        wake_allow: None,
+        wake_ctx: None,
+        picked_wait: None,
     }
 }
 
@@ -695,6 +720,10 @@ fn player_state(p: &SnapPlayer, seen: &[Piece], now: u32, is_me: bool) -> Player
     } else {
         Vec::new()
     };
+    // operation time per piece (WAIT-THEORY 4.3, 9941845: build_plan / the REN survival horizon / the opponent speed
+    // scale / encode use it). The simulator's averagePieceMs runs from the spawn (after any clear delay) to the lock,
+    // which is that time; without this the browser always used the 250 ms fallback.
+    ps.last_base_ms = ps.last_pieces_ms.clone();
     ps.seen = seen.to_vec();
     ps
 }
@@ -735,6 +764,10 @@ impl V3Bot {
         // V3_ME_EXTRA: weight overrides appended to our spec (e.g. ";cxrise=1"), for experiments and tests
         let spec = match v3core::cfg::var("V3_ME_EXTRA") { Ok(x) => format!("{SPEC}{x}"), Err(_) => SPEC.to_string() };
         let mut bot = make_switch_from_spec(&spec, nodes as usize);
+        // the Arm C chooser (on unless V3_VNET was set to "")
+        if v3core::cfg::var("V3_VNET").map_or(false, |x| !x.trim().is_empty()) {
+            bot.chooser = Some(Box::new(bench::chooser::VNetChooser::from_env()));
+        }
         bot.seed_game(seed as u64);
         V3Bot {
             bot,
@@ -1610,7 +1643,12 @@ mod history_tests {
 pub unsafe extern "C" fn v3_wait_route(bot: *mut V3Bot, out: *mut u32, cap: u32) -> i32 {
     if bot.is_null() || out.is_null() { return -1; }
     let Some((me, m)) = (*bot).last_choice.as_ref() else { return -1 };
-    let Some((_, r)) = bench::wait::wait_max(me, m, &stall_algo::StallRules::default()) else { return -1 };
+    // the longest-stall route for exactly this move (bench::wait::wait_max was removed with the blind wait, a105d5c)
+    let rules = stall_algo::StallRules::default();
+    let routes = stall_algo::stall_routes(&me.board, me.current, me.hold, me.queue.first().copied(), &rules);
+    let k = stall_algo::place_key(&m.pl);
+    let Some(r) = routes.into_iter().find(|r| r.used_hold == m.hold && stall_algo::place_key(&r.placement) == k) else { return -1 };
+    if r.lock_at_ms <= m.time_ms { return -1; }
     if r.steps.len() + 1 > cap as usize { return -2; }
     let o = slice::from_raw_parts_mut(out, cap as usize);
     o[0] = r.lock_at_ms;

@@ -2136,6 +2136,9 @@ pub mod switch {
         pub fn stack_step_begin(&mut self, v: &View, use_bg: bool) -> Option<StackSpec> {
             if self.mode != Mode::Stack { return None; }
             if !v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1") { return None; }
+            // a chooser that picks Stack/Fire/Abort candidates decides on the blocking path (`choose_with_candidates`);
+            // the stepped search below would apply the rule's move without asking it
+            if self.chooser.as_ref().map_or(false, |c| c.wants_candidates_in(self.mode, self.n)) { return None; }
             let me = v.me;
             let well = self.stack.w.st_well as i32;
             let p = plan_floor(&me.board, 4, Some(well));
