@@ -296,6 +296,7 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         wake_allow: None,
         wake_ctx: None,
         picked_wait: None,
+        pre_stack: None,
     }
 }
 

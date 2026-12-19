@@ -815,6 +815,9 @@ pub mod switch {
         pub wake_ctx: Option<(v3core::game::WakeInfo, Vec<((u64, bool), u32)>)>,
         /// the wait plan of the candidate the chooser just picked (taken by `choose_action`)
         pub picked_wait: Option<v3core::game::WaitPlan>,
+        /// the stepped Stack search of this decision (`stack_step_finish` with a chooser): the chooser's Stack branch
+        /// uses this tree instead of searching again (browser: the search ran during the previous piece's inputs)
+        pub pre_stack: Option<CcSearch>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -865,7 +868,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, wake_ctx: None, picked_wait: None }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None }
         }
         /// Real position tools for the chooser net, with a precomputed PC plan (`pc` = None when no perfect clear
         /// was found / planned at this decision).
@@ -2136,9 +2139,6 @@ pub mod switch {
         pub fn stack_step_begin(&mut self, v: &View, use_bg: bool) -> Option<StackSpec> {
             if self.mode != Mode::Stack { return None; }
             if !v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1") { return None; }
-            // a chooser that picks Stack/Fire/Abort candidates decides on the blocking path (`choose_with_candidates`);
-            // the stepped search below would apply the rule's move without asking it
-            if self.chooser.as_ref().map_or(false, |c| c.wants_candidates_in(self.mode, self.n)) { return None; }
             let me = v.me;
             let well = self.stack.w.st_well as i32;
             let p = plan_floor(&me.board, 4, Some(well));
@@ -2223,6 +2223,23 @@ pub mod switch {
         /// `CcStyleBot::finish_search`, then run the exact tail of the Stack branch of
         /// `choose_impl_mode`: abort model, plan fire -> REN, `V3_STRICT` stop, REN/normal hand-off.
         pub fn stack_step_finish(&mut self, v: &View, spec: StackSpec, finish_to_target: bool) -> Option<Move> {
+            // a chooser that picks Stack/Fire/Abort candidates: finish the stepped search, then decide on the chooser
+            // path with that tree (`pre_stack`) instead of applying the rule's move
+            if self.chooser.as_ref().map_or(false, |c| c.wants_candidates_in(self.mode, self.n)) {
+                let mut spec = spec;
+                if finish_to_target {
+                    while spec.s.node_count() < spec.target_nodes && spec.fails < 200 {
+                        if spec.s.think_once() { spec.fails = 0 } else { spec.fails += 1; }
+                    }
+                } else if spec.s.node_count() <= 1 {
+                    spec.s.think_once();
+                }
+                self.pre_stack = Some(spec.s);
+                let m = self.choose_impl_mode(v, None, None, !finish_to_target);
+                self.pre_stack = None;
+                self.record_mode();
+                return m;
+            }
             let m = self.stack_step_finish_inner(v, spec, finish_to_target);
             self.record_mode();
             m
@@ -2741,15 +2758,22 @@ pub mod switch {
                             let mut w = self.stack.w.clone();
                             let oh = v.opp.board.height_max() as f32 + v.opp.total_incoming() as f32;
                             w.opp_danger = ((oh - 8.0) / 10.0).clamp(0.0, 1.0);
-                            let mut s = CcSearch::new_with_cap(v3core::ccsearch::root_from_view(v), w, next_seed, cap.min(1 << 17));
-                            s.plan = self.stack.plan.clone();
-                            s.root_allow = self.wake_allow.clone();
-                            if let Some(m) = &self.stack.mlp {
-                                let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
-                                s.nn = Some(v3core::ccsearch::NnCtx { mlp: m.clone(), scale: self.stack.nn_scale, opp, root_pending: me.pending });
-                            }
-                            let mut fails = 0;
-                            while s.node_count() < cap.min(1 << 17) && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+                            // the stepped search of this decision (stack_step_finish) when there is one; else search here
+                            let s = match self.pre_stack.take() {
+                                Some(pre) => pre,
+                                None => {
+                                    let mut s = CcSearch::new_with_cap(v3core::ccsearch::root_from_view(v), w, next_seed, cap.min(1 << 17));
+                                    s.plan = self.stack.plan.clone();
+                                    s.root_allow = self.wake_allow.clone();
+                                    if let Some(m) = &self.stack.mlp {
+                                        let opp = side_summary(&v.opp.board, v.opp.b2b, v.opp.ren, v.opp.total_incoming());
+                                        s.nn = Some(v3core::ccsearch::NnCtx { mlp: m.clone(), scale: self.stack.nn_scale, opp, root_pending: me.pending });
+                                    }
+                                    let mut fails = 0;
+                                    while s.node_count() < cap.min(1 << 17) && fails < 200 { if s.think_once() { fails = 0 } else { fails += 1; } }
+                                    s
+                                }
+                            };
                             let raw = s.candidates();
                             let rf = s.root_fire();
                             self.stack.seed = next_seed;
@@ -3520,7 +3544,7 @@ pub mod switch {
         };
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, enforce_target: false, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, wake_ctx: None, picked_wait: None }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

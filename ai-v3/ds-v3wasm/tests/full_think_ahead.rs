@@ -29,7 +29,8 @@ fn init() {
     // the corpus was also recorded without the Arm C chooser; with it the Stack decisions go to the blocking
     // chooser path (`Switch::stack_step_begin` declines), so this file tests the stepped machinery with it off.
     // The chooser itself is checked against the native bench switch in tests/abi.rs (same_position_native_vs_abi).
-    v3core::cfg::set("V3_VNET", Some(""));
+    // FTA_CHOOSER=1 keeps the chooser on (manual check of the live hit rates with Arm C)
+    if std::env::var("FTA_CHOOSER").is_err() { v3core::cfg::set("V3_VNET", Some("")); }
 }
 
 // ---------------------------------------------------------------------------
