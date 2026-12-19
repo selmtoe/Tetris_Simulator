@@ -423,6 +423,9 @@ struct TimedAbiBot {
 }
 
 /// Live closed-loop background hit counters (the self-play games are the real simulator case).
+/// live Stack decisions without / with the between-moves survival fork (V3_SURV_BG), and their wall time (us)
+static SURV: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+static SURV_US: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 static LIVE: [std::sync::atomic::AtomicU32; 7] = [
     std::sync::atomic::AtomicU32::new(0), // normal/after-REN decisions
     std::sync::atomic::AtomicU32::new(0), // normal hits
@@ -450,9 +453,14 @@ impl Bot for TimedAbiBot {
         use std::sync::atomic::Ordering::Relaxed;
         let snap = snapshot_from_view(v);
         let bytes = encode_snapshot(&snap);
+        let t0 = Instant::now();
         let (st, m, mode, _nodes, hit) = self.abi.decide_timed(&bytes, true);
+        let us = t0.elapsed().as_micros() as u64;
         LIVE[5].fetch_add(1, Relaxed);
         if mode == 1 {
+            let sh = unsafe { v3_surv_bg_hit_last(self.abi.h) } as usize;
+            SURV[sh].fetch_add(1, Relaxed);
+            SURV_US[sh].fetch_add(us, Relaxed);
             LIVE[2].fetch_add(1, Relaxed);
             if hit { LIVE[3].fetch_add(1, Relaxed); }
         } else if mode == 2 {
@@ -524,6 +532,15 @@ fn full_think_ahead_self_play_games_finish_cleanly() {
     assert!(nh * 100 >= n * 60, "live Normal background hit rate too low: {nh}/{n}");
     // native browser emulation (V3_PACE bg=20000,fg=10000, runs/p0/pace-base.log): Stack 42.5%, Normal 92.2%
     assert!(sh * 100 >= sn * 35, "live Stack background hit rate too low: {sh}/{sn}");
+    // V3_SURV_BG: the next Stack decision's survival fork runs between moves; the decision then skips it
+    let (s0, s1) = (SURV[0].load(Relaxed) as u64, SURV[1].load(Relaxed) as u64);
+    println!(
+        "survival fork between moves: {s1}/{} Stack decisions | avg decision ms: with {:.1} without {:.1}",
+        s0 + s1,
+        SURV_US[1].load(Relaxed) as f64 / 1000.0 / s1.max(1) as f64,
+        SURV_US[0].load(Relaxed) as f64 / 1000.0 / s0.max(1) as f64
+    );
+    assert!(s1 * 100 >= (s0 + s1) * 30, "the between-moves survival fork is rarely used: {s1}/{}", s0 + s1);
     println!("4 self-play games in {:?}", started.elapsed());
 }
 

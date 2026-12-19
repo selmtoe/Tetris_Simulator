@@ -164,7 +164,7 @@ class V3WasmBridge {
         this.drawsPtr = this.exports.v3_opp_forecast_sample ? this.exports.v3_alloc(4) : 0;
     }
 
-    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-26') {
+    static async load(wasmPath = './ren-ai.wasm?v=ren-ai-27') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
@@ -448,6 +448,10 @@ class V3WasmBridge {
     }
 
     /** 1 when the last timed decision hit and specialized a background tree, else 0. */
+    survBgHitLast(handle) {
+        if (!handle || !this.exports.v3_surv_bg_hit_last) return 0;
+        return this.exports.v3_surv_bg_hit_last(handle) >>> 0;
+    }
     bgHitLast(handle) {
         if (!handle || !this.exports.v3_bg_hit_last) return 0;
         return this.exports.v3_bg_hit_last(handle) >>> 0;

@@ -94,6 +94,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("V3_SURV", "2"),
     ("V3_SURV_LEAD", "500"),
     ("V3_SURV_ME_NODES", "5000"),
+    ("V3_SURV_BG", "1"),
     // Phase-2A R1 "Arm C" (2026-12-19): the chooser net decides the REN mode (start / keep stacking / fire / abort)
     // and never picks a move with a higher predicted loss rate than the rule's. 120k nodes, 800 paired games vs
     // switch / strong / atk / pc: losses 115 -> 67 (ai-v3/reviews/neon-2026-12-18-night/neon_check15.md).
@@ -298,6 +299,8 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         picked_wait: None,
         pre_stack: None,
         surv_pre: None,
+        surv_bg: None,
+        surv_bg_hit: false,
     }
 }
 
@@ -1364,6 +1367,15 @@ pub unsafe extern "C" fn v3_bg_node_count(bot: *mut V3Bot) -> u32 {
         return 0;
     }
     (*bot).bot.bg_node_count() as u32
+}
+
+/// 1 when the last `v3_stack_step_begin` used the survival fork precomputed between moves (V3_SURV_BG), else 0.
+#[no_mangle]
+pub unsafe extern "C" fn v3_surv_bg_hit_last(bot: *const V3Bot) -> u32 {
+    if bot.is_null() {
+        return 0;
+    }
+    (*bot).bot.surv_bg_hit as u32
 }
 
 /// 1 when the last timed decision hit and specialized a background pre-search, else 0.

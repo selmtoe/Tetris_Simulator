@@ -34,7 +34,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-26');
+importScripts('./ren-ai-wasm.js?v=ren-ai-27');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -173,7 +173,7 @@ function pushRulesToSubs() {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-26';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-27';
         const make = () => {
             const worker = new Worker('./ren-ai-subworker.js' + qs);
             return { worker, ready: false, busy: false, dead: false };
@@ -612,6 +612,7 @@ function runTimedStack(data, job) {
             return reject(error);
         }
         job.timing.beginMs = now() - tBegin0;
+        job.timing.survBgHit = bridge.survBgHitLast(bot) === 1;
         if (!began) {
             // an early Stack exit (broken stack, V3_SABORT, piece cap): the blocking path handles it
             try { return resolve(bridge.analyze(bot, data)); } catch (error) { return reject(error); }
