@@ -1,0 +1,14 @@
+================ Phase-2A R1 Arm C vs base @ 120k EXT (SEED0=3400000, 200 pairs/opp, N6 bin) ================
+[switch120] PASS_STRONG       base= 88/33/79 cand=143/16/41 (dL=-38 b=61 c=23 p_one=2.039e-05 p_two=4.077e-05 p_worse=1) RENL=33->22(-11) st=1.77->1.58 ab=0.09 t=270s->143s
+            loss_me0/1/2: base=77/0/2 cand=29/0/12 | <=30s/>30s: base=24/55 cand=13/28
+            OVERRIDES total=812 N->SS=37 SS->N=14 St->Fi=6 Fi->St=737 St->Ab=0 Fi->Ab=18 Ab->St=0 Ab->Fi=0 other=0
+[openren  ] PASS_TIE_OR_TREND base=164/21/15 cand=188/ 4/ 8 (dL= -7 b=14 c= 7 p_one=0.09462 p_two=0.1892 p_worse=1) RENL= 5-> 5( +0) st=1.87->1.40 ab=0.04 t=198s->77s
+            loss_me0/1/2: base=14/0/1 cand=7/0/1 | <=30s/>30s: base=0/15 cand=0/8
+            OVERRIDES total=363 N->SS=22 SS->N=5 St->Fi=5 Fi->St=324 St->Ab=3 Fi->Ab=4 Ab->St=0 Ab->Fi=0 other=0
+DEDUP_CHECK: switch_base_md5=9600f8291c3b8d7fb4c0a4d79d04170c openren_base_md5=381b9e66716b881d9324da9eb021beb5 distinct=True
+---- Combined 120k Aggregates (Track A 6f533d56 + Track B ext a451c893, SEED0=3400000) ----
+  AGG EXT2   (n= 400): L  94-> 49 ( -45, b=75, c=30, p_one=6.577e-06, p_two=1.315e-05) | RENL 38->27 (-11) | me1 0->0 me2 3->13 | W 252->331 D 54->20
+  AGG EQ120K (n= 400): L  98-> 52 ( -46, b=73, c=27, p_one=2.346e-06, p_two=4.692e-06) | RENL 41->28 (-13) | me1 0->0 me2 3->13 | W 235->302 D 67->46
+  AGG REN3   (n= 600): L 160-> 83 ( -77, b=133, c=56, p_one=1.042e-08, p_two=2.085e-08) | RENL 64->41 (-23) | me1 0->0 me2 4->18 | W 363->484 D 77->33
+  AGG NONREN (n= 600): L  49-> 33 ( -16, b=28, c=12, p_one=0.008295, p_two=0.01659) | RENL 29->22 ( -7) | me1 0->0 me2 10->9 | W 486->510 D 65->57
+  AGG ALL6   (n=1200): L 209->116 ( -93, b=161, c=68, p_one=3.543e-10, p_two=7.086e-10) | RENL 93->63 (-30) | me1 0->0 me2 14->27 | W 849->994 D 142->90

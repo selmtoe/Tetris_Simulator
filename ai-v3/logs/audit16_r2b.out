@@ -1,0 +1,39 @@
+=== [G6-R2b audit] start 2026-12-20 02:31:26 ===
+=== [G6-R2b audit] modefork done rc=0 2026-12-20 02:57:41 ===
+TOTAL_RECORDS=481
+PER_OPP:
+  switch   n=129 ( 26.8%)  ge30= 36 ( 27.9%)
+  openren  n= 37 (  7.7%)  ge30= 10 ( 27.0%)
+  strong   n=107 ( 22.2%)  ge30= 26 ( 24.3%)
+  atk      n= 82 ( 17.0%)  ge30= 28 ( 34.1%)
+  prod     n=126 ( 26.2%)  ge30= 53 ( 42.1%)
+  unknown  n=  0 (  0.0%)  ge30=  0 (  0.0%)
+CROSS_TAB (grp, clk, kind, rule):
+  nonren ge30 normal_start rule=Normal | Normal:n=43,K=2.3%,D=0.0% ; StartStack:n=43,K=4.7%,D=4.7%
+  nonren ge30 normal_start rule=all    | Normal:n=74,K=5.4%,D=0.0% ; StartStack:n=74,K=20.3%,D=2.7%
+  nonren ge30 stack_step   rule=Fire   | Abort:n=23,K=13.0%,D=4.3% ; Fire:n=23,K=56.5%,D=8.7% ; Stack:n=23,K=65.2%,D=8.7%
+  nonren ge30 stack_step   rule=all    | Abort:n=33,K=12.1%,D=3.0% ; Fire:n=33,K=45.5%,D=6.1% ; Stack:n=33,K=66.7%,D=6.1%
+  nonren lt30 normal_start rule=Normal | Normal:n=33,K=21.2%,D=0.0% ; StartStack:n=33,K=12.1%,D=6.1%
+  nonren lt30 normal_start rule=all    | Normal:n=48,K=14.6%,D=0.0% ; StartStack:n=48,K=25.0%,D=6.2%
+  nonren lt30 stack_step   rule=Fire   | Abort:n=56,K=5.4%,D=0.0% ; Fire:n=56,K=51.8%,D=0.0% ; Stack:n=56,K=53.6%,D=0.0%
+  nonren lt30 stack_step   rule=all    | Abort:n=160,K=1.9%,D=0.0% ; Fire:n=160,K=18.1%,D=0.0% ; Stack:n=160,K=51.2%,D=0.0%
+  ren    ge30 normal_start rule=Normal | Normal:n=26,K=3.8%,D=7.7% ; StartStack:n=26,K=15.4%,D=11.5%
+  ren    ge30 normal_start rule=all    | Normal:n=41,K=4.9%,D=4.9% ; StartStack:n=41,K=24.4%,D=12.2%
+  ren    ge30 stack_step   rule=Fire   | Abort:n=5,K=0.0%,D=0.0% ; Fire:n=5,K=20.0%,D=0.0% ; Stack:n=5,K=60.0%,D=0.0%
+  ren    ge30 stack_step   rule=all    | Abort:n=5,K=0.0%,D=0.0% ; Fire:n=5,K=20.0%,D=0.0% ; Stack:n=5,K=60.0%,D=0.0%
+  ren    lt30 normal_start rule=Normal | Normal:n=19,K=15.8%,D=10.5% ; StartStack:n=19,K=15.8%,D=26.3%
+  ren    lt30 normal_start rule=all    | Normal:n=26,K=15.4%,D=11.5% ; StartStack:n=26,K=15.4%,D=19.2%
+  ren    lt30 stack_step   rule=Fire   | Abort:n=40,K=0.0%,D=32.5% ; Fire:n=40,K=17.5%,D=7.5% ; Stack:n=40,K=45.0%,D=7.5%
+  ren    lt30 stack_step   rule=all    | Abort:n=94,K=0.0%,D=33.0% ; Fire:n=94,K=7.4%,D=34.0% ; Stack:n=94,K=46.8%,D=5.3%
+STACK_DEPTH_TAB (grp, sp_bucket, rule):
+  nonren sp<12  rule=Fire  | Abort:n=5,K=0.0%,D=20.0% ; Fire:n=5,K=0.0%,D=0.0% ; Stack:n=5,K=40.0%,D=20.0%
+  nonren sp<12  rule=Stack | Abort:n=98,K=0.0%,D=0.0% ; Fire:n=98,K=0.0%,D=0.0% ; Stack:n=98,K=49.0%,D=0.0%
+  nonren sp<12  rule=all   | Abort:n=103,K=0.0%,D=1.0% ; Fire:n=103,K=0.0%,D=0.0% ; Stack:n=103,K=48.5%,D=1.0%
+  nonren sp>=12 rule=Fire  | Abort:n=74,K=8.1%,D=0.0% ; Fire:n=74,K=56.8%,D=2.7% ; Stack:n=74,K=58.1%,D=1.4%
+  nonren sp>=12 rule=Stack | Abort:n=16,K=6.2%,D=0.0% ; Fire:n=16,K=12.5%,D=0.0% ; Stack:n=16,K=68.8%,D=0.0%
+  nonren sp>=12 rule=all   | Abort:n=90,K=7.8%,D=0.0% ; Fire:n=90,K=48.9%,D=2.2% ; Stack:n=90,K=60.0%,D=1.1%
+  ren    sp<12  rule=Stack | Abort:n=51,K=0.0%,D=33.3% ; Fire:n=51,K=0.0%,D=52.9% ; Stack:n=51,K=49.0%,D=3.9%
+  ren    sp<12  rule=all   | Abort:n=51,K=0.0%,D=33.3% ; Fire:n=51,K=0.0%,D=52.9% ; Stack:n=51,K=49.0%,D=3.9%
+  ren    sp>=12 rule=Fire  | Abort:n=45,K=0.0%,D=28.9% ; Fire:n=45,K=17.8%,D=6.7% ; Stack:n=45,K=46.7%,D=6.7%
+  ren    sp>=12 rule=Stack | Abort:n=3,K=0.0%,D=33.3% ; Fire:n=3,K=0.0%,D=66.7% ; Stack:n=3,K=33.3%,D=0.0%
+  ren    sp>=12 rule=all   | Abort:n=48,K=0.0%,D=29.2% ; Fire:n=48,K=16.7%,D=10.4% ; Stack:n=48,K=45.8%,D=6.2%

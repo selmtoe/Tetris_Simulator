@@ -1,0 +1,276 @@
+=== az_eval offline V/Q evaluator ===
+model: C:\Users\hirom\Documents\tetris ai\ai-v3\models\az\p2a\r1\v2a_stage2.az  [az_model.AzNet(v3), v3 variant=conv2d, params=110106]
+layout: ENCODE_VERSION=5 SIDE=358 STATE=780 CAND=299  device=cuda
+data: files=2 valid_records=481 eval_records=481 split=all_valid  baseline_fit=eval/all
+wdl_horizon_ms: 25000  (labels relabeled to [kill_H, alive_H, die_H]; eval/baseline rows filtered to v_valid; predicted/empirical means are kill_H/alive_H/die_H; AUC_loss=die_H, AUC_win=kill_H)
+state offsets: mode=745..747 (stacked at 748), me_height_max=341, opp_height_max=699, me_garbage_buckets=329..333, me_holes_sum=342, ren_exp_me=741, ren_exp_opp=742, fc_lines=716, now=778
+
+1) State V(s) WDL metrics (overall and by Tools.mode)
+mode          N    WDL_CE    Brier      pW      pD      pL    empW    empD    empL  AUC_loss   AUC_win     ECE
+--------------------------------------------------------------------------------------------------------------
+ALL         465    0.7614   0.4677  0.3347  0.6039  0.0614  0.3785  0.5634  0.0581    0.6717    0.7431  0.0163
+Normal      178    0.6246   0.3521  0.2088  0.7241  0.0671  0.2472  0.6798  0.0730    0.5221    0.8850  0.0296
+Stack       287    0.8462   0.5394  0.4128  0.5294  0.0578  0.4599  0.4913  0.0488    0.7567    0.6292  0.0134
+Ren           0       n/a      n/a     n/a     n/a     n/a     n/a     n/a     n/a       n/a       n/a     n/a
+
+Calibration of P_V(loss) (10 equal-width bins):
+bin range          count  mean_pred  empirical   abs_gap
+  0 [0.0,0.1)        359     0.0302     0.0362    0.0060
+  1 [0.1,0.2)         91     0.1478     0.1099    0.0379
+  2 [0.2,0.3)         12     0.2261     0.1667    0.0594
+  3 [0.3,0.4)          1     0.3936     0.0000    0.3936
+  4 [0.4,0.5)          1     0.4315     1.0000    0.5685
+  5 [0.5,0.6)          0        n/a        n/a       n/a
+  6 [0.6,0.7)          1     0.6991     1.0000    0.3009
+  7 [0.7,0.8)          0        n/a        n/a       n/a
+  8 [0.8,0.9)          0        n/a        n/a       n/a
+  9 [0.9,1.0)          0        n/a        n/a       n/a
+ECE (P_V loss) = 0.01627
+Calibration diag (post-hoc scalar T on WDL logits): overall n=465  optimal_T=1.2411  WDL_CE 0.76137->0.75202 (gain -0.00936)  ECE 0.01627->0.02932
+  tte 20-80s (decided): n=12  optimal_T=4.0000  WDL_CE 1.43423->1.06624 (gain -0.36799)  ECE 0.18738->0.20383
+
+2) Auxiliary heads (state V head)
+  died20       n=   465  BCE=0.0906  Brier=0.0183  ROC-AUC=0.7679  positive_rate=0.022
+  attack_diff30 n=  465  MAE=7.867 lines  Pearson_r=0.5243
+  max_ren60    n=   465  MAE=2.410 REN    Pearson_r=0.7178
+
+3) Baselines on the exact same validation set
+model                     WDL_CE    Brier  Loss_AUC   Win_AUC  died20_AUC
+-------------------------------------------------------------------------
+net V(s)                  0.7614   0.4677    0.6717    0.7431      0.7679
+constant prior            0.8562   0.5359       n/a       n/a         n/a  prior(W/D/L)=0.378/0.563/0.058
+heuristic logistic        0.7806   0.4865    0.7369    0.6992      0.8316  fit_on=eval/all fit_n=465
+  constant died20: n=465  prior=0.0215  BCE=0.1038  Brier=0.0210
+
+4) Candidate Q(s,a) / policy metrics (positions with n_cands >= 2)
+  positions with n_cands>=2: 481   state-only positions: 0
+  mean within-position std of Q_score=P_Q(W)-10*P_Q(L): 0.50282 (over 481 positions)
+  trajectory records (chosen < n_cands): n=0  mean_rank_Q=n/a  top1_Q=n/a  mean_rank_policy=n/a  top1_policy=n/a
+    Q CE on chosen=n/a  vs  V CE on same positions=n/a
+  fork records (FLAG_HAS_CAND_WDL): n_positions=481  soft_ce_rows=1254  Q soft-CE=0.4985  Pearson_r(Q_score,target)=0.5403  top1_agreement=0.8441
+  fork breakdown by decision kind:
+  kind              N   rows   soft_CE    pol_CE  Pearson_r    top1
+  -----------------------------------------------------------------
+  normal_start    189    378    0.4053    0.6942     0.5511  0.7513
+  stack_step      292    876    0.5387    1.0354     0.5380  0.9041
+
+5) Baseline deltas & Gate G5 check  (delta = net - baseline; negative is better)
+metric delta               vs_constant  vs_heuristic
+----------------------------------------------------
+wdl_ce                         -0.0949       -0.0192
+wdl_brier                      -0.0682       -0.0188
+roc_auc_loss                       n/a       -0.0651
+roc_auc_win                        n/a       +0.0439
+died20_roc_auc                     n/a       -0.0637
+died20_bce                     -0.0132       +0.0081
+died20_brier                   -0.0027       -0.0000
+  [PASS] ce_delta_ok          vs_constant wdl_ce <= -0.05
+  [PASS] brier_delta_ok       vs_constant wdl_brier <= -0.03
+  [FAIL] died20_auc_ok        died20 ROC-AUC >= 0.8
+  [PASS] loss_auc_ok          loss ROC-AUC >= 0.65
+  [FAIL] loss_auc_target_ok   loss ROC-AUC target >= 0.7
+  Gate G5 overall: FAIL
+
+6) Temporal breakdown (estimated time-to-end, within-loss died20, match clock)
+  note: tte_est is estimated from max(t_ms) per game (~1-2 s resolution), not from the true game-over timestamp; game key = (dirname(abspath(file)), game_id).
+  A) WDL + died20 by estimated time-to-end (decided games only, result != 0)
+  tte_bin         N   WDL_CE   Brier      cCE  cBrier      hCE   AUC_L  hAUC_L   AUC_W   d20N  d20pos   d20BCE  d20AUC    hAUC
+  ----------------------------------------------------------------------------------------------------------------------------
+  0-10s         161   1.1116  0.6782   1.1811  0.7788   1.0498  0.6744  0.8019  0.8232    161   0.062   0.2085  0.8126  0.8503
+  10-20s         30   1.2956  0.8097   1.3465  0.8353   1.2228  0.8403  0.7431  0.8125     30   0.000   0.0380     n/a     n/a
+  20-40s         12   1.4342  0.9251   1.4402  0.8673   1.4108  0.8519  0.5926  1.0000     12   0.000   0.0221     n/a     n/a
+  40-80s          0      n/a     n/a      n/a     n/a      n/a     n/a     n/a     n/a      0     n/a      n/a     n/a     n/a
+  80s+            0      n/a     n/a      n/a     n/a      n/a     n/a     n/a     n/a      0     n/a      n/a     n/a     n/a
+  B) died20 within losing games only (result == -1, uncensored)
+     n=27  pos_rate=0.3704  NET: BCE=1.1862 Brier=0.2854 AUC=0.6529  |  HEUR: BCE=1.0961 Brier=0.2978 AUC=0.7882
+  C) WDL + died20 by match clock t_ms (all eval records)
+  clock           N   WDL_CE   AUC_L   d20N  d20pos  d20AUC    hAUC
+  -----------------------------------------------------------------
+  0-30s         328   0.7895  0.8070    328   0.018  0.8670  0.7759
+  30-90s         29   0.6514  0.2308     29   0.069  0.4815  0.9074
+  90s+          108   0.7055  0.5847    108   0.019  0.8821  0.9623
+
+7) Held-out fork Q calibration & unbiased policy lift
+  lambda_val=10.0000  unmasked_fork_rows=1254  q_ce=0.4985  v_only_ce=0.7295  const_ce=0.7645  delta_q_vs_v=-0.2310  delta_q_vs_const=-0.2660
+  normal_start n=189  always_Normal=-0.1746  always_StartStack=-0.5767  net_argmax mean_S=-0.1323  start_rate=0.3069
+    threshold sweep (Start when S_pred(Start)-S_pred(Normal) >= eps else Normal):
+        eps  start_rate  mean_S_emp  mean_d_emp_taken n_taken
+      -0.20      0.4286     -0.1270           +0.1111      81
+      -0.10      0.3862     -0.1270           +0.1233      73
+      -0.05      0.3492     -0.1429           +0.0909      66
+      +0.00      0.3069     -0.1323           +0.1379      58
+      +0.05      0.2751     -0.1376           +0.1346      52
+      +0.10      0.2434     -0.0952           +0.3261      46
+      +0.20      0.1905     -0.0635           +0.5833      36
+    calibration of d_pred vs d_emp (10 quantile bins):
+     bin   count   mean_pred mean_actual
+       0      19     -2.9588     -3.1579
+       1      19     -1.6828     +0.0000
+       2      19     -0.9738     -1.6316
+       3      19     -0.6044     +0.0000
+       4      19     -0.3970     +0.2632
+       5      19     -0.2379     +0.0526
+       6      19     -0.0473     +0.0526
+       7      19     +0.1041     -0.6842
+       8      19     +0.4065     +0.3158
+       9      18     +1.4802     +0.8333
+    per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+      Normal      predK=0.0881 empK=0.0899 AUC_K=0.9744  predD=0.0531 empD=0.0265 AUC_D=0.9370
+      StartStack  predK=0.2403 empK=0.2169 AUC_K=0.8131  predD=0.1185 empD=0.0794 AUC_D=0.8218
+    by_rule (production rule choice):
+      rule_Normal     n=121  pred_d=-1.0448  emp_d=-0.6529  r=+0.3611  Start AUC_K=0.8981 AUC_D=0.9090
+      rule_StartStack n=68  pred_d=+0.4652  emp_d=+0.0441  r=+0.2669  Start AUC_K=0.5518 AUC_D=0.3538
+    rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=189  rule_policy: mean_S_emp=-0.1587  emp_kill_rate=0.2116  emp_die_rate=0.0370  rule_counts=[121, 68]
+          eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+        +0.00         0.0899          17     -0.1323        +0.0265        0.1852        0.0317         -0.0053  transitions=SS->N=17
+        +0.02         0.0794          15     -0.1323        +0.0265        0.1852        0.0317         -0.0053  transitions=SS->N=15
+        +0.05         0.0688          13     -0.1323        +0.0265        0.1852        0.0317         -0.0053  transitions=SS->N=13
+        +0.10         0.0423           8     -0.1164        +0.0423        0.2011        0.0317         -0.0053  transitions=SS->N=8
+        +0.15         0.0423           8     -0.1164        +0.0423        0.2011        0.0317         -0.0053  transitions=SS->N=8
+        +0.20         0.0370           7     -0.1164        +0.0423        0.2011        0.0317         -0.0053  transitions=SS->N=7
+        +0.30         0.0317           6     -0.1164        +0.0423        0.2011        0.0317         -0.0053  transitions=SS->N=6
+    by_clock:
+      0-30s: n=74
+        per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+          Normal      predK=0.1382 empK=0.1486 AUC_K=0.9351  predD=0.0886 empD=0.0405 AUC_D=0.8638
+          StartStack  predK=0.2709 empK=0.2162 AUC_K=0.7716  predD=0.1450 empD=0.1081 AUC_D=0.8277
+        rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=74  rule_policy: mean_S_emp=-0.1486  emp_kill_rate=0.2568  emp_die_rate=0.0405  rule_counts=[52, 22]
+              eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+            +0.00         0.0000           0     -0.1486        +0.0000        0.2568        0.0405         +0.0000  transitions=none
+            +0.02         0.0000           0     -0.1486        +0.0000        0.2568        0.0405         +0.0000  transitions=none
+            +0.05         0.0000           0     -0.1486        +0.0000        0.2568        0.0405         +0.0000  transitions=none
+            +0.10         0.0000           0     -0.1486        +0.0000        0.2568        0.0405         +0.0000  transitions=none
+            +0.15         0.0000           0     -0.1486        +0.0000        0.2568        0.0405         +0.0000  transitions=none
+            +0.20         0.0000           0     -0.1486        +0.0000        0.2568        0.0405         +0.0000  transitions=none
+            +0.30         0.0000           0     -0.1486        +0.0000        0.2568        0.0405         +0.0000  transitions=none
+      30s+: n=115
+        per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+          Normal      predK=0.0558 empK=0.0522 AUC_K=0.9969  predD=0.0302 empD=0.0174 AUC_D=0.9867
+          StartStack  predK=0.2206 empK=0.2174 AUC_K=0.8382  predD=0.1014 empD=0.0609 AUC_D=0.8056
+        rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=115  rule_policy: mean_S_emp=-0.1652  emp_kill_rate=0.1826  emp_die_rate=0.0348  rule_counts=[69, 46]
+              eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+            +0.00         0.1478          17     -0.1217        +0.0435        0.1391        0.0261         -0.0087  transitions=SS->N=17
+            +0.02         0.1304          15     -0.1217        +0.0435        0.1391        0.0261         -0.0087  transitions=SS->N=15
+            +0.05         0.1130          13     -0.1217        +0.0435        0.1391        0.0261         -0.0087  transitions=SS->N=13
+            +0.10         0.0696           8     -0.0957        +0.0696        0.1652        0.0261         -0.0087  transitions=SS->N=8
+            +0.15         0.0696           8     -0.0957        +0.0696        0.1652        0.0261         -0.0087  transitions=SS->N=8
+            +0.20         0.0609           7     -0.0957        +0.0696        0.1652        0.0261         -0.0087  transitions=SS->N=7
+            +0.30         0.0522           6     -0.0957        +0.0696        0.1652        0.0261         -0.0087  transitions=SS->N=6
+    by_opp_group:
+      ren: n=67
+        per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+          Normal      predK=0.0718 empK=0.0896 AUC_K=0.9699  predD=0.0727 empD=0.0746 AUC_D=0.9226
+          StartStack  predK=0.2086 empK=0.2090 AUC_K=0.8733  predD=0.1574 empD=0.1493 AUC_D=0.8772
+        rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=67  rule_policy: mean_S_emp=-0.7313  emp_kill_rate=0.1642  emp_die_rate=0.0896  rule_counts=[45, 22]
+              eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+            +0.00         0.0746           5     -0.5970        +0.1343        0.1493        0.0746         -0.0149  transitions=SS->N=5
+            +0.02         0.0746           5     -0.5970        +0.1343        0.1493        0.0746         -0.0149  transitions=SS->N=5
+            +0.05         0.0448           3     -0.5970        +0.1343        0.1493        0.0746         -0.0149  transitions=SS->N=3
+            +0.10         0.0299           2     -0.5821        +0.1493        0.1642        0.0746         -0.0149  transitions=SS->N=2
+            +0.15         0.0299           2     -0.5821        +0.1493        0.1642        0.0746         -0.0149  transitions=SS->N=2
+            +0.20         0.0299           2     -0.5821        +0.1493        0.1642        0.0746         -0.0149  transitions=SS->N=2
+            +0.30         0.0299           2     -0.5821        +0.1493        0.1642        0.0746         -0.0149  transitions=SS->N=2
+      nonren: n=122
+        per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+          Normal      predK=0.0971 empK=0.0902 AUC_K=0.9795  predD=0.0423 empD=0.0000 AUC_D=n/a
+          StartStack  predK=0.2577 empK=0.2213 AUC_K=0.7817  predD=0.0971 empD=0.0410 AUC_D=0.7128
+        rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=122  rule_policy: mean_S_emp=0.1557  emp_kill_rate=0.2377  emp_die_rate=0.0082  rule_counts=[76, 46]
+              eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+            +0.00         0.0984          12      0.1230        -0.0328        0.2049        0.0082         +0.0000  transitions=SS->N=12
+            +0.02         0.0820          10      0.1230        -0.0328        0.2049        0.0082         +0.0000  transitions=SS->N=10
+            +0.05         0.0820          10      0.1230        -0.0328        0.2049        0.0082         +0.0000  transitions=SS->N=10
+            +0.10         0.0492           6      0.1393        -0.0164        0.2213        0.0082         +0.0000  transitions=SS->N=6
+            +0.15         0.0492           6      0.1393        -0.0164        0.2213        0.0082         +0.0000  transitions=SS->N=6
+            +0.20         0.0410           5      0.1393        -0.0164        0.2213        0.0082         +0.0000  transitions=SS->N=5
+            +0.30         0.0328           4      0.1393        -0.0164        0.2213        0.0082         +0.0000  transitions=SS->N=4
+  stack_step n=292  always_Stack=0.2774  always_Fire=-0.9863  always_Abort=-1.0719  net_argmax mean_S=0.2808  stack%=94.9  fire%=5.1  abort%=0.0
+    per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+      Stack       predK=0.4395 empK=0.5171 AUC_K=0.6034  predD=0.0338 empD=0.0240 AUC_D=0.6907
+      Fire        predK=0.1943 empK=0.1781 AUC_K=0.9219  predD=0.1143 empD=0.1164 AUC_D=0.9007
+      Abort       predK=0.0339 empK=0.0240 AUC_K=0.9358  predD=0.1316 empD=0.1096 AUC_D=0.8913
+    Fire-Stack n=292  net_argmax mean_S=0.2808  fire_rate=0.0514  always_Stack=0.2774  always_Fire=-0.9863
+      calibration of d_pred vs d_emp (5-quantile):
+       bin   count   mean_pred mean_actual
+         0      59     -3.7086     -5.0000
+         1      59     -0.7255     -0.2712
+         2      58     -0.4648     -0.3276
+         3      58     -0.2745     -0.2414
+         4      58     -0.0382     -0.4310
+    Abort-Stack n=292  net_argmax mean_S=0.2774  abort_rate=0.0000  always_Stack=0.2774  always_Abort=-1.0719
+      calibration of d_pred vs d_emp (5-quantile):
+       bin   count   mean_pred mean_actual
+         0      59     -3.6253     -3.6102
+         1      59     -1.7338     -1.6610
+         2      58     -0.6325     -0.4483
+         3      58     -0.5044     -0.5000
+         4      58     -0.3806     -0.4828
+    rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=292  rule_policy: mean_S_emp=0.2226  emp_kill_rate=0.4623  emp_die_rate=0.0240  rule_counts=[168, 124, 0]
+          eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+        +0.00         0.3527         103      0.1712        -0.0514        0.5137        0.0342         +0.0103  transitions=Fi->St=99 Fi->Ab=4
+        +0.02         0.3459         101      0.1712        -0.0514        0.5137        0.0342         +0.0103  transitions=Fi->St=97 Fi->Ab=4
+        +0.05         0.3082          90      0.2055        -0.0171        0.5137        0.0308         +0.0068  transitions=Fi->St=88 Fi->Ab=2
+        +0.10         0.2534          74      0.1952        -0.0274        0.5034        0.0308         +0.0068  transitions=Fi->St=72 Fi->Ab=2
+        +0.15         0.2295          67      0.1918        -0.0308        0.5000        0.0308         +0.0068  transitions=Fi->St=65 Fi->Ab=2
+        +0.20         0.1884          55      0.1884        -0.0342        0.4966        0.0308         +0.0068  transitions=Fi->St=53 Fi->Ab=2
+        +0.30         0.1199          35      0.1781        -0.0445        0.4863        0.0308         +0.0068  transitions=Fi->St=33 Fi->Ab=2
+    by_clock:
+      0-30s: n=254
+        per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+          Stack       predK=0.4194 empK=0.4961 AUC_K=0.5944  predD=0.0364 empD=0.0197 AUC_D=0.7470
+          Fire        predK=0.1595 empK=0.1417 AUC_K=0.9294  predD=0.1285 empD=0.1260 AUC_D=0.9026
+          Abort       predK=0.0246 empK=0.0118 AUC_K=0.9283  predD=0.1478 empD=0.1220 AUC_D=0.8805
+        rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=254  rule_policy: mean_S_emp=0.2520  emp_kill_rate=0.4488  emp_die_rate=0.0197  rule_counts=[158, 96, 0]
+              eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+            +0.00         0.3504          89      0.2598        +0.0079        0.4961        0.0236         +0.0039  transitions=Fi->St=86 Fi->Ab=3
+            +0.02         0.3465          88      0.2559        +0.0039        0.4921        0.0236         +0.0039  transitions=Fi->St=85 Fi->Ab=3
+            +0.05         0.3150          80      0.2598        +0.0079        0.4961        0.0236         +0.0039  transitions=Fi->St=78 Fi->Ab=2
+            +0.10         0.2638          67      0.2559        +0.0039        0.4921        0.0236         +0.0039  transitions=Fi->St=65 Fi->Ab=2
+            +0.15         0.2362          60      0.2520        +0.0000        0.4882        0.0236         +0.0039  transitions=Fi->St=58 Fi->Ab=2
+            +0.20         0.1929          49      0.2480        -0.0039        0.4843        0.0236         +0.0039  transitions=Fi->St=47 Fi->Ab=2
+            +0.30         0.1142          29      0.2362        -0.0157        0.4724        0.0236         +0.0039  transitions=Fi->St=27 Fi->Ab=2
+      30s+: n=38
+        per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+          Stack       predK=0.5738 empK=0.6579 AUC_K=0.5969  predD=0.0161 empD=0.0526 AUC_D=0.6667
+          Fire        predK=0.4273 empK=0.4211 AUC_K=0.8210  predD=0.0192 empD=0.0526 AUC_D=0.8056
+          Abort       predK=0.0963 empK=0.1053 AUC_K=0.8456  predD=0.0234 empD=0.0263 AUC_D=0.8108
+        rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=38  rule_policy: mean_S_emp=0.0263  emp_kill_rate=0.5526  emp_die_rate=0.0526  rule_counts=[10, 28, 0]
+              eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+            +0.00         0.3684          14     -0.4211        -0.4474        0.6316        0.1053         +0.0526  transitions=Fi->St=13 Fi->Ab=1
+            +0.02         0.3421          13     -0.3947        -0.4211        0.6579        0.1053         +0.0526  transitions=Fi->St=12 Fi->Ab=1
+            +0.05         0.2632          10     -0.1579        -0.1842        0.6316        0.0789         +0.0263  transitions=Fi->St=10
+            +0.10         0.1842           7     -0.2105        -0.2368        0.5789        0.0789         +0.0263  transitions=Fi->St=7
+            +0.15         0.1842           7     -0.2105        -0.2368        0.5789        0.0789         +0.0263  transitions=Fi->St=7
+            +0.20         0.1579           6     -0.2105        -0.2368        0.5789        0.0789         +0.0263  transitions=Fi->St=6
+            +0.30         0.1579           6     -0.2105        -0.2368        0.5789        0.0789         +0.0263  transitions=Fi->St=6
+    by_opp_group:
+      ren: n=99
+        per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+          Stack       predK=0.2465 empK=0.4747 AUC_K=0.6440  predD=0.0723 empD=0.0505 AUC_D=0.5468
+          Fire        predK=0.1252 empK=0.0808 AUC_K=0.9245  predD=0.2913 empD=0.3232 AUC_D=0.7309
+          Abort       predK=0.0242 empK=0.0000 AUC_K=n/a  predD=0.3462 empD=0.3131 AUC_D=0.6186
+        rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=99  rule_policy: mean_S_emp=-0.1616  emp_kill_rate=0.3434  emp_die_rate=0.0505  rule_counts=[54, 45, 0]
+              eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+            +0.00         0.4242          42     -0.1515        +0.0101        0.4545        0.0606         +0.0101  transitions=Fi->St=42
+            +0.02         0.4242          42     -0.1515        +0.0101        0.4545        0.0606         +0.0101  transitions=Fi->St=42
+            +0.05         0.4141          41     -0.1616        +0.0000        0.4444        0.0606         +0.0101  transitions=Fi->St=41
+            +0.10         0.3838          38     -0.1616        +0.0000        0.4444        0.0606         +0.0101  transitions=Fi->St=38
+            +0.15         0.3737          37     -0.1717        -0.0101        0.4343        0.0606         +0.0101  transitions=Fi->St=37
+            +0.20         0.3434          34     -0.1717        -0.0101        0.4343        0.0606         +0.0101  transitions=Fi->St=34
+            +0.30         0.2323          23     -0.2020        -0.0404        0.4040        0.0606         +0.0101  transitions=Fi->St=23
+      nonren: n=193
+        per_action (predK/empK/AUC_K  predD/empD/AUC_D):
+          Stack       predK=0.5385 empK=0.5389 AUC_K=0.5915  predD=0.0140 empD=0.0104 AUC_D=0.6178
+          Fire        predK=0.2298 empK=0.2280 AUC_K=0.9149  predD=0.0235 empD=0.0104 AUC_D=0.8743
+          Abort       predK=0.0389 empK=0.0363 AUC_K=0.9393  predD=0.0215 empD=0.0052 AUC_D=0.9115
+        rule_override [rule = Record.chosen (production rule on --boundary-sample shards)]  max_dloss=0.000  n=193  rule_policy: mean_S_emp=0.4197  emp_kill_rate=0.5233  emp_die_rate=0.0104  rule_counts=[114, 79, 0]
+              eps  override_rate n_overrides  mean_S_emp  delta_vs_rule emp_kill_rate  emp_die_rate  delta_die_rate
+            +0.00         0.3161          61      0.3368        -0.0829        0.5440        0.0207         +0.0104  transitions=Fi->St=57 Fi->Ab=4
+            +0.02         0.3057          59      0.3368        -0.0829        0.5440        0.0207         +0.0104  transitions=Fi->St=55 Fi->Ab=4
+            +0.05         0.2539          49      0.3938        -0.0259        0.5492        0.0155         +0.0052  transitions=Fi->St=47 Fi->Ab=2
+            +0.10         0.1865          36      0.3782        -0.0415        0.5337        0.0155         +0.0052  transitions=Fi->St=34 Fi->Ab=2
+            +0.15         0.1554          30      0.3782        -0.0415        0.5337        0.0155         +0.0052  transitions=Fi->St=28 Fi->Ab=2
+            +0.20         0.1088          21      0.3731        -0.0466        0.5285        0.0155         +0.0052  transitions=Fi->St=19 Fi->Ab=2
+            +0.30         0.0622          12      0.3731        -0.0466        0.5285        0.0155         +0.0052  transitions=Fi->St=10 Fi->Ab=2
+
+wrote JSON report: models/az/p2a/r1/eval_on_r2b_audit_l10_d0.00.json
+elapsed: 3.94s
