@@ -826,6 +826,9 @@ pub mod switch {
         pub surv_bg: Option<SurvBg>,
         /// true when the last `stack_step_begin` used the precomputed `surv_bg` fork
         pub surv_bg_hit: bool,
+        /// why the last `stack_step_begin` could not use `surv_bg` (bits: 1 none kept, 2 fork not run yet,
+        /// 8 board, 16 current, 32 hold, 64 garbage, 128 pending, 256 queue); 0 = used or no fork needed
+        pub surv_bg_miss: u32,
     }
     /// The next decision's survival fork, precomputed between moves (see `Switch::surv_bg`). `me` is our state after
     /// the committed move (the next piece's reveal not yet known), `opp` the opponent as it was at our decision.
@@ -880,7 +883,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None, surv_pre: None, surv_bg: None, surv_bg_hit: false }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None, surv_pre: None, surv_bg: None, surv_bg_hit: false, surv_bg_miss: 0 }
         }
         /// Real position tools for the chooser net, with a precomputed PC plan (`pc` = None when no perfect clear
         /// was found / planned at this decision).
@@ -2191,14 +2194,24 @@ pub mod switch {
             // stepped path; the blocking path then runs the same (deterministic) fork and starts the REN
             if self.surv_left < 0 && !self.surv_off && p.hf >= 1 && v3core::cfg::var("V3_SURV").map_or(false, |x| x == "2") {
                 let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
-                let pre = self.surv_bg.take().and_then(|sb| match sb.result {
-                    // our side is exactly the predicted one (same board, pieces, queue head, hold, garbage): the
-                    // opponent may have moved since, as it may during any decision's think time
-                    Some(r) if sb.me.pieces == me.pieces && sb.me.board == me.board && sb.me.current == me.current
-                        && sb.me.hold == me.hold && sb.me.total_incoming() == me.total_incoming() && me.pending == 0
-                        && me.queue.starts_with(&sb.me.queue) => Some(r),
-                    _ => None,
-                });
+                let mut miss = 0u32;
+                let pre = match self.surv_bg.take() {
+                    None => { miss = 1; None }
+                    Some(sb) => {
+                        // our side is exactly the predicted one (same board, current, hold, queue head, garbage): the
+                        // opponent may have moved since, as it may during any decision's think time. Not the piece
+                        // count: the browser sends 0 for our own side
+                        if sb.result.is_none() { miss |= 2; }
+                        if sb.me.board != me.board { miss |= 8; }
+                        if sb.me.current != me.current { miss |= 16; }
+                        if sb.me.hold != me.hold { miss |= 32; }
+                        if sb.me.total_incoming() != me.total_incoming() { miss |= 64; }
+                        if me.pending != 0 { miss |= 128; }
+                        if !me.queue.starts_with(&sb.me.queue) { miss |= 256; }
+                        if miss == 0 { sb.result } else { None }
+                    }
+                };
+                self.surv_bg_miss = miss;
                 self.surv_bg_hit = pre.is_some();
                 let next = match pre { Some(r) => r, None => self.surv_fork(v, v3core::cfg::var("V3_SURV_FIRST").ok().and_then(|x| x.parse().ok()).unwrap_or(1)) };
                 self.surv_pre = Some((self.n, next));
@@ -3597,7 +3610,7 @@ pub mod switch {
         };
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, enforce_target: false, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None, surv_pre: None, surv_bg: None, surv_bg_hit: false }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None, surv_pre: None, surv_bg: None, surv_bg_hit: false, surv_bg_miss: 0 }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).

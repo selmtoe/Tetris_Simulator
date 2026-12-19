@@ -458,7 +458,7 @@ impl Bot for TimedAbiBot {
         let us = t0.elapsed().as_micros() as u64;
         LIVE[5].fetch_add(1, Relaxed);
         if mode == 1 {
-            let sh = unsafe { v3_surv_bg_hit_last(self.abi.h) } as usize;
+            let sh = (unsafe { v3_surv_bg_hit_last(self.abi.h) } & 1) as usize;
             SURV[sh].fetch_add(1, Relaxed);
             SURV_US[sh].fetch_add(us, Relaxed);
             LIVE[2].fetch_add(1, Relaxed);

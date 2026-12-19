@@ -301,6 +301,7 @@ pub fn make_switch_from_spec(spec: &str, nodes_override: usize) -> bench::switch
         surv_pre: None,
         surv_bg: None,
         surv_bg_hit: false,
+        surv_bg_miss: 0,
     }
 }
 
@@ -1369,13 +1370,14 @@ pub unsafe extern "C" fn v3_bg_node_count(bot: *mut V3Bot) -> u32 {
     (*bot).bot.bg_node_count() as u32
 }
 
-/// 1 when the last `v3_stack_step_begin` used the survival fork precomputed between moves (V3_SURV_BG), else 0.
+/// Bit 0: the last `v3_stack_step_begin` used the survival fork precomputed between moves (V3_SURV_BG); the
+/// higher bits are `Switch::surv_bg_miss << 1` (why it could not).
 #[no_mangle]
 pub unsafe extern "C" fn v3_surv_bg_hit_last(bot: *const V3Bot) -> u32 {
     if bot.is_null() {
         return 0;
     }
-    (*bot).bot.surv_bg_hit as u32
+    (*bot).bot.surv_bg_hit as u32 | (*bot).bot.surv_bg_miss << 1
 }
 
 /// 1 when the last timed decision hit and specialized a background pre-search, else 0.
