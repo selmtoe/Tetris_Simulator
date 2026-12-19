@@ -818,6 +818,9 @@ pub mod switch {
         /// the stepped Stack search of this decision (`stack_step_finish` with a chooser): the chooser's Stack branch
         /// uses this tree instead of searching again (browser: the search ran during the previous piece's inputs)
         pub pre_stack: Option<CcSearch>,
+        /// (decision n, result) of the V3_SURV=2 fork `stack_step_begin` ran: the chooser's Stack branch on the same
+        /// decision reuses it (`surv_fork` is a pure function of the view) instead of forking the game again
+        pub surv_pre: Option<(u32, i32)>,
     }
     impl Bot for Switch {
         fn name(&self) -> String { format!("switch({})", self.normal.name()) }
@@ -868,7 +871,7 @@ pub mod switch {
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
-                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None }
+                     bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on: self.cx_on, cx_terms: self.cx_terms, oatt: self.oatt.clone(), otl: self.otl.clone(), surv_left: self.surv_left, surv_off: self.surv_off, quiet: true, chooser: self.chooser.as_ref().map(|c| c.box_clone()), wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None, surv_pre: None }
         }
         /// Real position tools for the chooser net, with a precomputed PC plan (`pc` = None when no perfect clear
         /// was found / planned at this decision).
@@ -2152,6 +2155,7 @@ pub mod switch {
             if self.surv_left < 0 && !self.surv_off && p.hf >= 1 && v3core::cfg::var("V3_SURV").map_or(false, |x| x == "2") {
                 let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
                 let next = self.surv_fork(v, v3core::cfg::var("V3_SURV_FIRST").ok().and_then(|x| x.parse().ok()).unwrap_or(1));
+                self.surv_pre = Some((self.n, next));
                 if next > cap { return None; }
             }
             if let Some(ab) = v3core::cfg::var("V3_SABORT").ok().and_then(|x| x.parse::<f32>().ok()) {
@@ -2641,7 +2645,10 @@ pub mod switch {
                         } else if self.surv_off {
                         } else if v3core::cfg::var("V3_SURV").map_or(false, |x| x == "2") && p.hf >= 1 {
                             let cap: i32 = v3core::cfg::var("V3_SURV_CAP").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
-                            let next = self.surv_fork(v, v3core::cfg::var("V3_SURV_FIRST").ok().and_then(|x| x.parse().ok()).unwrap_or(1));
+                            let next = match self.surv_pre.take() {
+                                Some((n, x)) if n == self.n => x,
+                                _ => self.surv_fork(v, v3core::cfg::var("V3_SURV_FIRST").ok().and_then(|x| x.parse().ok()).unwrap_or(1)),
+                            };
                             surv_fire = next > cap;
                             let mut now_d = -1;
                             if surv_fire && v3core::cfg::var("V3_SURV_CMP").map_or(false, |x| x == "1") {
@@ -3544,7 +3551,7 @@ pub mod switch {
         };
         (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, enforce_target: false, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
-                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None }, info)
+                  bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, wake_ctx: None, picked_wait: None, pre_stack: None, surv_pre: None }, info)
     }
 
     /// REN executor weights (tested on tall 4-wide starts: longest RENs).
