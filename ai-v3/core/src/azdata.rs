@@ -50,6 +50,7 @@ pub const OPP_TAG_SWITCH: u32 = 1;
 pub const OPP_TAG_PROD: u32 = 2;
 pub const OPP_TAG_ATK: u32 = 3;
 pub const OPP_TAG_OPENREN: u32 = 4;
+pub const OPP_TAG_STRONG: u32 = 5;
 
 pub fn opp_tag_from_spec(spec: &str) -> u32 {
     match spec.trim() {
@@ -57,6 +58,7 @@ pub fn opp_tag_from_spec(spec: &str) -> u32 {
         "pool:prod" => OPP_TAG_PROD,
         "pool:atk" => OPP_TAG_ATK,
         "pool:openren" => OPP_TAG_OPENREN,
+        "pool:strong" => OPP_TAG_STRONG,
         _ => OPP_TAG_UNKNOWN,
     }
 }
@@ -532,6 +534,8 @@ mod tests {
             ("pool:prod", OPP_TAG_PROD),
             ("pool:atk", OPP_TAG_ATK),
             ("pool:openren", OPP_TAG_OPENREN),
+            ("pool:strong", OPP_TAG_STRONG),
+            ("  pool:strong  ", OPP_TAG_STRONG),
             ("  pool:switch  ", OPP_TAG_SWITCH),
             ("own1#ren=20", OPP_TAG_UNKNOWN),
             ("mix", OPP_TAG_UNKNOWN),
@@ -557,6 +561,7 @@ mod tests {
             OPP_TAG_PROD,
             OPP_TAG_ATK,
             OPP_TAG_OPENREN,
+            OPP_TAG_STRONG,
         ];
         let rs: Vec<Record> = tags
             .iter()
@@ -577,5 +582,6 @@ mod tests {
             off += record_bytes(r);
         }
         assert_eq!(off, bytes.len(), "record size mismatch");
+        assert_eq!(opp_tag_from_spec("pool:strong"), OPP_TAG_STRONG);
     }
 }

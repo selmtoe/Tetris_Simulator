@@ -115,20 +115,28 @@ impl Bot for MixBot {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
 }
 
-/// Production `Switch` for the benchmark opponent: same spec/budget as the production opponent, and explicitly
-/// `chooser = None` so `V3_VNET` never leaks onto the benchmark opponent.
-pub fn make_prod_switch() -> crate::switch::Switch {
+/// Production `Switch` for the benchmark opponent at a given node budget (k nodes): same spec as the
+/// production opponent (`own<nodes_k>#theta=...;ren=20;pc=0`) and explicitly `chooser = None` so `V3_VNET`
+/// never leaks onto the benchmark opponent.
+pub fn make_prod_switch_nodes(nodes_k: u32) -> crate::switch::Switch {
     let max_h: i32 = v3core::cfg::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
-    let (mut sw, _info) = crate::switch::make_switch(&prod_spec(), 600, 99, None, max_h);
+    let spec = format!("own{}", prod_body(nodes_k));
+    let (mut sw, _info) = crate::switch::make_switch(&spec, 600, 99, None, max_h);
     sw.chooser = None;
     sw
 }
 
+/// Production `Switch` for the benchmark opponent: same spec/budget as the production opponent, and explicitly
+/// `chooser = None` so `V3_VNET` never leaks onto the benchmark opponent.
+pub fn make_prod_switch() -> crate::switch::Switch { make_prod_switch_nodes(30) }
+
 /// Forced early REN: the production base in a Switch that starts stacking at decision 0
-/// (bypassing the predictor veto) and fires when the stacker's rules stop it.
+/// (bypassing the predictor veto) and fires when the stacker's rules stop it. `enforce_target = true`
+/// makes the target stop (8 fuel rows) fire even under `V3_PLAN=1`, distinguishing it from `pool:switch`.
 pub fn make_openren() -> Box<dyn Bot> {
     let max_h: i32 = v3core::cfg::var("V3_MAXH").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
     let (mut sw, _info) = crate::switch::make_switch(&prod_spec(), 600, 8, Some(0), max_h);
+    sw.enforce_target = true;
     sw.pred_thr = None;
     sw.skip_at.clear();
     sw.chooser = None;
@@ -146,6 +154,7 @@ pub fn make(tail: &str) -> Box<dyn Bot> {
         }
         "openren" => make_openren(),
         "switch" => Box::new(make_prod_switch()),
+        "switch120" => Box::new(make_prod_switch_nodes(120)),
         "pc" => Box::new(PcBot { inner: Box::new(crate::make_own(&prod_body(30))) }),
         "fast" => Box::new(crate::make_own(&prod_body(2))),
         "strong" => Box::new(crate::make_own(&prod_body(120))),
@@ -253,5 +262,129 @@ mod tests {
         b2.ensure(&View { me: &me, opp: &op, now: 0 });
         assert_eq!(b1.picked(), b2.picked());
         assert_eq!(b1.picked(), Some(idx_of(42, 1001)));
+    }
+
+    #[test]
+    fn openren_differs_from_switch_under_v3_plan() {
+        let _g = crate::cfg_lock();
+        let zero_theta = format!("[{}]", std::iter::repeat("0").take(26).collect::<Vec<_>>().join(","));
+        let keys = [
+            "V3_PLAN", "V3_PLANW", "V3_PRED", "V3_PRED_THR", "V3_TRIG", "V3_RETRIG", "V3_SURV", "V3_SURV_LEAD",
+            "V3_FIRE", "V3_DEADMAX", "V3_SABORT", "V3_MAXH", "V3_FC_THETA", "V3_CX_FC", "V3_VNET", "V3_THETA",
+            "V3_CAND_STACK_K", "V3_CAND_STACK_NODES", "V3_CAND_ABORT_NODES", "V3_STOPALL", "V3_STRICT", "V3_RSAMP",
+        ];
+        let saved: Vec<(String, Option<String>)> =
+            keys.iter().map(|k| (k.to_string(), v3core::cfg::var(k).ok())).collect();
+        for k in keys {
+            v3core::cfg::set(k, None);
+        }
+        v3core::cfg::set("V3_PLAN", Some("1"));
+        v3core::cfg::set("V3_FC_THETA", Some(&zero_theta));
+        v3core::cfg::set("V3_CX_FC", Some("0"));
+        v3core::cfg::set("V3_MAXH", Some("20"));
+        v3core::cfg::set("V3_RSAMP", Some("1"));
+
+        // 8 fuel rows standing on both sides of the empty 4-wide well 3..7: hf = 8
+        let mut me = PlayerState::new(33, 5);
+        let side_mask: u16 = (0..3).fold(0u16, |m, x| m | (1 << x)) | (0b111u16 << 7);
+        for y in 0..8 {
+            me.board.rows[y] = side_mask;
+        }
+        me.current = v3core::piece::Piece::T;
+        me.queue = vec![v3core::piece::Piece::I, v3core::piece::Piece::O, v3core::piece::Piece::T, v3core::piece::Piece::L];
+        let op = PlayerState::new(34, 5);
+        let v = View { me: &me, opp: &op, now: 1000 };
+        assert_eq!(
+            v3core::features::plan_floor(&me.board, 4, Some(3)).hf,
+            8,
+            "test board must have 8 fuel rows"
+        );
+
+        let mut open = crate::make_bot("pool:openren");
+        {
+            let sw = open
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<crate::switch::Switch>())
+                .expect("pool:openren is a Switch");
+            assert!(sw.enforce_target);
+            assert_eq!(sw.target, 8);
+            sw.seed_game(4242);
+            sw.mode = crate::switch::Mode::Stack;
+            sw.sp = 4;
+            sw.stack.w.st_well = 3;
+        }
+        let _ = open.choose(&v);
+        {
+            let sw = open
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<crate::switch::Switch>())
+                .expect("pool:openren is a Switch");
+            assert_eq!(sw.mode, crate::switch::Mode::Ren, "openren must fire at hf >= 8 under V3_PLAN=1");
+            assert_eq!(sw.info.lock().unwrap().stop_reason, 1, "openren stop reason must be the target stop (1)");
+        }
+
+        let mut sw_switch = crate::make_bot("pool:switch");
+        {
+            let sw = sw_switch
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<crate::switch::Switch>())
+                .expect("pool:switch is a Switch");
+            assert!(!sw.enforce_target);
+            assert_eq!(sw.target, 99);
+            sw.seed_game(4242);
+            sw.mode = crate::switch::Mode::Stack;
+            sw.sp = 4;
+            sw.stack.w.st_well = 3;
+        }
+        let _ = sw_switch.choose(&v);
+        {
+            let sw = sw_switch
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<crate::switch::Switch>())
+                .expect("pool:switch is a Switch");
+            assert_ne!(
+                sw.info.lock().unwrap().stop_reason,
+                1,
+                "pool:switch must not take the target stop under V3_PLAN=1 (enforce_target=false)"
+            );
+        }
+
+        for (k, val) in saved {
+            v3core::cfg::set(&k, val.as_deref());
+        }
+    }
+
+    #[test]
+    fn pool_switch120_config_and_ignores_vnet() {
+        let _g = crate::cfg_lock();
+        let saved_vnet = v3core::cfg::var("V3_VNET").ok();
+        let dir = std::env::temp_dir().join(format!("v3az_pool120_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("random.az");
+        std::fs::write(&path, crate::chooser::random_weights_bytes(19)).unwrap();
+        v3core::cfg::set("V3_VNET", Some(path.to_str().unwrap()));
+
+        let mut b = make("switch120");
+        let sw = b
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<crate::switch::Switch>())
+            .expect("pool:switch120 is a Switch");
+        assert!(sw.chooser.is_none(), "pool:switch120 must never install a V3_VNET chooser");
+        assert!(!sw.enforce_target);
+        let normal = sw
+            .normal
+            .as_ref()
+            .as_any()
+            .and_then(|a| a.downcast_ref::<v3core::ccsearch::CcStyleBot>())
+            .expect("normal is CcStyleBot");
+        assert_eq!(normal.nodes, 120_000);
+        assert_eq!(sw.stack.nodes, 120_000);
+        assert_eq!(sw.renner.nodes, 120_000);
+        let direct = make_prod_switch_nodes(120);
+        assert!(direct.chooser.is_none());
+        assert_eq!(direct.stack.nodes, 120_000);
+
+        v3core::cfg::set("V3_VNET", saved_vnet.as_deref());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

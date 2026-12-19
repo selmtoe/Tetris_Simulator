@@ -1798,6 +1798,32 @@ class TestAzEval(unittest.TestCase):
         self.assertIsNotNone(ro_none)
         self.assertEqual(ro_none["override_sweep"][0]["transitions"], {})
 
+    def test_opp_tag_strong_is_grouped_into_nonren(self):
+        self.assertEqual(az_eval.OPP_TAG_STRONG, 5)
+        n = 4
+        q = np.asarray(
+            [[[0.30, 0.30, 0.40], [0.70, 0.10, 0.20]]] * n, dtype=np.float64)
+        cw = np.asarray(
+            [[[0.20, 0.40, 0.40], [0.60, 0.20, 0.20]]] * n, dtype=np.float64)
+        t_ms = [10_000, 10_000, 40_000, 40_000]
+        opp_tag = [az_eval.OPP_TAG_SWITCH, az_eval.OPP_TAG_OPENREN,
+                   az_eval.OPP_TAG_STRONG, az_eval.OPP_TAG_PROD]
+        dies = np.zeros((n, 2), dtype=bool)
+        rule = np.zeros((n,), dtype=np.int64)
+        fields = az_eval._fork_stratified_fields(
+            q, cw, t_ms, opp_tag, dies, rule, 3.0, 0.02,
+            ("Normal", "StartStack"), ("N", "SS"))
+        bg = fields["by_opp_group"]
+        self.assertEqual(bg["ren"]["n"], 2)
+        self.assertEqual(bg["nonren"]["n"], 2)
+        self.assertEqual(bg["nonren"]["per_action"]["Normal"]["n"], 2)
+        # A dataset with only pool:strong records still creates by_opp_group, in nonren.
+        fields_strong = az_eval._fork_stratified_fields(
+            q, cw, t_ms, [az_eval.OPP_TAG_STRONG] * n, dies, rule, 3.0, 0.02,
+            ("Normal", "StartStack"), ("N", "SS"))
+        self.assertEqual(fields_strong["by_opp_group"]["nonren"]["n"], n)
+        self.assertEqual(fields_strong["by_opp_group"]["ren"]["n"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

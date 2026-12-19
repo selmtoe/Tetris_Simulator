@@ -19,7 +19,7 @@
 //! games with `FLAG_LABEL_VALID | FLAG_HAS_CAND_WDL` (the main game's exact timeline labels are attached too).
 //! `--agree` evaluates every sampled position in two independent chance passes and prints Pearson r, Spearman rho,
 //! top-1 agreement (overall and margin >= 0.05), leaf-eval fraction and core-seconds/position per kind.
-use bench::switch::{make_switch, Cand, Mode, ModeAt, ModeChooser, Switch};
+use bench::switch::{make_switch, Cand, CandScope, Mode, ModeAt, ModeChooser, Switch};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -148,6 +148,74 @@ struct Args {
     early_start_prob: f32,
     late_normal_min_t: u32,
     rand_stack_sp: bool,
+    /// Weighted multi-opponent distribution (`--opp-weights`); None = legacy `--opp` handling.
+    opp_weights: Option<Vec<(String, u32)>>,
+    /// Optional on-policy / DAgger policy VNet weights (`--policy-vnet`); None = legacy behavior.
+    policy_vnet: Option<PathBuf>,
+    policy_scope: CandScope,
+    policy_lambda: f32,
+    policy_eps: f32,
+    policy_max_dloss: f32,
+    policy_game_prob: f32,
+    policy_rollout: bool,
+}
+
+/// Parse `--opp-weights <spec>`: comma-separated `name=weight` entries, names accepted with or
+/// without `pool:` and normalized to `pool:<name>`; `pc`/`pool:pc` are explicitly forbidden.
+fn parse_opp_weights(spec: &str) -> Result<Vec<(String, u32)>, String> {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in spec.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err("--opp-weights: empty entry".into());
+        }
+        let (name, weight_s) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("--opp-weights: expected name=weight, got {entry:?}"))?;
+        let name = name.trim();
+        let weight_s = weight_s.trim();
+        let lower = name.to_ascii_lowercase();
+        let bare = lower.strip_prefix("pool:").unwrap_or(&lower);
+        if bare == "pc" {
+            return Err(format!(
+                "--opp-weights: opponent {name:?} is forbidden: PC opponents are forbidden in ai-v3 learning (fixed rule: the opponent never PCs)"
+            ));
+        }
+        if !matches!(bare, "switch" | "openren" | "prod" | "atk" | "strong") {
+            return Err(format!(
+                "--opp-weights: unknown opponent {name:?} (allowed: switch, openren, prod, atk, strong)"
+            ));
+        }
+        let pool_name = format!("pool:{bare}");
+        if out.iter().any(|(n, _)| n == &pool_name) {
+            return Err(format!("--opp-weights: duplicate opponent {name:?}"));
+        }
+        let weight: u32 = weight_s
+            .parse()
+            .map_err(|_| format!("--opp-weights: bad integer weight {weight_s:?} for {name:?}"))?;
+        total = total
+            .checked_add(weight as u64)
+            .ok_or_else(|| "--opp-weights: total weight overflow".to_string())?;
+        if total > u32::MAX as u64 {
+            return Err("--opp-weights: total weight must be <= u32::MAX".into());
+        }
+        out.push((pool_name, weight));
+    }
+    if total == 0 {
+        return Err("--opp-weights: total weight must be > 0".into());
+    }
+    Ok(out)
+}
+
+/// Policy (`--policy-vnet`) chooser with the explicit CLI settings; never allows PC mode candidates.
+fn make_policy_chooser(net: &VNet, a: &Args) -> bench::chooser::VNetChooser {
+    let mut ch = bench::chooser::VNetChooser::new(net.clone(), a.policy_lambda, a.policy_eps);
+    ch.scope = a.policy_scope;
+    ch.max_dloss = a.policy_max_dloss;
+    ch.pol_w = 0.0;
+    ch.allow_pc = false;
+    ch
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -205,11 +273,20 @@ fn parse_args() -> Result<Args, String> {
         early_start_prob: 1.0,
         late_normal_min_t: 0,
         rand_stack_sp: false,
+        opp_weights: None,
+        policy_vnet: None,
+        policy_scope: CandScope::Mode,
+        policy_lambda: 10.0,
+        policy_eps: 0.15,
+        policy_max_dloss: 0.0,
+        policy_game_prob: 1.0,
+        policy_rollout: false,
     };
     let num = |v: &str, key: &str| -> Result<u64, String> {
         v.parse::<u64>().map_err(|_| format!("{key}: bad number {v:?}"))
     };
     let mut i = 5usize;
+    let mut opp_explicit = false;
     while i < av.len() {
         let key = av[i].as_str();
         match key {
@@ -243,6 +320,11 @@ fn parse_args() -> Result<Args, String> {
                 i += 1;
                 continue;
             }
+            "--policy-rollout" => {
+                a.policy_rollout = true;
+                i += 1;
+                continue;
+            }
             _ => {}
         }
         if i + 1 >= av.len() {
@@ -251,8 +333,18 @@ fn parse_args() -> Result<Args, String> {
         let v = &av[i + 1];
         match key {
             "--me" => a.me = v.clone(),
-            "--opp" => a.opp = v.clone(),
+            "--opp" => {
+                a.opp = v.clone();
+                opp_explicit = true;
+            }
+            "--opp-weights" => a.opp_weights = Some(parse_opp_weights(v)?),
             "--vnet" => a.vnet = Some(PathBuf::from(v)),
+            "--policy-vnet" => a.policy_vnet = Some(PathBuf::from(v)),
+            "--policy-scope" => a.policy_scope = CandScope::parse(v)?,
+            "--policy-lambda" => a.policy_lambda = v.parse().map_err(|_| format!("--policy-lambda: bad value {v:?}"))?,
+            "--policy-eps" => a.policy_eps = v.parse().map_err(|_| format!("--policy-eps: bad value {v:?}"))?,
+            "--policy-max-dloss" => a.policy_max_dloss = v.parse().map_err(|_| format!("--policy-max-dloss: bad value {v:?}"))?,
+            "--policy-game-prob" => a.policy_game_prob = v.parse().map_err(|_| format!("--policy-game-prob: bad value {v:?}"))?,
             "--k" => a.k = num(v, key)? as u32,
             "--horizon-ms" => a.horizon_ms = num(v, key)? as u32,
             "--rollout-nodes" => a.rollout_nodes = num(v, key)? as usize,
@@ -331,6 +423,30 @@ fn parse_args() -> Result<Args, String> {
         return Err(format!(
             "--early-start-prob ({}) must be finite and in [0.0, 1.0]",
             a.early_start_prob
+        ));
+    }
+    if a.opp_weights.is_some() && opp_explicit && a.opp != "mix" {
+        return Err(format!(
+            "--opp-weights can only be combined with --opp mix (or the default --opp); got --opp {:?}",
+            a.opp
+        ));
+    }
+    if a.policy_rollout && a.policy_vnet.is_none() {
+        return Err("--policy-rollout requires --policy-vnet".into());
+    }
+    if !a.policy_lambda.is_finite() {
+        return Err("--policy-lambda must be finite".into());
+    }
+    if !a.policy_eps.is_finite() {
+        return Err("--policy-eps must be finite".into());
+    }
+    if !a.policy_max_dloss.is_finite() {
+        return Err("--policy-max-dloss must be finite".into());
+    }
+    if !a.policy_game_prob.is_finite() || !(0.0..=1.0).contains(&a.policy_game_prob) {
+        return Err(format!(
+            "--policy-game-prob ({}) must be finite and in [0.0, 1.0]",
+            a.policy_game_prob
         ));
     }
     Ok(a)
@@ -792,6 +908,10 @@ struct ForceCand {
     cand_idx: usize,
     hit: Arc<ForceHit>,
     pc_follow_left: Arc<AtomicU64>,
+    /// On-policy continuation after the forced decision (`--policy-rollout`); None = production rules only.
+    after_dec: Option<bench::chooser::VNetChooser>,
+    /// Suppress the policy chooser on Normal decisions during the rollout (`--rollout-no-new-start`).
+    no_new_start: bool,
 }
 impl ModeChooser for ForceCand {
     fn choose_mode(&mut self, _v: &View, _at: ModeAt, _n: u32, rule: Mode) -> Mode {
@@ -800,11 +920,33 @@ impl ModeChooser for ForceCand {
     fn wants_candidates(&self) -> bool {
         false
     }
-    fn wants_candidates_at(&self, n: u32) -> bool {
-        n == self.dec
-            || (n > self.dec
-                && n <= self.dec.saturating_add(8)
-                && self.pc_follow_left.load(Ordering::Relaxed) > 0)
+    fn candidate_scope(&self) -> CandScope {
+        self.after_dec
+            .as_ref()
+            .map_or(CandScope::All, |c| c.candidate_scope())
+    }
+    fn wants_candidates_in(&self, mode: Mode, n: u32) -> bool {
+        if n == self.dec {
+            true
+        } else if n > self.dec
+            && n <= self.dec.saturating_add(8)
+            && self.pc_follow_left.load(Ordering::Relaxed) > 0
+        {
+            true
+        } else if n > self.dec {
+            match &self.after_dec {
+                Some(ch) => {
+                    if self.no_new_start && mode == Mode::Normal {
+                        false
+                    } else {
+                        ch.wants_candidates_in(mode, n)
+                    }
+                }
+                None => false,
+            }
+        } else {
+            false
+        }
     }
     fn force_candidate(&self, n: u32) -> Option<(Move, CandMode)> {
         if n == self.dec {
@@ -817,11 +959,11 @@ impl ModeChooser for ForceCand {
     }
     fn choose_candidate(
         &mut self,
-        _v: &View,
-        _tools: &Tools,
+        v: &View,
+        tools: &Tools,
         n: u32,
         cands: &[Cand],
-        _rule: usize,
+        rule: usize,
     ) -> Option<usize> {
         if n != self.dec {
             if n > self.dec && self.pc_follow_left.load(Ordering::Relaxed) > 0 {
@@ -835,6 +977,11 @@ impl ModeChooser for ForceCand {
                 }
                 // PC completed / interrupted by garbage or a mode change: production rules take over cleanly.
                 self.pc_follow_left.store(0, Ordering::Relaxed);
+            }
+            if n > self.dec {
+                if let Some(ch) = self.after_dec.as_mut() {
+                    return ch.choose_candidate(v, tools, n, cands, rule);
+                }
             }
             return None;
         }
@@ -881,6 +1028,8 @@ impl ModeChooser for ForceCand {
             cand_idx: self.cand_idx,
             hit: self.hit.clone(),
             pc_follow_left: self.pc_follow_left.clone(),
+            after_dec: self.after_dec.clone(),
+            no_new_start: self.no_new_start,
         })
     }
 }
@@ -1093,6 +1242,7 @@ fn rollout_one(
     base_cfg: &MatchConfig,
     a: &Args,
     net: &Option<Arc<VNet>>,
+    policy_net: &Option<Arc<VNet>>,
     scratch: &mut Scratch,
     stats: &SharedStats,
 ) -> RolloutOutcome {
@@ -1109,6 +1259,11 @@ fn rollout_one(
     } else {
         0
     }));
+    let after_dec = if a.policy_rollout {
+        policy_net.as_ref().map(|pn| make_policy_chooser(pn, a))
+    } else {
+        None
+    };
     {
         let sw = sw_of(&mut bots[sb.side]);
         sw.chooser = Some(Box::new(ForceCand {
@@ -1118,6 +1273,8 @@ fn rollout_one(
             cand_idx: opt.ci,
             hit: hit.clone(),
             pc_follow_left: pc_follow_left.clone(),
+            after_dec,
+            no_new_start: a.rollout_no_new_start,
         }));
         push_normal_skip_window(&mut sw.skip_at, sb.kind, opt.mode, sb.dec, a.normal_skip_n);
     }
@@ -1306,6 +1463,7 @@ fn evaluate_sample(
     base_cfg: &MatchConfig,
     a: &Args,
     net: &Option<Arc<VNet>>,
+    policy_net: &Option<Arc<VNet>>,
     scratch: &mut Scratch,
     stats: &SharedStats,
     rule_opt: Option<CandMode>,
@@ -1350,7 +1508,7 @@ fn evaluate_sample(
         for f in 0..k {
             let cs = chance_seed(pb, sb.seed, sb.dec, f);
             for opt in &sb.opts {
-                let o = rollout_one(pre, sb, opt, cs, base_cfg, a, net, scratch, stats);
+                let o = rollout_one(pre, sb, opt, cs, base_cfg, a, net, policy_net, scratch, stats);
                 pc_follow_total += o.follow_hits;
                 let y = &mut sum_wdl[opt.ci];
                 y[0] += o.wdl[0] as f64;
@@ -1533,6 +1691,8 @@ struct SharedStats {
     forced_miss: AtomicU64,
     pc_positions: AtomicU64,
     pc_follow_hits: AtomicU64,
+    policy_games: AtomicU64,
+    policy_mode_overrides: AtomicU64,
 }
 
 /// Shard file path: `shard{:04}_s{:08x}_g{:06}-{:06}.azd` (existing naming: `first`/`last` are inclusive games).
@@ -1619,7 +1779,22 @@ fn pending_players(st: &MatchState) -> Vec<(usize, u32)> {
     out
 }
 
-fn opp_spec_for(opp: &str, seed: u64) -> String {
+fn opp_spec_for(opp: &str, opp_weights: Option<&[(String, u32)]>, seed: u64) -> String {
+    if let Some(ws) = opp_weights {
+        let total: u32 = ws.iter().map(|(_, w)| *w).sum();
+        debug_assert!(total > 0, "--opp-weights total weight must be > 0");
+        let mut r = Rng::new(seed ^ 0x4d46_4d49_5800_0001).below(total) as u32;
+        for (name, w) in ws {
+            if r < *w {
+                return name.clone();
+            }
+            r -= *w;
+        }
+        return ws
+            .last()
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| DEFAULT_OPP.to_string());
+    }
     if opp != "mix" {
         return opp.to_string();
     }
@@ -1633,10 +1808,33 @@ fn opp_spec_for(opp: &str, seed: u64) -> String {
     .to_string()
 }
 
+/// Exact production rule mode of a decision whose candidate-path `BranchInfo::ov` incremented:
+/// returns the rule mode (the row `rm` with a new override count) mapped to `CandMode`.
+fn ov_rule_mode(before: &[[u32; 7]; 7], after: &[[u32; 7]; 7]) -> Option<CandMode> {
+    for rm in 0..7 {
+        for cm in 0..7 {
+            if after[rm][cm] > before[rm][cm] {
+                return match rm {
+                    0 => Some(CandMode::Normal),
+                    1 => Some(CandMode::StartStack),
+                    2 => Some(CandMode::Stack),
+                    3 => Some(CandMode::Fire),
+                    4 => Some(CandMode::Ren),
+                    5 => Some(CandMode::Abort),
+                    6 => Some(CandMode::Pc),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
 fn run_game(
     g: usize,
     a: &Args,
     net: &Option<Arc<VNet>>,
+    policy_net: &Option<Arc<VNet>>,
     stats: &Arc<SharedStats>,
     poslog: &Arc<Mutex<Vec<PosStat>>>,
     sink: &Arc<Mutex<ShardSink>>,
@@ -1648,10 +1846,24 @@ fn run_game(
         .ok()
         .and_then(|x| x.parse().ok())
         .unwrap_or(20);
+    let use_policy_main = policy_net.is_some()
+        && Rng::new(seed ^ 0xDA66_E200_0000_0001).chance(a.policy_game_prob as f64);
     let (mut sw, _info) = make_switch(&a.me, 600, 99, None, max_h);
     // Production rules for the main game and for all rollouts (V3_VNET is only used for leaf evaluation).
-    sw.chooser = None;
-    let opp_spec = opp_spec_for(&a.opp, seed);
+    // With `--policy-vnet` the main game (with probability `--policy-game-prob`) installs the policy VNetChooser
+    // on our side; otherwise chooser stays None (exact legacy behavior).
+    let main_chooser: Option<Box<dyn ModeChooser>> = if use_policy_main {
+        policy_net
+            .as_ref()
+            .map(|pn| Box::new(make_policy_chooser(pn, a)) as Box<dyn ModeChooser>)
+    } else {
+        None
+    };
+    sw.chooser = main_chooser;
+    if use_policy_main {
+        stats.policy_games.fetch_add(1, Ordering::Relaxed);
+    }
+    let opp_spec = opp_spec_for(&a.opp, a.opp_weights.as_deref(), seed);
     let opp_tag = azdata::opp_tag_from_spec(&opp_spec);
     let opp = bench::make_bot(&opp_spec);
     let mut bots: [Box<dyn Bot>; 2] = if side == 0 {
@@ -1805,13 +2017,34 @@ fn run_game(
                         None
                     };
                     // Exactly one main-game decision step.
+                    let ov_before = sw_of(&mut bots[side]).info.lock().unwrap().ov;
                     step_res = match_run(&mut bots, &cfg, &mut st, Some(t_min.saturating_add(1)));
-                    let (mode_after, stop_reason_after) = {
+                    let (mode_after, stop_reason_after, stack_end_t_after, ov_after) = {
                         let s = sw_of(&mut bots[side]);
-                        (s.mode, s.info.lock().unwrap().stop_reason)
+                        let i = s.info.lock().unwrap();
+                        (s.mode, i.stop_reason, i.stack_end_t, i.ov)
+                    };
+                    let rule_ov = ov_rule_mode(&ov_before, &ov_after);
+                    let rule_mode_after = if mode == Mode::Normal {
+                        rule_ov.unwrap_or(if mode_after == Mode::Stack {
+                            CandMode::StartStack
+                        } else {
+                            CandMode::Normal
+                        })
+                    } else {
+                        rule_ov.unwrap_or(match mode_after {
+                            Mode::Ren => CandMode::Fire,
+                            Mode::Normal | Mode::Done => CandMode::Abort,
+                            Mode::Stack => CandMode::Stack,
+                        })
                     };
                     let fire_stop_reason: u8 =
-                        if mode == Mode::Stack && mode_after == Mode::Ren {
+                        if mode == Mode::Stack
+                            && (mode_after == Mode::Ren || rule_mode_after == CandMode::Fire)
+                            && stack_end_t_after == t_dec
+                        {
+                            stop_reason_after
+                        } else if mode == Mode::Stack && mode_after == Mode::Ren {
                             stop_reason_after
                         } else {
                             0
@@ -1820,12 +2053,8 @@ fn run_game(
                     if let Some(mut pre) = pre_snap {
                         // (kind, observed rule_mode, is_pc_bonus)
                         let mut take: Option<(Kind, CandMode, bool)> = None;
+                        let rule_mode = rule_mode_after;
                         if mode == Mode::Normal {
-                            let rule_mode = if mode_after == Mode::Stack {
-                                CandMode::StartStack
-                            } else {
-                                CandMode::Normal
-                            };
                             if pc_bonus_eligible {
                                 take = Some((Kind::NormalStart, rule_mode, true));
                             } else if rule_mode == CandMode::StartStack
@@ -1843,11 +2072,6 @@ fn run_game(
                                 take = Some((Kind::NormalStart, rule_mode, false));
                             }
                         } else {
-                            let rule_mode = match mode_after {
-                                Mode::Ren => CandMode::Fire,
-                                Mode::Normal | Mode::Done => CandMode::Abort,
-                                Mode::Stack => CandMode::Stack,
-                            };
                             let well = sw_of(&mut pre.0[side]).stack.w.st_well as i32;
                             let hf = v3core::features::plan_floor(
                                 &pre.1.ps[side].board,
@@ -1890,7 +2114,7 @@ fn run_game(
                                 surv_fire,
                             ) {
                                 let mut ev =
-                                    evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats, Some(rule_mode));
+                                    evaluate_sample(&pre, &sb, &cfg, a, net, policy_net, scratch, stats, Some(rule_mode));
                                 ev.stat.rule_mode = rule_mode;
                                 ev.stat.fire_stop_reason = fire_stop_reason;
                                 ev.stat.opp_tag = opp_tag;
@@ -2031,7 +2255,7 @@ fn run_game(
                                 false,
                             ) {
                                 let mut ev =
-                                    evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats, None);
+                                    evaluate_sample(&pre, &sb, &cfg, a, net, policy_net, scratch, stats, None);
                                 ev.stat.opp_tag = opp_tag;
                                 match kind {
                                     Kind::NormalStart => {
@@ -2078,6 +2302,14 @@ fn run_game(
         }
     }
     let r = finished.expect("main game finished");
+    // Telemetry: total mode-changing candidate overrides the policy chooser made on our side.
+    {
+        let ov = sw_of(&mut bots[side]).info.lock().unwrap().ov;
+        let total: u64 = ov.iter().flatten().map(|&x| x as u64).sum();
+        if total > 0 {
+            stats.policy_mode_overrides.fetch_add(total, Ordering::Relaxed);
+        }
+    }
     let tl = st.tl.as_ref().cloned().unwrap_or_default();
     let mut records: Vec<Record> = Vec::new();
     for ev in evals.iter_mut() {
@@ -2142,6 +2374,8 @@ struct RunStats {
     normal_t_median_s: f64,
     stack_sp_median: f64,
     stack_sp_max: u32,
+    policy_games: u64,
+    policy_mode_overrides: u64,
     shard_files: Vec<PathBuf>,
 }
 
@@ -2173,6 +2407,13 @@ fn run_full(a: &Args) -> Result<(RunStats, Vec<PosStat>), String> {
         Some(p) => Some(Arc::new(
             VNet::load(p.to_str().ok_or_else(|| format!("bad --vnet path {:?}", p))?)
                 .map_err(|e| format!("load vnet {}: {e}", p.display()))?,
+        )),
+        None => None,
+    };
+    let policy_net: Option<Arc<VNet>> = match &a.policy_vnet {
+        Some(p) => Some(Arc::new(
+            VNet::load(p.to_str().ok_or_else(|| format!("bad --policy-vnet path {:?}", p))?)
+                .map_err(|e| format!("load policy vnet {}: {e}", p.display()))?,
         )),
         None => None,
     };
@@ -2209,9 +2450,10 @@ fn run_full(a: &Args) -> Result<(RunStats, Vec<PosStat>), String> {
     let wall0 = std::time::Instant::now();
     let mut hs = Vec::new();
     for _ in 0..a.threads {
-        let (a, net, stats, poslog, sink, next, skipped) = (
+        let (a, net, policy_net, stats, poslog, sink, next, skipped) = (
             a.clone(),
             net.clone(),
+            policy_net.clone(),
             stats.clone(),
             poslog.clone(),
             sink.clone(),
@@ -2232,7 +2474,7 @@ fn run_full(a: &Args) -> Result<(RunStats, Vec<PosStat>), String> {
                 {
                     continue;
                 }
-                run_game(g, &a, &net, &stats, &poslog, &sink, &mut scratch)?;
+                run_game(g, &a, &net, &policy_net, &stats, &poslog, &sink, &mut scratch)?;
             }
             Ok(())
         }));
@@ -2297,8 +2539,18 @@ fn run_full(a: &Args) -> Result<(RunStats, Vec<PosStat>), String> {
     } else {
         0.0
     };
+    let policy_stats = if policy_net.is_some() {
+        format!(
+            " policy_games={} policy_rollout={} policy_mode_overrides={}",
+            stats.policy_games.load(Ordering::Relaxed),
+            if a.policy_rollout { 1 } else { 0 },
+            stats.policy_mode_overrides.load(Ordering::Relaxed)
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "modefork score={} games={} positions={} records={} leaf_eval={}/{} ({:.1}%) wall_s={:.3} core_s_per_pos={:.4} core_s_per_pos_pass={:.4} forced_exact={} forced_fallback={} forced_miss={} pc_positions={} pc_follow_hits={} shards_skipped={} skipped_games={} normal_t_median_s={:.2} stack_sp_median={:.2} stack_sp_max={}",
+        "modefork score={} games={} positions={} records={} leaf_eval={}/{} ({:.1}%) wall_s={:.3} core_s_per_pos={:.4} core_s_per_pos_pass={:.4} forced_exact={} forced_fallback={} forced_miss={} pc_positions={} pc_follow_hits={} shards_skipped={} skipped_games={} normal_t_median_s={:.2} stack_sp_median={:.2} stack_sp_max={}{}",
         a.score.name(),
         a.games,
         positions,
@@ -2319,6 +2571,7 @@ fn run_full(a: &Args) -> Result<(RunStats, Vec<PosStat>), String> {
         normal_t_median_s,
         stack_sp_median,
         stack_sp_max,
+        policy_stats,
     );
     print_near_stats(&log);
     print_emp_stats(&log, a.lambda);
@@ -2347,6 +2600,8 @@ fn run_full(a: &Args) -> Result<(RunStats, Vec<PosStat>), String> {
         normal_t_median_s,
         stack_sp_median,
         stack_sp_max,
+        policy_games: stats.policy_games.load(Ordering::Relaxed),
+        policy_mode_overrides: stats.policy_mode_overrides.load(Ordering::Relaxed),
         shard_files: files,
     };
     Ok((rs, log))
@@ -2778,16 +3033,18 @@ fn print_clock_stats(log: &[PosStat]) {
     }
 }
 
-/// `OPP_COUNTS` + per-opponent-group (`ren` = switch|openren, `nonren` = prod|atk) `OPP_EMP_STATS` /
+/// `OPP_COUNTS` + per-opponent-group (`ren` = switch|openren, `nonren` = prod|atk|strong) `OPP_EMP_STATS` /
 /// `OPP_PAIR_STATS` lines, reusing the exact `emp_stats_lines` / `pair_stats_lines` logic on each group.
 fn opp_stats_lines(log: &[PosStat], lambda: f32) -> Vec<String> {
-    let (mut n_switch, mut n_prod, mut n_atk, mut n_openren, mut n_unknown) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut n_switch, mut n_prod, mut n_atk, mut n_openren, mut n_strong, mut n_unknown) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     for p in log {
         match p.opp_tag {
             azdata::OPP_TAG_SWITCH => n_switch += 1,
             azdata::OPP_TAG_PROD => n_prod += 1,
             azdata::OPP_TAG_ATK => n_atk += 1,
             azdata::OPP_TAG_OPENREN => n_openren += 1,
+            azdata::OPP_TAG_STRONG => n_strong += 1,
             _ => n_unknown += 1,
         }
     }
@@ -2800,9 +3057,9 @@ fn opp_stats_lines(log: &[PosStat], lambda: f32) -> Vec<String> {
         }
     };
     let ren = n_switch + n_openren;
-    let nonren = n_prod + n_atk;
+    let nonren = n_prod + n_atk + n_strong;
     let mut out = vec![format!(
-        "OPP_COUNTS switch={n_switch} prod={n_prod} atk={n_atk} openren={n_openren} unknown={n_unknown} ren_pct={:.1} nonren_pct={:.1}",
+        "OPP_COUNTS switch={n_switch} prod={n_prod} atk={n_atk} openren={n_openren} strong={n_strong} unknown={n_unknown} ren_pct={:.1} nonren_pct={:.1}",
         pct(ren),
         pct(nonren)
     )];
@@ -2811,7 +3068,7 @@ fn opp_stats_lines(log: &[PosStat], lambda: f32) -> Vec<String> {
             tag == azdata::OPP_TAG_SWITCH || tag == azdata::OPP_TAG_OPENREN
         }),
         ("nonren", |tag| {
-            tag == azdata::OPP_TAG_PROD || tag == azdata::OPP_TAG_ATK
+            tag == azdata::OPP_TAG_PROD || tag == azdata::OPP_TAG_ATK || tag == azdata::OPP_TAG_STRONG
         }),
     ];
     for (group, pred) in groups {
@@ -3509,6 +3766,8 @@ mod tests {
                 cand_idx: 0,
                 hit: hit.clone(),
                 pc_follow_left: follow_left.clone(),
+                after_dec: None,
+                no_new_start: false,
             }));
         }
         // Step decision by decision until the board empties (before the third piece is planned).
@@ -3590,6 +3849,14 @@ mod tests {
             early_start_prob: 1.0,
             late_normal_min_t: 0,
             rand_stack_sp: false,
+            opp_weights: None,
+            policy_vnet: None,
+            policy_scope: CandScope::Mode,
+            policy_lambda: 10.0,
+            policy_eps: 0.15,
+            policy_max_dloss: 0.0,
+            policy_game_prob: 1.0,
+            policy_rollout: false,
         };
         let r1 = run(&mk(root.clone(), false)).expect("first shard run");
         assert_eq!(r1.shards_skipped, 0);
@@ -3706,6 +3973,14 @@ mod tests {
             early_start_prob: 1.0,
             late_normal_min_t: 0,
             rand_stack_sp: false,
+            opp_weights: None,
+            policy_vnet: None,
+            policy_scope: CandScope::Mode,
+            policy_lambda: 10.0,
+            policy_eps: 0.15,
+            policy_max_dloss: 0.0,
+            policy_game_prob: 1.0,
+            policy_rollout: false,
         };
         let ra = run(&mk(dir_a.clone())).expect("smoke run a");
         assert!(ra.positions > 0, "no positions sampled");
@@ -3843,6 +4118,14 @@ mod tests {
             early_start_prob: 1.0,
             late_normal_min_t: 0,
             rand_stack_sp: false,
+            opp_weights: None,
+            policy_vnet: None,
+            policy_scope: CandScope::Mode,
+            policy_lambda: 10.0,
+            policy_eps: 0.15,
+            policy_max_dloss: 0.0,
+            policy_game_prob: 1.0,
+            policy_rollout: false,
         }
     }
 
@@ -5080,7 +5363,7 @@ mod tests {
         // Every PosStat carries a non-zero opponent tag matching the per-seed mix spec.
         for p in &log {
             let seed = args.seed0 + p.game as u64;
-            let spec = opp_spec_for(&args.opp, seed);
+            let spec = opp_spec_for(&args.opp, args.opp_weights.as_deref(), seed);
             assert_eq!(p.opp_tag, azdata::opp_tag_from_spec(&spec), "game {}", p.game);
             assert_ne!(p.opp_tag & 0b111, 0, "game {} tag is zero", p.game);
         }
@@ -5096,7 +5379,7 @@ mod tests {
             let game_id = u32::from_le_bytes(b[off + 20..off + 24].try_into().unwrap()) as usize;
             let tag = (flags & azdata::FLAG_OPP_MASK) >> azdata::FLAG_OPP_SHIFT;
             assert_ne!(tag, 0, "record game {game_id} has no opponent tag (flags {flags:#x})");
-            let spec = opp_spec_for(&args.opp, args.seed0 + game_id as u64);
+            let spec = opp_spec_for(&args.opp, args.opp_weights.as_deref(), args.seed0 + game_id as u64);
             assert_eq!(tag, azdata::opp_tag_from_spec(&spec), "record game {game_id}");
             off += 28 + 4 * N_AUX + 4 * STATE + 4 * n_cands * CAND + 4 * n_cands;
             if flags & FLAG_HAS_CAND_WDL != 0 {
@@ -5169,7 +5452,7 @@ mod tests {
         let ol = opp_stats_lines(&log, args.lambda);
         assert!(ol[0].starts_with("OPP_COUNTS switch="));
         let oc = parse_kv(&ol[0]);
-        for key in ["switch", "prod", "atk", "openren", "unknown", "ren_pct", "nonren_pct"] {
+        for key in ["switch", "prod", "atk", "openren", "strong", "unknown", "ren_pct", "nonren_pct"] {
             assert!(oc.contains_key(key), "OPP_COUNTS missing {key}: {}", ol[0]);
         }
         assert_eq!(
@@ -5177,6 +5460,7 @@ mod tests {
                 + oc["prod"].parse::<usize>().unwrap()
                 + oc["atk"].parse::<usize>().unwrap()
                 + oc["openren"].parse::<usize>().unwrap()
+                + oc["strong"].parse::<usize>().unwrap()
                 + oc["unknown"].parse::<usize>().unwrap(),
             log.len()
         );
@@ -5187,14 +5471,20 @@ mod tests {
             .count();
         let nonren_n = log
             .iter()
-            .filter(|p| p.opp_tag == azdata::OPP_TAG_PROD || p.opp_tag == azdata::OPP_TAG_ATK)
+            .filter(|p| {
+                p.opp_tag == azdata::OPP_TAG_PROD
+                    || p.opp_tag == azdata::OPP_TAG_ATK
+                    || p.opp_tag == azdata::OPP_TAG_STRONG
+            })
             .count();
         assert_eq!(
             oc["switch"].parse::<usize>().unwrap() + oc["openren"].parse::<usize>().unwrap(),
             ren_n
         );
         assert_eq!(
-            oc["prod"].parse::<usize>().unwrap() + oc["atk"].parse::<usize>().unwrap(),
+            oc["prod"].parse::<usize>().unwrap()
+                + oc["atk"].parse::<usize>().unwrap()
+                + oc["strong"].parse::<usize>().unwrap(),
             nonren_n
         );
         for (group, count) in [("ren", ren_n), ("nonren", nonren_n)] {
@@ -5217,6 +5507,216 @@ mod tests {
             } else {
                 assert!(emp.is_empty() && pair.is_empty(), "empty group {group} must not print stats");
             }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        restore_cfg(&saved);
+    }
+
+    #[test]
+    fn opp_weights_parse_distribution_and_reject_pc() {
+        let w = parse_opp_weights("switch=20,openren=15,prod=35,atk=30").expect("parse weights");
+        assert_eq!(
+            w,
+            vec![
+                ("pool:switch".to_string(), 20),
+                ("pool:openren".to_string(), 15),
+                ("pool:prod".to_string(), 35),
+                ("pool:atk".to_string(), 30),
+            ]
+        );
+        let ws = parse_opp_weights(" strong = 50 , switch = 50 ").expect("parse strong/switch");
+        assert_eq!(
+            ws,
+            vec![
+                ("pool:strong".to_string(), 50),
+                ("pool:switch".to_string(), 50),
+            ]
+        );
+        let ws_no_prefix = parse_opp_weights("strong=50,switch=50").expect("parse no prefix");
+        assert_eq!(ws_no_prefix, ws);
+        // Zero-weight entries are ignored while the total stays positive.
+        let wz = parse_opp_weights("switch=0,strong=70,atk=30").expect("zero-weight entry");
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for seed in 0..2000u64 {
+            let spec = opp_spec_for("mix", Some(&wz), 5000 + seed);
+            *seen.entry(spec).or_default() += 1;
+        }
+        assert!(!seen.contains_key("pool:switch"), "zero-weight entry was selected: {seen:?}");
+        assert_eq!(seen.len(), 2);
+        assert!(seen["pool:strong"] > 1000);
+        // Distribution over seeds matches 20/15/35/30 weights (deterministic).
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let n = 20_000usize;
+        for seed in 0..n as u64 {
+            let spec = opp_spec_for("mix", Some(&w), 1000 + seed);
+            *counts.entry(spec).or_default() += 1;
+        }
+        assert_eq!(counts.len(), 4, "expected 4 opponents: {counts:?}");
+        for (name, weight) in [
+            ("pool:switch", 20usize),
+            ("pool:openren", 15),
+            ("pool:prod", 35),
+            ("pool:atk", 30),
+        ] {
+            let expected = n * weight / 100;
+            let got = *counts.get(name).unwrap_or(&0);
+            assert!(
+                (got as i64 - expected as i64).abs() < 350,
+                "{name} count {got} far from expected {expected}: {counts:?}"
+            );
+        }
+        // PC opponents are explicitly rejected, with or without the pool: prefix.
+        for spec in ["pc=10,switch=90", "pool:pc=10", "PC=10,switch=90", "switch=90,pool:pc=10"] {
+            let err = parse_opp_weights(spec).expect_err(spec);
+            assert!(
+                err.contains("PC opponents are forbidden"),
+                "pc rejection message missing for {spec}: {err}"
+            );
+        }
+        // Unknown names, non-integer weights, zero total, duplicates and malformed entries are rejected.
+        for bad in [
+            "foo=10",
+            "pool:foo=10",
+            "switch=1.5",
+            "switch=-1",
+            "switch=0,atk=0",
+            "switch=10,pool:switch=5",
+            "switch=10,switch=10",
+            "switch=10,",
+            "switch",
+        ] {
+            assert!(parse_opp_weights(bad).is_err(), "spec {bad:?} should be rejected");
+        }
+        // Legacy path is untouched when opp_weights is None.
+        assert_eq!(opp_spec_for("pool:atk", None, 123), "pool:atk");
+        let mut legacy: HashMap<String, usize> = HashMap::new();
+        for seed in 0..2000u64 {
+            let spec = opp_spec_for("mix", None, 5000 + seed);
+            *legacy.entry(spec).or_default() += 1;
+        }
+        assert_eq!(
+            legacy.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+            ["pool:switch", "pool:openren", "pool:prod", "pool:atk"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
+    }
+
+    #[test]
+    fn ov_rule_mode_maps_every_rule_row() {
+        let before = [[0u32; 7]; 7];
+        assert_eq!(ov_rule_mode(&before, &before), None);
+        let expected = [
+            CandMode::Normal,
+            CandMode::StartStack,
+            CandMode::Stack,
+            CandMode::Fire,
+            CandMode::Ren,
+            CandMode::Abort,
+            CandMode::Pc,
+        ];
+        for (rm, want) in expected.iter().enumerate() {
+            let mut after = before;
+            after[rm][(rm + 1) % 7] = 1;
+            assert_eq!(ov_rule_mode(&before, &after), Some(*want), "rule row {rm}");
+        }
+        // Only an increment counts (unchanged larger counts are not an override at this decision).
+        let mut prev = before;
+        prev[2][3] = 5;
+        assert_eq!(ov_rule_mode(&prev, &prev), None);
+        // A rule Fire -> Stack override (VNetChooser picks Stack over rule Fire): row 3, column 2.
+        let mut after = before;
+        after[3][2] = 1;
+        assert_eq!(ov_rule_mode(&before, &after), Some(CandMode::Fire));
+    }
+
+    #[test]
+    fn policy_vnet_rollout_boundary_sample_smoke() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/modefork_tests")
+            .join(format!("policy_boundary_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let vnet_path = root.join("random_policy_19.az");
+        std::fs::write(&vnet_path, bench::chooser::random_weights_bytes(19)).unwrap();
+        v3core::cfg::set("V3_TIMECAP", Some("60000"));
+        v3core::cfg::set("V3_TRIG", Some("3"));
+        let out_dir = root.join("out");
+        let mut args = near_test_args(out_dir.clone(), None);
+        args.games = 4;
+        args.threads = 1;
+        args.seed0 = 11;
+        args.k = 1;
+        args.horizon_ms = 8000;
+        args.rollout_nodes = 1000;
+        args.max_per_game = 2;
+        args.normal_t_min = 0;
+        args.normal_t_max = 60000;
+        args.score = ScoreMode::Emp;
+        args.agree = false;
+        args.boundary_sample = true;
+        args.start_rule_limit = 1;
+        args.fire_rule_limit = 1;
+        args.stack_min_sp = 2;
+        args.rollout_no_new_start = false;
+        args.opp_pred_stride = 1;
+        args.rollout_pred_stride = 1;
+        args.rollout_surv_min_h = 0;
+        args.policy_vnet = Some(vnet_path);
+        args.policy_scope = CandScope::Mode;
+        args.policy_lambda = 10.0;
+        args.policy_eps = -1000.0;
+        args.policy_max_dloss = 0.0;
+        args.policy_game_prob = 1.0;
+        args.policy_rollout = true;
+        let (r, log) = run_full(&args).expect("policy boundary sample run");
+        assert!(r.positions > 0, "no boundary positions sampled");
+        assert_eq!(r.positions, r.records as u64);
+        assert_eq!(r.forced_fallback, 0, "policy run had forced fallbacks");
+        assert_eq!(r.forced_miss, 0, "policy run had forced misses");
+        assert_eq!(r.policy_games, 4, "policy main game must be installed on all 4 games");
+        assert!(
+            r.policy_mode_overrides > 0,
+            "VNetChooser (eps=-1000) should have overridden some production rule modes"
+        );
+        // Every sampled rule_mode is a production rule mode (not a mode chosen by the policy net).
+        let mut n_override_rule_modes = 0usize;
+        for p in &log {
+            match p.kind {
+                Kind::NormalStart => {
+                    assert!(
+                        matches!(p.rule_mode, CandMode::Normal | CandMode::StartStack),
+                        "NormalStart rule_mode must be Normal/StartStack, got {:?}",
+                        p.rule_mode
+                    );
+                    n_override_rule_modes += 1;
+                }
+                Kind::StackStep => {
+                    assert!(
+                        matches!(p.rule_mode, CandMode::Stack | CandMode::Fire | CandMode::Abort),
+                        "StackStep rule_mode must be Stack/Fire/Abort, got {:?}",
+                        p.rule_mode
+                    );
+                    n_override_rule_modes += 1;
+                }
+            }
+            assert_eq!(p.opt_names.len(), p.opt_emp.len());
+        }
+        assert!(n_override_rule_modes > 0);
+        // Valid `.azd` records were emitted: header + at least one well-formed record.
+        let files = shard_files(&out_dir);
+        assert_eq!(files.len(), 1, "expected one shard, got {files:?}");
+        for f in &files {
+            let (fmt, enc, st, ca, naux, _, nrec) = read_azd(f);
+            assert_eq!(fmt, azdata::FORMAT_VERSION);
+            assert_eq!(enc, v3core::encode::ENCODE_VERSION);
+            assert_eq!(st as usize, STATE);
+            assert_eq!(ca as usize, CAND);
+            assert_eq!(naux as usize, N_AUX);
+            assert!(nrec > 0, "empty shard {}", f.display());
         }
         let _ = std::fs::remove_dir_all(&root);
         restore_cfg(&saved);

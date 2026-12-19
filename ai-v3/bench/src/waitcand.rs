@@ -341,6 +341,7 @@ mod tests {
 
     #[test]
     fn deadline_kinds() {
+        let _g = crate::cfg_lock();
         let mut me = PlayerState::new(1, 5);
         let mut op = PlayerState::new(2, 5);
         me.incoming = vec![Incoming { lines: 2, confirm_at: 1500 }, Incoming { lines: 1, confirm_at: 900 }, Incoming { lines: 1, confirm_at: 2500 },

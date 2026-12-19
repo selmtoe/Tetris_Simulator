@@ -784,7 +784,9 @@ pub mod switch {
     pub struct BgStackSeed { pub root: v3core::ccsearch::SB, pub w: v3core::cceval::StdW, pub plan: StackPlan, pub well: i32, pub seed: u64 }
 
     pub struct Switch {
-        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32, pub max_pieces: u32, pub max_h: i32, pub max_h0: i32,
+        pub normal: Box<dyn Bot>, pub stack: CcStyleBot, pub renner: CcStyleBot, pub ren_started: bool, pub ren_wait: u32, pub restarts: u32, pub e_max: f32, pub last_end: u32, pub force_stop: Option<u32>, pub at: Option<u32>, pub target: i32,
+        /// enforce the fuel-row `target` stop even under `V3_PLAN=1` (used only by `pool:openren`; default false)
+        pub enforce_target: bool, pub max_pieces: u32, pub max_h: i32, pub max_h0: i32,
         pub mode: Mode, pub n: u32, pub info: Arc<Mutex<BranchInfo>>, pub gseed: u64, pub rmax: i32, pub fuel0: i32, pub sp: u32, pub force: Vec<u32>,
         /// abort the stack (hand the game to the normal bot) at these decisions; V3_PRED_THR override for this game
         pub abort_at: Vec<u32>, pub pred_thr: Option<f32>,
@@ -859,7 +861,7 @@ pub mod switch {
     impl Switch {
         pub fn fork(&self) -> Switch {
             Switch { normal: self.normal.box_clone(), stack: self.stack.clone(), renner: self.renner.clone(), ren_started: self.ren_started, ren_wait: self.ren_wait,
-                     restarts: self.restarts, e_max: self.e_max, last_end: self.last_end, force_stop: self.force_stop, at: self.at, target: self.target,
+                     restarts: self.restarts, e_max: self.e_max, last_end: self.last_end, force_stop: self.force_stop, at: self.at, target: self.target, enforce_target: self.enforce_target,
                      max_pieces: self.max_pieces, max_h: self.max_h, max_h0: self.max_h0, mode: self.mode, n: self.n, info: Arc::new(Mutex::new(self.info.lock().unwrap().clone())),
                      gseed: self.gseed, rmax: self.rmax, fuel0: self.fuel0, sp: self.sp, force: self.force.clone(), abort_at: self.abort_at.clone(), pred_thr: self.pred_thr, skip_at: self.skip_at.clone(),
                      // background pre-searches are per-instance work in progress, never shared
@@ -2137,6 +2139,7 @@ pub mod switch {
             let me = v.me;
             let well = self.stack.w.st_well as i32;
             let p = plan_floor(&me.board, 4, Some(well));
+            if self.enforce_target && p.hf >= self.target { return None; }
             if let Some(dk) = v3core::cfg::var("V3_DEADMAX").ok().and_then(|x| x.parse::<i32>().ok()) {
                 let dead = me.board.height_max() as i32 - p.ftop;
                 if dead > dk { return None; }
@@ -2674,7 +2677,11 @@ pub mod switch {
                             else if p.g + (me.total_incoming() + me.pending) as i32 >= floor_max { 5 }
                             else if self.force_stop == Some(self.info.lock().unwrap().stack_pieces) { 7 } else { 0 };
                         let plan_on = v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1");
-                        reason = if plan_on { if reason == 3 || reason == 12 { reason } else { 0 } } else { reason };
+                        reason = if plan_on {
+                            if reason == 3 || reason == 12 || (self.enforce_target && reason == 1) { reason } else { 0 }
+                        } else {
+                            reason
+                        };
                         let mut stack_tree: Option<CcSearch> = None;
                         let mut stack_plan_opt: Option<StackPlan> = None;
                         let mut chosen: Option<Move> = None;
@@ -3282,7 +3289,11 @@ pub mod switch {
                     else if self.force_stop == Some(i.stack_pieces) { 7 } else { 0 };
                 // V3_PLAN=1: the stacker's own search decides when to fire (only the piece cap stays)
                 let plan_on = v3core::cfg::var("V3_PLAN").map_or(false, |x| x == "1");
-                let reason = if plan_on { if reason == 3 || reason == 12 { reason } else { 0 } } else { reason };
+                let reason = if plan_on {
+                    if reason == 3 || reason == 12 || (self.enforce_target && reason == 1) { reason } else { 0 }
+                } else {
+                    reason
+                };
                 if reason != 0 {
                     if let Some((b1, b2, bal)) = i.flat_save.take() { self.stack.w.bumpiness = b1; self.stack.w.bumpiness_sq = b2; self.stack.w.st_balance = bal; self.stack.keep = None; }
                     i.fuel_reached = p.hf; self.fuel0 = p.hf; self.rmax = 0; i.stack_end_t = v.now; i.stop_reason = reason;
@@ -3504,7 +3515,7 @@ pub mod switch {
             Ok(p) if !p.trim().is_empty() => Some(Box::new(crate::chooser::VNetChooser::from_env())),
             _ => None,
         };
-        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, max_pieces: 60, max_h, max_h0: max_h,
+        (Switch { normal: Box::new(base), stack: st, renner: rn, ren_started: false, ren_wait: 0, restarts: 0, e_max: 0.0, last_end: 0, force_stop: None, at, target, enforce_target: false, max_pieces: 60, max_h, max_h0: max_h,
                   mode: Mode::Normal, n: 0, gseed: 0, rmax: 0, fuel0: 0, sp: 0, force: Vec::new(), abort_at: Vec::new(), pred_thr: None, skip_at: Vec::new(), info: info.clone(),
                   bg_next: None, bg_stack: None, last_stack_seed_plan: None, cx_on, cx_terms, oatt: Vec::new(), otl: None, surv_left: -1, surv_off: false, quiet: false, chooser, wake_allow: None, wake_ctx: None, picked_wait: None }, info)
     }

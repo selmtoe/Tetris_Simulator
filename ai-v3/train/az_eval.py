@@ -68,7 +68,7 @@ FLAG_OPP_SIDE = 256
 # Opponent identity tag stored in Record.flags bits 12..14 (0 = unknown/legacy).
 FLAG_OPP_SHIFT = 12
 FLAG_OPP_MASK = 0b111 << FLAG_OPP_SHIFT
-OPP_TAG_SWITCH, OPP_TAG_PROD, OPP_TAG_ATK, OPP_TAG_OPENREN = 1, 2, 3, 4
+OPP_TAG_SWITCH, OPP_TAG_PROD, OPP_TAG_ATK, OPP_TAG_OPENREN, OPP_TAG_STRONG = 1, 2, 3, 4, 5
 
 MODE_NAMES = {0: "Normal", 1: "Stack", 2: "Ren"}
 MODE_ORDER = [0, 1, 2]
@@ -1182,7 +1182,7 @@ def _fork_stratified_fields(q, cw, t_ms, opp_tag, dies_arr, rule_arr, lam, max_d
         by_group = {}
         for key, mask in (
             ("ren", (opp == OPP_TAG_SWITCH) | (opp == OPP_TAG_OPENREN)),
-            ("nonren", (opp == OPP_TAG_PROD) | (opp == OPP_TAG_ATK)),
+            ("nonren", (opp == OPP_TAG_PROD) | (opp == OPP_TAG_ATK) | (opp == OPP_TAG_STRONG)),
         ):
             by_group[key] = _fork_subgroup_entry(
                 q, cw, mask, dies_arr, rule_arr, lam, max_dloss, action_names, opt_names)
