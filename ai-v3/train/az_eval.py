@@ -65,6 +65,10 @@ FLAG_CENSORED_20S = 32
 FLAG_CENSORED_30S = 64
 FLAG_HAS_CAND_WDL = 128
 FLAG_OPP_SIDE = 256
+# Opponent identity tag stored in Record.flags bits 12..14 (0 = unknown/legacy).
+FLAG_OPP_SHIFT = 12
+FLAG_OPP_MASK = 0b111 << FLAG_OPP_SHIFT
+OPP_TAG_SWITCH, OPP_TAG_PROD, OPP_TAG_ATK, OPP_TAG_OPENREN = 1, 2, 3, 4
 
 MODE_NAMES = {0: "Normal", 1: "Stack", 2: "Ren"}
 MODE_ORDER = [0, 1, 2]
@@ -1005,12 +1009,14 @@ FORK_LIFT_EPS_GRID = [-0.20, -0.10, -0.05, 0.0, 0.05, 0.10, 0.20]
 RULE_OVERRIDE_EPS_GRID = [0.0, 0.02, 0.05, 0.10, 0.15, 0.20, 0.30]
 
 
-def _simulate_rule_override(q, cw, dies, rule_idx, lam, max_dloss, eps_grid):
+def _simulate_rule_override(q, cw, dies, rule_idx, lam, max_dloss, eps_grid, opt_names=None):
     """Simulate VNetChooser::pick over K options using the observed production rule candidate.
 
     q: [N, K, 3] Q probabilities, cw: [N, K, 3] empirical cand_wdl, dies: [N, K] bool,
     rule_idx: [N] option index of Record.chosen (-1 = not one of the K options).
     Positions without a valid rule index are dropped; None is returned when none remain.
+    When `opt_names` is given (e.g. ("N", "SS") or ("St", "Fi", "Ab")), each sweep row also
+    carries `transitions`: per (r != b) count of taken overrides from option r to option b.
     """
     q = np.asarray(q, dtype=np.float64)
     cw = np.asarray(cw, dtype=np.float64)
@@ -1080,6 +1086,17 @@ def _simulate_rule_override(q, cw, dies, rule_idx, lam, max_dloss, eps_grid):
         n_over = int(np.sum(take_best))
         mean_s = float(chosen_s.mean())
         mean_die = float(chosen_die.mean())
+        transitions = {}
+        if opt_names is not None:
+            names = list(opt_names)
+            r_taken = rule[take_best]
+            b_taken = best[take_best]
+            for r in range(len(names)):
+                for b in range(len(names)):
+                    if r == b:
+                        continue
+                    cnt = int(np.sum((r_taken == r) & (b_taken == b)))
+                    transitions[f"{names[r]}->{names[b]}"] = cnt
         sweep.append(dict(
             eps=float(eps),
             override_rate=float(n_over / n),
@@ -1089,6 +1106,7 @@ def _simulate_rule_override(q, cw, dies, rule_idx, lam, max_dloss, eps_grid):
             emp_kill_rate=float(chosen_kill.mean()),
             emp_die_rate=mean_die,
             delta_die_rate=float(mean_die - rule_mean_die),
+            transitions=transitions,
         ))
     return dict(rule_policy=rule_policy, override_sweep=sweep)
 
@@ -1113,6 +1131,75 @@ def _quantile_calibration(d_pred, d_emp, n_bins):
             mean_actual=float(d_emp[idx].mean()),
         ))
     return rows
+
+
+def _empty_fork_subgroup(action_names):
+    return dict(
+        n=0,
+        per_action={name: _action_wdl_stats([], []) for name in action_names},
+    )
+
+
+def _fork_subgroup_entry(q, cw, sel, dies_arr, rule_arr, lam, max_dloss,
+                         action_names, opt_names):
+    """One stratified fork_lift slice: n, per_action, and rule_override when n > 0."""
+    sel = np.asarray(sel, dtype=bool).reshape(-1)
+    n = int(np.sum(sel))
+    entry = dict(
+        n=n,
+        per_action={
+            name: _action_wdl_stats(q[sel, j], cw[sel, j])
+            for j, name in enumerate(action_names)
+        },
+    )
+    if n > 0 and dies_arr is not None and rule_arr is not None:
+        if len(dies_arr) == len(q) and len(rule_arr) == len(q):
+            ro = _simulate_rule_override(
+                q[sel], cw[sel], np.asarray(dies_arr)[sel],
+                np.asarray(rule_arr, dtype=np.int64)[sel],
+                lam, max_dloss, RULE_OVERRIDE_EPS_GRID, opt_names=opt_names)
+            if ro is not None:
+                entry["rule_override"] = ro
+    return entry
+
+
+def _fork_stratified_fields(q, cw, t_ms, opp_tag, dies_arr, rule_arr, lam, max_dloss,
+                            action_names, opt_names):
+    """by_clock (0-30s / 30s+) and, when any opp_tag != 0, by_opp_group (ren / nonren)."""
+    n = int(len(q))
+    t = np.asarray(t_ms, dtype=np.int64).reshape(-1)
+    if t.size != n:
+        t = np.zeros(n, dtype=np.int64)
+    by_clock = {}
+    for key, mask in (("0-30s", t < 30000), ("30s+", t >= 30000)):
+        by_clock[key] = _fork_subgroup_entry(
+            q, cw, mask, dies_arr, rule_arr, lam, max_dloss, action_names, opt_names)
+    out = {"by_clock": by_clock}
+    opp = np.asarray(opp_tag, dtype=np.int64).reshape(-1)
+    if opp.size != n:
+        opp = np.zeros(n, dtype=np.int64)
+    if bool(np.any(opp != 0)):
+        by_group = {}
+        for key, mask in (
+            ("ren", (opp == OPP_TAG_SWITCH) | (opp == OPP_TAG_OPENREN)),
+            ("nonren", (opp == OPP_TAG_PROD) | (opp == OPP_TAG_ATK)),
+        ):
+            by_group[key] = _fork_subgroup_entry(
+                q, cw, mask, dies_arr, rule_arr, lam, max_dloss, action_names, opt_names)
+        out["by_opp_group"] = by_group
+    return out
+
+
+def _fork_optional_dies_rule(acc, n, dies_key, rule_key):
+    dies = acc.get(dies_key)
+    rule = acc.get(rule_key)
+    dies_arr = None
+    rule_arr = None
+    if dies is not None and len(dies) == n and n > 0:
+        dies_arr = np.stack(dies, axis=0)
+    if rule is not None and len(rule) == n:
+        rule_arr = np.asarray(rule, dtype=np.int64).reshape(-1)
+    return dies_arr, rule_arr
 
 
 def build_fork_lift(acc, lambda_val, max_dloss=0.02):
@@ -1208,9 +1295,15 @@ def build_fork_lift(acc, lambda_val, max_dloss=0.02):
             ro = _simulate_rule_override(
                 q, cw, np.stack(normal_dies, axis=0),
                 np.asarray(normal_rule, dtype=np.int64),
-                lam, max_dloss, RULE_OVERRIDE_EPS_GRID)
+                lam, max_dloss, RULE_OVERRIDE_EPS_GRID, opt_names=("N", "SS"))
             if ro is not None:
                 normal["rule_override"] = ro
+        n_dies_arr, n_rule_arr = _fork_optional_dies_rule(
+            acc, len(q), "normal_dies", "normal_rule")
+        normal.update(_fork_stratified_fields(
+            q, cw, acc.get("normal_t_ms", []), acc.get("normal_opp", []),
+            n_dies_arr, n_rule_arr, lam, max_dloss,
+            ("Normal", "StartStack"), ("N", "SS")))
     else:
         normal["per_action"] = {
             "Normal": _action_wdl_stats([], []),
@@ -1224,6 +1317,10 @@ def build_fork_lift(acc, lambda_val, max_dloss=0.02):
                           StartStack=_action_wdl_stats([], []))
                 for key in ("rule_Normal", "rule_StartStack")
             }
+        normal["by_clock"] = {
+            key: _empty_fork_subgroup(("Normal", "StartStack"))
+            for key in ("0-30s", "30s+")
+        }
     out["normal_start"] = normal
 
     # ---- stack_step ----------------------------------------------------------
@@ -1257,9 +1354,15 @@ def build_fork_lift(acc, lambda_val, max_dloss=0.02):
             ro = _simulate_rule_override(
                 q, cw, np.stack(stack_dies, axis=0),
                 np.asarray(stack_rule, dtype=np.int64),
-                lam, max_dloss, RULE_OVERRIDE_EPS_GRID)
+                lam, max_dloss, RULE_OVERRIDE_EPS_GRID, opt_names=("St", "Fi", "Ab"))
             if ro is not None:
                 stack["rule_override"] = ro
+        s_dies_arr, s_rule_arr = _fork_optional_dies_rule(
+            acc, len(q), "stack_dies", "stack_rule")
+        stack.update(_fork_stratified_fields(
+            q, cw, acc.get("stack_t_ms", []), acc.get("stack_opp", []),
+            s_dies_arr, s_rule_arr, lam, max_dloss,
+            ("Stack", "Fire", "Abort"), ("St", "Fi", "Ab")))
         # Pairwise Fire-Stack and Abort-Stack.
         for key, a_idx, b_idx, a_name, b_name, rate_name in [
             ("fire_stack", 0, 1, "Stack", "Fire", "fire_rate"),
@@ -1285,6 +1388,10 @@ def build_fork_lift(acc, lambda_val, max_dloss=0.02):
     else:
         stack["per_action"] = {name: _action_wdl_stats([], [])
                                for name in ("Stack", "Fire", "Abort")}
+        stack["by_clock"] = {
+            key: _empty_fork_subgroup(("Stack", "Fire", "Abort"))
+            for key in ("0-30s", "30s+")
+        }
     out["stack_step"] = stack
     return out
 
@@ -1301,6 +1408,7 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
     eval_indices = np.asarray(eval_indices, dtype=np.int64)
     n_eval = len(eval_indices)
     flags_all = _meta(ds, "flags")
+    t_ms_all = _meta(ds, "t_ms")
     result_all = (np.asarray(results_override, dtype=np.int64)
                   if results_override is not None else _meta(ds, "result"))
     aux_all = _meta(ds, "aux")
@@ -1322,7 +1430,8 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
     fl_acc = dict(q_ce_sum=0.0, v_ce_sum=0.0, n_rows=0, n_pos_ge2=0,
                   mass=np.zeros(3, dtype=np.float64),
                   normal_q=[], normal_cw=[], stack_q=[], stack_cw=[],
-                  normal_dies=[], normal_rule=[], stack_dies=[], stack_rule=[])
+                  normal_dies=[], normal_rule=[], stack_dies=[], stack_rule=[],
+                  normal_opp=[], normal_t_ms=[], stack_opp=[], stack_t_ms=[])
     cand_positions = 0
     n_state_only = 0
 
@@ -1466,11 +1575,15 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
                     valid_indices = np.nonzero(valid)[0]
                     rule_matches = np.nonzero(valid_indices == ch)[0]
                     pos_in_valid = int(rule_matches[0]) if rule_matches.size > 0 else -1
+                    opp_tag_i = (int(flags[i]) >> FLAG_OPP_SHIFT) & 7
+                    t_ms_i = int(t_ms_all[int(idx[i])])
                     if 0 in by_mode and 1 in by_mode:
                         rows2 = [by_mode[0], by_mode[1]]
                         fl_acc["normal_q"].append(qpv[rows2].copy())
                         fl_acc["normal_cw"].append(cwv[rows2].copy())
                         fl_acc["normal_dies"].append(dies_v[rows2].copy())
+                        fl_acc["normal_opp"].append(opp_tag_i)
+                        fl_acc["normal_t_ms"].append(t_ms_i)
                         if pos_in_valid == by_mode[0]:
                             fl_acc["normal_rule"].append(0)
                         elif pos_in_valid == by_mode[1]:
@@ -1482,6 +1595,8 @@ def run_evaluation(net, ds, eval_indices, L, batch_size, device, state_only=Fals
                         fl_acc["stack_q"].append(qpv[rows3].copy())
                         fl_acc["stack_cw"].append(cwv[rows3].copy())
                         fl_acc["stack_dies"].append(dies_v[rows3].copy())
+                        fl_acc["stack_opp"].append(opp_tag_i)
+                        fl_acc["stack_t_ms"].append(t_ms_i)
                         if pos_in_valid == by_mode[2]:
                             fl_acc["stack_rule"].append(0)
                         elif pos_in_valid == by_mode[3]:
@@ -1921,6 +2036,12 @@ def _render_rule_override_lines(ro, max_dloss, indent="    "):
               f"{'delta_vs_rule':>15}{'emp_kill_rate':>14}{'emp_die_rate':>14}{'delta_die_rate':>16}")
     lines.append(header)
     for row in ro.get("override_sweep") or []:
+        trans = row.get("transitions") or {}
+        if isinstance(trans, dict):
+            parts = [f"{k}={int(v)}" for k, v in trans.items() if int(v) != 0]
+        else:
+            parts = []
+        trans_s = " ".join(parts) if parts else "none"
         lines.append(
             f"{indent}  {_f(row.get('eps'), '{:+.2f}'):>7}"
             f"{_f(row.get('override_rate'), '{:.4f}'):>15}"
@@ -1929,7 +2050,22 @@ def _render_rule_override_lines(ro, max_dloss, indent="    "):
             f"{_f(row.get('delta_vs_rule'), '{:+.4f}'):>15}"
             f"{_f(row.get('emp_kill_rate'), '{:.4f}'):>14}"
             f"{_f(row.get('emp_die_rate'), '{:.4f}'):>14}"
-            f"{_f(row.get('delta_die_rate'), '{:+.4f}'):>16}")
+            f"{_f(row.get('delta_die_rate'), '{:+.4f}'):>16}"
+            f"  transitions={trans_s}")
+    return lines
+
+
+def _render_fork_stratified_lines(title, groups, max_dloss, indent="    "):
+    """Compact stratified (by_clock / by_opp_group) tables for section 7."""
+    lines = [f"{indent}{title}:"]
+    for name in groups:
+        g = groups.get(name) or {}
+        lines.append(f"{indent}  {name}: n={int(g.get('n', 0))}")
+        if g.get("per_action"):
+            lines.extend(_render_action_wdl_lines(g["per_action"], indent=indent + "    "))
+        if g.get("rule_override"):
+            lines.extend(_render_rule_override_lines(
+                g["rule_override"], max_dloss, indent=indent + "    "))
     return lines
 
 
@@ -2193,6 +2329,10 @@ def render_report(report):
             lines.extend(_render_by_rule_lines(ns["by_rule"]))
         if ns.get("rule_override"):
             lines.extend(_render_rule_override_lines(ns["rule_override"], fl_max_dloss))
+        if ns.get("by_clock"):
+            lines.extend(_render_fork_stratified_lines("by_clock", ns["by_clock"], fl_max_dloss))
+        if ns.get("by_opp_group"):
+            lines.extend(_render_fork_stratified_lines("by_opp_group", ns["by_opp_group"], fl_max_dloss))
         ss = fl.get("stack_step") or {}
         sa = ss.get("net_argmax") or {}
         lines.append(
@@ -2223,6 +2363,10 @@ def render_report(report):
                              f"{_f(b.get('mean_actual'), '{:+.4f}'):>12}")
         if ss.get("rule_override"):
             lines.extend(_render_rule_override_lines(ss["rule_override"], fl_max_dloss))
+        if ss.get("by_clock"):
+            lines.extend(_render_fork_stratified_lines("by_clock", ss["by_clock"], fl_max_dloss))
+        if ss.get("by_opp_group"):
+            lines.extend(_render_fork_stratified_lines("by_opp_group", ss["by_opp_group"], fl_max_dloss))
     return "\n".join(lines)
 
 

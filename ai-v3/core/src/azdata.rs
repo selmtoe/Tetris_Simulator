@@ -42,6 +42,28 @@ pub const FLAG_CENSORED_30S: u32 = 64;
 pub const FLAG_HAS_CAND_WDL: u32 = 128;
 /// the record was recorded from side 1 (the second player)
 pub const FLAG_OPP_SIDE: u32 = 256;
+/// Opponent identity tag stored in Record.flags bits 12..14 (0 = unknown/legacy).
+pub const FLAG_OPP_SHIFT: u32 = 12;
+pub const FLAG_OPP_MASK: u32 = 0b111 << FLAG_OPP_SHIFT;
+pub const OPP_TAG_UNKNOWN: u32 = 0;
+pub const OPP_TAG_SWITCH: u32 = 1;
+pub const OPP_TAG_PROD: u32 = 2;
+pub const OPP_TAG_ATK: u32 = 3;
+pub const OPP_TAG_OPENREN: u32 = 4;
+
+pub fn opp_tag_from_spec(spec: &str) -> u32 {
+    match spec.trim() {
+        "pool:switch" => OPP_TAG_SWITCH,
+        "pool:prod" => OPP_TAG_PROD,
+        "pool:atk" => OPP_TAG_ATK,
+        "pool:openren" => OPP_TAG_OPENREN,
+        _ => OPP_TAG_UNKNOWN,
+    }
+}
+
+pub fn opp_tag_flag(tag: u32) -> u32 {
+    (tag & 0b111) << FLAG_OPP_SHIFT
+}
 pub const CHOSEN_NONE: u32 = u32::MAX;
 /// policy target entry of a masked / unavailable candidate
 pub const POLICY_MASK: f32 = -1.0;
@@ -497,5 +519,63 @@ mod tests {
         tl[19][1].ren = -1;
         tl[19][1].tick_max_ren = 7;
         assert_eq!(labels_from_timeline(&tl, 1, 100_000, 150_000, None).aux[2], 7.0);
+    }
+
+    #[test]
+    fn opp_tag_bits_roundtrip_preserve_legacy_flags() {
+        assert_eq!(FORMAT_VERSION, 2, "format version must stay 2");
+        assert_eq!(FLAG_OPP_SHIFT, 12);
+        assert_eq!(FLAG_OPP_MASK, 0b111 << 12);
+        // Every tag is small enough for bits 12..14, leaves bits 0..11 alone and has no bits above bit 14.
+        for (spec, tag) in [
+            ("pool:switch", OPP_TAG_SWITCH),
+            ("pool:prod", OPP_TAG_PROD),
+            ("pool:atk", OPP_TAG_ATK),
+            ("pool:openren", OPP_TAG_OPENREN),
+            ("  pool:switch  ", OPP_TAG_SWITCH),
+            ("own1#ren=20", OPP_TAG_UNKNOWN),
+            ("mix", OPP_TAG_UNKNOWN),
+        ] {
+            assert_eq!(opp_tag_from_spec(spec), tag, "spec {spec:?}");
+            let flag = opp_tag_flag(tag);
+            assert_eq!(flag & !FLAG_OPP_MASK, 0, "tag {tag} leaked outside bits 12..14");
+            assert_eq!((flag & FLAG_OPP_MASK) >> FLAG_OPP_SHIFT, tag & 0b111);
+        }
+        // Existing flags 0..8 survive OR-ing the tag and the tag decodes cleanly after encode_file.
+        let existing = FLAG_LABEL_VALID
+            | FLAG_BEFORE_FORCE
+            | FLAG_OPENING_BAN
+            | FLAG_WAKE
+            | FLAG_FORCED
+            | FLAG_CENSORED_20S
+            | FLAG_CENSORED_30S
+            | FLAG_HAS_CAND_WDL
+            | FLAG_OPP_SIDE;
+        let tags = [
+            OPP_TAG_UNKNOWN,
+            OPP_TAG_SWITCH,
+            OPP_TAG_PROD,
+            OPP_TAG_ATK,
+            OPP_TAG_OPENREN,
+        ];
+        let rs: Vec<Record> = tags
+            .iter()
+            .map(|&tag| {
+                let mut r = rec_fork(0.0);
+                r.flags = existing | opp_tag_flag(tag);
+                r
+            })
+            .collect();
+        let bytes = encode_file(&rs);
+        let mut off = HEADER_BYTES;
+        for (i, r) in rs.iter().enumerate() {
+            let flags = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+            assert_eq!(flags, existing | opp_tag_flag(tags[i]), "record {i} flags");
+            assert_eq!(flags & 0xFF, existing & 0xFF, "legacy flags 0..7 changed");
+            assert_eq!(flags & FLAG_OPP_SIDE, FLAG_OPP_SIDE, "legacy flag bit 8 changed");
+            assert_eq!((flags >> FLAG_OPP_SHIFT) & 0b111, tags[i], "decoded tag record {i}");
+            off += record_bytes(r);
+        }
+        assert_eq!(off, bytes.len(), "record size mismatch");
     }
 }

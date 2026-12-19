@@ -36,7 +36,12 @@ struct Job { a: StdW, b: Option<StdW>, cc: bool, seed: u64, swap: bool }
 
 fn play(job: &Job, nodes: usize) -> (i32, i32, u32, u32) {
     let mut ba = CcStyleBot::new(nodes); ba.w = job.a.clone(); ba.seed = job.seed * 7 + 1;
-    let bb: Box<dyn Bot> = if job.cc { Box::new(ccbridge::CcBot::new(20_000)) } else {
+    let bb: Box<dyn Bot> = if job.cc {
+        #[cfg(feature = "cc")]
+        { Box::new(ccbridge::CcBot::new(20_000)) }
+        #[cfg(not(feature = "cc"))]
+        { panic!("tune: Cold Clear baseline requested without the `cc` feature") }
+    } else {
         let mut b = CcStyleBot::new(nodes); b.w = job.b.clone().unwrap(); b.seed = job.seed * 7 + 2; Box::new(b) };
     let mut bots: [Box<dyn Bot>; 2] = if job.swap { [bb, Box::new(ba)] } else { [Box::new(ba), bb] };
     let cfg = MatchConfig { seed: job.seed, time_cap_ms: 120_000, ..Default::default() };

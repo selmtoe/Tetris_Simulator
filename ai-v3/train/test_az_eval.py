@@ -1617,6 +1617,187 @@ class TestAzEval(unittest.TestCase):
         self.assertIn("V3_VNET_LAMBDA=3", gate)
         self.assertIn("pool:switch", gate)
 
+    # 15 ----------------------------------------------------------------
+    def test_fork_lift_stratified_clock_opp_tag_and_transitions(self):
+        L = self.L
+        dies_off = int(L["CAND_MODES"]) + 8 + int(L["PLANE"]) + int(L["COLSUM"]) + 2
+        self.assertEqual(dies_off, 287)
+        state_size, cand_size, n_aux = L["STATE"], L["CAND"], 3
+        self.assertEqual(az_eval.FLAG_OPP_SHIFT, 12)
+        self.assertEqual(az_eval.FLAG_OPP_MASK, 0b111 << 12)
+        self.assertEqual(
+            (az_eval.OPP_TAG_SWITCH, az_eval.OPP_TAG_PROD, az_eval.OPP_TAG_ATK,
+             az_eval.OPP_TAG_OPENREN), (1, 2, 3, 4))
+
+        def q_logits(probs):
+            p = np.asarray(probs, dtype=np.float64)
+            p = p / p.sum()
+            return np.log(np.clip(p, 1e-12, None)).astype(np.float32)
+
+        # (chosen index, [(mode, q_probs, dies)], cand_wdl rows, opp_tag, t_ms)
+        normal_specs = [
+            # N0: rule Normal -> StartStack override (N->SS)
+            (0, [(0, [0.30, 0.40, 0.30], False), (1, [0.80, 0.10, 0.10], False)],
+             [[0.4, 0.3, 0.3], [0.7, 0.2, 0.1]], 1, 10_000),
+            # N1: rule Normal, StartStack dies -> safety gate blocks override
+            (0, [(0, [0.50, 0.30, 0.20], False), (1, [0.90, 0.05, 0.05], True)],
+             [[0.5, 0.3, 0.2], [1.0, 0.0, 0.0]], 4, 50_000),
+            # N2: rule StartStack -> Normal override (SS->N)
+            (1, [(0, [0.90, 0.05, 0.05], False), (1, [0.20, 0.30, 0.50], False)],
+             [[0.7, 0.2, 0.1], [0.2, 0.3, 0.5]], 2, 10_000),
+            # N3: rule StartStack, Normal dies and rule is best -> no override
+            (1, [(0, [0.10, 0.20, 0.70], True), (1, [0.60, 0.30, 0.10], False)],
+             [[0.2, 0.3, 0.5], [0.6, 0.2, 0.2]], 3, 50_000),
+        ]
+        stack_specs = [
+            # S0: rule Stack -> Fire override (St->Fi)
+            (0, [(2, [0.30, 0.40, 0.30], False), (3, [0.80, 0.10, 0.10], False),
+                 (5, [0.40, 0.30, 0.30], False)],
+             [[0.5, 0.3, 0.2], [0.7, 0.2, 0.1], [0.2, 0.5, 0.3]], 1, 10_000),
+            # S1: rule Fire -> Stack override (Fi->St)
+            (1, [(2, [0.80, 0.10, 0.10], False), (3, [0.40, 0.30, 0.30], False),
+                 (5, [0.10, 0.20, 0.70], False)],
+             [[0.8, 0.1, 0.1], [0.3, 0.4, 0.3], [0.2, 0.4, 0.4]], 2, 50_000),
+            # S2: rule Fire, Stack dies -> no override
+            (1, [(2, [0.90, 0.05, 0.05], True), (3, [0.50, 0.40, 0.10], False),
+                 (5, [0.20, 0.30, 0.50], False)],
+             [[1.0, 0.0, 0.0], [0.4, 0.4, 0.2], [0.1, 0.6, 0.3]], 4, 10_000),
+            # S3: rule Abort -> Fire override (Ab->Fi)
+            (2, [(2, [0.10, 0.10, 0.80], False), (3, [0.80, 0.10, 0.10], False),
+                 (5, [0.20, 0.30, 0.50], False)],
+             [[0.1, 0.3, 0.6], [0.7, 0.2, 0.1], [0.2, 0.4, 0.4]], 3, 50_000),
+        ]
+
+        def make_records(use_tags):
+            recs = []
+            gid = 0
+            for chosen, modes, cw_list, tag, t_ms in normal_specs + stack_specs:
+                n = len(modes)
+                cands = np.zeros((n, cand_size), dtype=np.float32)
+                for i, (mode, probs, dies) in enumerate(modes):
+                    cands[i, mode] = 1.0
+                    cands[i, 10:13] = q_logits(probs)
+                    cands[i, dies_off] = 1.0 if dies else 0.0
+                flags = az_data.FLAG_LABEL_VALID | az_data.FLAG_HAS_CAND_WDL
+                if use_tags:
+                    flags |= (int(tag) & 0b111) << az_eval.FLAG_OPP_SHIFT
+                recs.append(dict(
+                    n_cands=n, chosen=chosen, flags=flags, t_ms=t_ms,
+                    decision=gid, game_id=gid, result=1,
+                    aux=np.zeros((n_aux,), dtype=np.float32),
+                    state=np.zeros((state_size,), dtype=np.float32),
+                    cands=cands, policy=np.full((n,), 1.0 / n, dtype=np.float32),
+                    cand_wdl=np.asarray(cw_list, dtype=np.float32)))
+                gid += 1
+            return recs
+
+        def run_azd(records, name):
+            azd = os.path.join(self.tmp, name + ".azd")
+            write_v2_azd(azd, records, L["ENCODE_VERSION"], state_size, cand_size, n_aux)
+            out_json = os.path.join(self.tmp, name + "_report.json")
+            fake_net = _FakeQNet()
+            with mock.patch.object(az_eval, "load_vnet_az", lambda path, layout: fake_net):
+                rc, _out, err = self._run_main([
+                    "--model", self.model_paths["conv2d"], "--data", azd,
+                    "--layout", os.path.join(ROOT, "models", "az", "layout.json"),
+                    "--device", "cpu", "--all-records", "--max-dloss", "0.02",
+                    "--out", out_json,
+                ])
+            self.assertEqual(rc, 0, msg=err)
+            with open(out_json) as f:
+                rep = json.load(f)
+            return rep, az_eval.render_report(rep)
+
+        rep, text = run_azd(make_records(True), "strat_tags")
+        fl = rep["fork_lift"]
+        ns, ss = fl["normal_start"], fl["stack_step"]
+
+        # by_clock and by_opp_group counts (hand-computed from the 8 records above).
+        self.assertEqual(set(ns["by_clock"].keys()), {"0-30s", "30s+"})
+        self.assertEqual(set(ns["by_opp_group"].keys()), {"ren", "nonren"})
+        self.assertEqual(ns["by_clock"]["0-30s"]["n"], 2)  # N0, N2
+        self.assertEqual(ns["by_clock"]["30s+"]["n"], 2)   # N1, N3
+        self.assertEqual(ns["by_opp_group"]["ren"]["n"], 2)     # tags switch=1, openren=4
+        self.assertEqual(ns["by_opp_group"]["nonren"]["n"], 2)  # tags prod=2, atk=3
+        self.assertEqual(set(ss["by_clock"].keys()), {"0-30s", "30s+"})
+        self.assertEqual(set(ss["by_opp_group"].keys()), {"ren", "nonren"})
+        self.assertEqual(ss["by_clock"]["0-30s"]["n"], 2)  # S0, S2
+        self.assertEqual(ss["by_clock"]["30s+"]["n"], 2)   # S1, S3
+        self.assertEqual(ss["by_opp_group"]["ren"]["n"], 2)
+        self.assertEqual(ss["by_opp_group"]["nonren"]["n"], 2)
+        for kind_obj, actions in ((ns, ("Normal", "StartStack")),
+                                  (ss, ("Stack", "Fire", "Abort"))):
+            for bucket in list(kind_obj["by_clock"].values()) + list(kind_obj["by_opp_group"].values()):
+                for name in actions:
+                    self.assertEqual(bucket["per_action"][name]["n"], bucket["n"])
+                if bucket["n"] > 0:
+                    self.assertIn("rule_override", bucket)
+                else:
+                    self.assertNotIn("rule_override", bucket)
+
+        # Transition counts at every eps in the standard grid (all override scores exceed 0.30).
+        def check_transitions(ro, expected_over, expected_trans):
+            rows = ro["override_sweep"]
+            self.assertEqual([r["eps"] for r in rows], az_eval.RULE_OVERRIDE_EPS_GRID)
+            for r in rows:
+                self.assertEqual(r["n_overrides"], expected_over, msg=f"eps={r['eps']}")
+                self.assertEqual(r["transitions"], expected_trans, msg=f"eps={r['eps']}")
+
+        all_n = {"N->SS": 1, "SS->N": 1}
+        zero_n = {"N->SS": 0, "SS->N": 0}
+        all_s = {"St->Fi": 1, "St->Ab": 0, "Fi->St": 1, "Fi->Ab": 0, "Ab->St": 0, "Ab->Fi": 1}
+        zero_s = {"St->Fi": 0, "St->Ab": 0, "Fi->St": 0, "Fi->Ab": 0, "Ab->St": 0, "Ab->Fi": 0}
+        # normal_start top-level / clock / opponent strata
+        check_transitions(ns["rule_override"], 2, all_n)
+        check_transitions(ns["by_clock"]["0-30s"]["rule_override"], 2, {"N->SS": 1, "SS->N": 1})
+        check_transitions(ns["by_clock"]["30s+"]["rule_override"], 0, zero_n)
+        check_transitions(ns["by_opp_group"]["ren"]["rule_override"], 1, {"N->SS": 1, "SS->N": 0})
+        check_transitions(ns["by_opp_group"]["nonren"]["rule_override"], 1, {"N->SS": 0, "SS->N": 1})
+        # stack_step top-level / clock / opponent strata
+        check_transitions(ss["rule_override"], 3, all_s)
+        check_transitions(ss["by_clock"]["0-30s"]["rule_override"], 1,
+                          {"St->Fi": 1, "St->Ab": 0, "Fi->St": 0, "Fi->Ab": 0, "Ab->St": 0, "Ab->Fi": 0})
+        check_transitions(ss["by_clock"]["30s+"]["rule_override"], 2,
+                          {"St->Fi": 0, "St->Ab": 0, "Fi->St": 1, "Fi->Ab": 0, "Ab->St": 0, "Ab->Fi": 1})
+        check_transitions(ss["by_opp_group"]["ren"]["rule_override"], 1,
+                          {"St->Fi": 1, "St->Ab": 0, "Fi->St": 0, "Fi->Ab": 0, "Ab->St": 0, "Ab->Fi": 0})
+        check_transitions(ss["by_opp_group"]["nonren"]["rule_override"], 2,
+                          {"St->Fi": 0, "St->Ab": 0, "Fi->St": 1, "Fi->Ab": 0, "Ab->St": 0, "Ab->Fi": 1})
+        # rule policy n inside a stratum matches the number of positions (all rule indices valid).
+        self.assertEqual(ns["by_opp_group"]["ren"]["rule_override"]["rule_policy"]["n"], 2)
+        self.assertEqual(ss["by_clock"]["30s+"]["rule_override"]["rule_policy"]["n"], 2)
+
+        # Section 7 render includes the stratified blocks and compact transition strings.
+        for token in ("by_clock", "by_opp_group", "0-30s", "30s+", "ren:", "nonren:",
+                      "transitions=", "N->SS=1", "SS->N=1", "St->Fi=1", "Fi->St=1", "Ab->Fi=1"):
+            self.assertIn(token, text, msg=token)
+
+        # Legacy records with opp_tag == 0 (no tag bits) still work and omit by_opp_group.
+        rep_legacy, text_legacy = run_azd(make_records(False), "legacy_notag")
+        fl_l = rep_legacy["fork_lift"]
+        for kind in ("normal_start", "stack_step"):
+            self.assertNotIn("by_opp_group", fl_l[kind])
+            self.assertEqual(set(fl_l[kind]["by_clock"].keys()), {"0-30s", "30s+"})
+            self.assertEqual(fl_l[kind]["by_clock"]["0-30s"]["n"], 2)
+            self.assertEqual(fl_l[kind]["by_clock"]["30s+"]["n"], 2)
+        self.assertNotIn("by_opp_group", text_legacy)
+        self.assertIn("by_clock", text_legacy)
+        self.assertIn("transitions=", text_legacy)
+        # Legacy records keep their original top-level values (rule_override still computed).
+        self.assertEqual(fl_l["normal_start"]["rule_override"]["rule_policy"]["n"], 4)
+        self.assertEqual(fl_l["stack_step"]["rule_override"]["rule_policy"]["n"], 4)
+        for r in fl_l["normal_start"]["rule_override"]["override_sweep"]:
+            self.assertEqual(r["n_overrides"], 2)
+            self.assertEqual(r["transitions"], {"N->SS": 1, "SS->N": 1})
+        # Backwards-compatible direct call: opt_names=None gives empty transitions and no error.
+        ro_none = az_eval._simulate_rule_override(
+            np.asarray([[[0.4, 0.4, 0.2], [0.9, 0.09, 0.01]]]),
+            np.asarray([[[0.5, 0.3, 0.2], [1.0, 0.0, 0.0]]]),
+            np.array([[False, False]]), np.array([0]), 3.0, 0.02,
+            az_eval.RULE_OVERRIDE_EPS_GRID)
+        self.assertIsNotNone(ro_none)
+        self.assertEqual(ro_none["override_sweep"][0]["transitions"], {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

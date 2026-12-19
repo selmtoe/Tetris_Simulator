@@ -144,6 +144,10 @@ struct Args {
     start_rule_limit: usize,
     fire_rule_limit: usize,
     stack_min_sp: u32,
+    max_per_stack: usize,
+    early_start_prob: f32,
+    late_normal_min_t: u32,
+    rand_stack_sp: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -197,6 +201,10 @@ fn parse_args() -> Result<Args, String> {
         start_rule_limit: 1,
         fire_rule_limit: 1,
         stack_min_sp: 5,
+        max_per_stack: 0,
+        early_start_prob: 1.0,
+        late_normal_min_t: 0,
+        rand_stack_sp: false,
     };
     let num = |v: &str, key: &str| -> Result<u64, String> {
         v.parse::<u64>().map_err(|_| format!("{key}: bad number {v:?}"))
@@ -227,6 +235,11 @@ fn parse_args() -> Result<Args, String> {
             }
             "--boundary-sample" => {
                 a.boundary_sample = true;
+                i += 1;
+                continue;
+            }
+            "--rand-stack-sp" => {
+                a.rand_stack_sp = true;
                 i += 1;
                 continue;
             }
@@ -264,6 +277,9 @@ fn parse_args() -> Result<Args, String> {
             "--start-rule-limit" => a.start_rule_limit = num(v, key)? as usize,
             "--fire-rule-limit" => a.fire_rule_limit = num(v, key)? as usize,
             "--stack-min-sp" => a.stack_min_sp = num(v, key)? as u32,
+            "--max-per-stack" => a.max_per_stack = num(v, key)? as usize,
+            "--early-start-prob" => a.early_start_prob = v.parse().map_err(|_| format!("--early-start-prob: bad value {v:?}"))?,
+            "--late-normal-min-t" => a.late_normal_min_t = num(v, key)? as u32,
             _ => return Err(format!("unknown option {key}")),
         }
         i += 2;
@@ -311,6 +327,12 @@ fn parse_args() -> Result<Args, String> {
             a.normal_t_max, a.normal_t_min
         ));
     }
+    if !a.early_start_prob.is_finite() || !(0.0..=1.0).contains(&a.early_start_prob) {
+        return Err(format!(
+            "--early-start-prob ({}) must be finite and in [0.0, 1.0]",
+            a.early_start_prob
+        ));
+    }
     Ok(a)
 }
 
@@ -352,35 +374,67 @@ struct GameSamplePlan {
 }
 
 impl GameSamplePlan {
-    fn new(seed: u64, normal_limit: usize, t_min: u32, t_max: u32) -> GameSamplePlan {
+    fn new(seed: u64, normal_limit: usize, t_min: u32, t_max: u32, late_normal_min_t: u32) -> GameSamplePlan {
         let mut rng = Rng::new(seed ^ 0x5A39_0001_5A39_0001);
         let t_max = t_max.max(t_min);
         let base = t_min.saturating_add(30_000).min(t_max).max(t_min);
         let mut normal_targets: Vec<u32> = Vec::with_capacity(normal_limit);
         if normal_limit > 0 {
-            // Slot 0: early time, so even short 20-35 s games produce a NormalStart sample.
-            normal_targets.push(rand_range(&mut rng, t_min, base));
-            let m = normal_limit - 1;
-            if m > 0 {
-                let lo = base as u64;
-                let hi = t_max as u64;
-                let width = hi.saturating_sub(lo);
-                for i in 0..m {
-                    let a = lo + (width * i as u64) / m as u64;
-                    let b = if i + 1 == m {
-                        hi
-                    } else {
-                        let e = lo + (width * (i + 1) as u64) / m as u64;
-                        e.saturating_sub(1).max(a)
-                    };
-                    normal_targets.push(rand_range(&mut rng, a as u32, b as u32));
+            if late_normal_min_t > t_min && normal_limit >= 2 {
+                // Split the normal budget between an early window [t_min, split] and a late window
+                // [split, t_max]; each window gets evenly spaced random targets (ascending after sort).
+                let split = late_normal_min_t.min(t_max).max(t_min);
+                let early_n = normal_limit / 2;
+                let late_n = normal_limit - early_n;
+                normal_targets.extend(Self::stratified_targets(&mut rng, t_min, split, early_n));
+                normal_targets.extend(Self::stratified_targets(&mut rng, split, t_max, late_n));
+                normal_targets.sort_unstable();
+            } else {
+                // Slot 0: early time, so even short 20-35 s games produce a NormalStart sample.
+                normal_targets.push(rand_range(&mut rng, t_min, base));
+                let m = normal_limit - 1;
+                if m > 0 {
+                    let lo = base as u64;
+                    let hi = t_max as u64;
+                    let width = hi.saturating_sub(lo);
+                    for i in 0..m {
+                        let a = lo + (width * i as u64) / m as u64;
+                        let b = if i + 1 == m {
+                            hi
+                        } else {
+                            let e = lo + (width * (i + 1) as u64) / m as u64;
+                            e.saturating_sub(1).max(a)
+                        };
+                        normal_targets.push(rand_range(&mut rng, a as u32, b as u32));
+                    }
                 }
+                normal_targets.sort_unstable();
             }
-            normal_targets.sort_unstable();
         }
         let mut stack_rng = Rng::new(rng.next_u64());
         let next_sp_target = 2 + stack_rng.below(5);
         GameSamplePlan { normal_targets, stack_rng, next_sp_target }
+    }
+    /// `n` random targets spread over `n` equal sub-intervals of `[lo, hi]`, one draw each.
+    fn stratified_targets(rng: &mut Rng, lo: u32, hi: u32, n: usize) -> Vec<u32> {
+        let hi = hi.max(lo);
+        let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return out;
+        }
+        let lo64 = lo as u64;
+        let width = hi as u64 - lo64;
+        for i in 0..n {
+            let a = lo64 + (width * i as u64) / n as u64;
+            let b = if i + 1 == n {
+                hi as u64
+            } else {
+                let e = lo64 + (width * (i + 1) as u64) / n as u64;
+                e.saturating_sub(1).max(a)
+            };
+            out.push(rand_range(rng, a as u32, b as u32));
+        }
+        out
     }
     fn draw_stack_target(&mut self) -> u32 {
         2 + self.stack_rng.below(5)
@@ -1209,6 +1263,8 @@ struct PosStat {
     rule_mode: CandMode,
     /// Production stack stop reason observed on the main-game step (`--boundary-sample` only; 0 otherwise).
     fire_stop_reason: u8,
+    /// Opponent identity tag (`azdata::OPP_TAG_*`, bits 12..14 of Record.flags; 0 = unknown/legacy).
+    opp_tag: u32,
     sp: u32,
     has_pc: bool,
     pc_follow_hits: u64,
@@ -1441,6 +1497,7 @@ fn evaluate_sample(
                 Kind::StackStep => CandMode::Stack,
             },
             fire_stop_reason: 0,
+            opp_tag: azdata::OPP_TAG_UNKNOWN,
             sp: sb.sp,
             has_pc: sb.has_pc,
             pc_follow_hits: pc_follow_total,
@@ -1595,6 +1652,7 @@ fn run_game(
     // Production rules for the main game and for all rollouts (V3_VNET is only used for leaf evaluation).
     sw.chooser = None;
     let opp_spec = opp_spec_for(&a.opp, seed);
+    let opp_tag = azdata::opp_tag_from_spec(&opp_spec);
     let opp = bench::make_bot(&opp_spec);
     let mut bots: [Box<dyn Bot>; 2] = if side == 0 {
         [Box::new(sw), opp]
@@ -1629,7 +1687,13 @@ fn run_game(
         a.max_pc_per_game
     };
     let sample_cap = a.max_per_game.saturating_add(max_pc_limit);
-    let mut plan = GameSamplePlan::new(seed, normal_limit, a.normal_t_min, a.normal_t_max);
+    let mut plan = GameSamplePlan::new(
+        seed,
+        normal_limit,
+        a.normal_t_min,
+        a.normal_t_max,
+        a.late_normal_min_t,
+    );
 
     let mut normal_count = 0usize;
     let mut stack_count = 0usize;
@@ -1664,6 +1728,17 @@ fn run_game(
         let mut fire_rule_count = 0usize;
         let mut last_start_rule_dec: Option<u32> = None;
         let mut last_fire_rule_dec: Option<u32> = None;
+        // Per-stack-cycle budgets (`--max-per-stack`) and randomized stack-height trigger (`--rand-stack-sp`).
+        let mut reg_stack_seq: u32 = 0;
+        let mut reg_stack_in_seq: usize = 0;
+        let mut fire_stack_seq: u32 = 0;
+        let mut fire_stack_in_seq: usize = 0;
+        let mut stack_sp_rng = Rng::new(seed ^ 0x57AC_5900_0000_0001);
+        let mut cur_sp_target: u32 = a.stack_min_sp;
+        // Per-game deterministic early StartStack gate (`--early-start-prob`).
+        let allow_early_start = a.early_start_prob >= 1.0
+            || (a.early_start_prob > 0.0
+                && Rng::new(seed ^ 0xEA51_57A7_0000_0001).chance(a.early_start_prob as f64));
 
         if let Some(r) = match_run(&mut bots, &cfg, &mut st, Some(0)) {
             finished = Some(r);
@@ -1687,10 +1762,25 @@ fn run_game(
             let mut step_res: Option<MatchResult> = None;
             if let Some(t_dec) = our_pending_t {
                 if t_dec == t_min && t_dec.saturating_add(a.horizon_ms) <= cfg.time_cap_ms {
+                    let cur_starts: u32 = sw_of(&mut bots[side]).info.lock().unwrap().starts;
                     let (mode, n_dec, sp) = {
                         let s = sw_of(&mut bots[side]);
                         (s.mode, s.n, s.sp)
                     };
+                    // A new stack cycle starts whenever the main game's `starts` counter changes.
+                    if cur_starts != reg_stack_seq {
+                        reg_stack_seq = cur_starts;
+                        reg_stack_in_seq = 0;
+                        cur_sp_target = a.stack_min_sp + stack_sp_rng.below(5);
+                    }
+                    if cur_starts != fire_stack_seq {
+                        fire_stack_seq = cur_starts;
+                        fire_stack_in_seq = 0;
+                    }
+                    let reg_stack_ok = regular_stack_count < stack_limit
+                        && (a.max_per_stack == 0 || reg_stack_in_seq < a.max_per_stack);
+                    let fire_rule_ok = fire_rule_count < fire_rule_cap
+                        && (a.max_per_stack == 0 || fire_stack_in_seq < a.max_per_stack);
                     // Opportunistic PC bonus (same defensiveness as the legacy sampler: V3_PC never
                     // runs in Normal rollouts, but the candidate list may still contain a Pc plan).
                     let pc_bonus_eligible = a.kinds != Kinds::Stack
@@ -1701,15 +1791,14 @@ fn run_game(
                     let normal_snap = mode == Mode::Normal
                         && (pc_bonus_eligible
                             || (start_rule_count < start_rule_cap
-                                && last_start_rule_dec.map_or(true, |d| n_dec >= d + 6))
+                                && last_start_rule_dec.map_or(true, |d| n_dec >= d + 6)
+                                && (t_dec >= a.normal_t_min || allow_early_start))
                             || (regular_normal_count < normal_limit
                                 && regular_normal_count < plan.normal_targets.len()
                                 && t_dec >= plan.normal_targets[regular_normal_count]
                                 && last_normal.map_or(true, |d| n_dec >= d + 12)));
-                    let stack_snap = mode == Mode::Stack
-                        && sp >= 2
-                        && (fire_rule_count < fire_rule_cap
-                            || regular_stack_count < stack_limit);
+                    let stack_snap =
+                        mode == Mode::Stack && sp >= 2 && (reg_stack_ok || fire_rule_ok);
                     let pre_snap: Option<Pre> = if normal_snap || stack_snap {
                         Some((clone_bots(&bots), clone_match_state_no_tl(&st)))
                     } else {
@@ -1742,6 +1831,7 @@ fn run_game(
                             } else if rule_mode == CandMode::StartStack
                                 && start_rule_count < start_rule_cap
                                 && last_start_rule_dec.map_or(true, |d| n_dec >= d + 6)
+                                && (t_dec >= a.normal_t_min || allow_early_start)
                             {
                                 take = Some((Kind::NormalStart, rule_mode, false));
                             } else if rule_mode == CandMode::Normal
@@ -1768,14 +1858,19 @@ fn run_game(
                             let me_h = pre.1.ps[side].board.height_max();
                             // total_incoming() ALREADY includes pending; never add pending again.
                             let me_inc = pre.1.ps[side].total_incoming();
+                            let stack_sp_trigger = if a.rand_stack_sp {
+                                sp >= cur_sp_target || me_h >= 14 || me_inc >= 4
+                            } else {
+                                sp >= a.stack_min_sp || hf >= 5 || me_h >= 12 || me_inc >= 4
+                            };
                             if matches!(rule_mode, CandMode::Fire | CandMode::Abort)
-                                && fire_rule_count < fire_rule_cap
+                                && fire_rule_ok
                                 && last_fire_rule_dec.map_or(true, |d| n_dec >= d + 6)
                             {
                                 take = Some((Kind::StackStep, rule_mode, false));
                             } else if rule_mode == CandMode::Stack
-                                && regular_stack_count < stack_limit
-                                && (sp >= a.stack_min_sp || hf >= 5 || me_h >= 12 || me_inc >= 4)
+                                && reg_stack_ok
+                                && stack_sp_trigger
                                 && last_stack_sp.map_or(true, |s| sp >= s + 3)
                             {
                                 take = Some((Kind::StackStep, rule_mode, false));
@@ -1798,6 +1893,7 @@ fn run_game(
                                     evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats, Some(rule_mode));
                                 ev.stat.rule_mode = rule_mode;
                                 ev.stat.fire_stop_reason = fire_stop_reason;
+                                ev.stat.opp_tag = opp_tag;
                                 match kind {
                                     Kind::NormalStart => {
                                         if pc_bonus {
@@ -1816,10 +1912,12 @@ fn run_game(
                                     Kind::StackStep => {
                                         if matches!(rule_mode, CandMode::Fire | CandMode::Abort) {
                                             fire_rule_count += 1;
+                                            fire_stack_in_seq += 1;
                                             last_fire_rule_dec = Some(n_dec);
                                             last_stack_sp = Some(sp);
                                         } else {
                                             regular_stack_count += 1;
+                                            reg_stack_in_seq += 1;
                                             last_stack_sp = Some(sp);
                                         }
                                     }
@@ -1932,7 +2030,9 @@ fn run_game(
                                 a.max_pc_per_game > 0,
                                 false,
                             ) {
-                                let ev = evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats, None);
+                                let mut ev =
+                                    evaluate_sample(&pre, &sb, &cfg, a, net, scratch, stats, None);
+                                ev.stat.opp_tag = opp_tag;
                                 match kind {
                                     Kind::NormalStart => {
                                         if pc_bonus {
@@ -1992,7 +2092,7 @@ fn run_game(
         for rec in ev.records.iter_mut() {
             rec.result = lab.result;
             rec.aux = lab.aux;
-            rec.flags |= FLAG_LABEL_VALID | FLAG_HAS_CAND_WDL;
+            rec.flags |= FLAG_LABEL_VALID | FLAG_HAS_CAND_WDL | azdata::opp_tag_flag(opp_tag);
             if ev.side == 1 {
                 rec.flags |= FLAG_OPP_SIDE;
             }
@@ -2223,6 +2323,8 @@ fn run_full(a: &Args) -> Result<(RunStats, Vec<PosStat>), String> {
     print_near_stats(&log);
     print_emp_stats(&log, a.lambda);
     print_pair_stats(&log);
+    print_clock_stats(&log);
+    print_opp_stats(&log, a.lambda);
     if a.agree {
         print_agree(&log, a, net.is_some());
     }
@@ -2612,6 +2714,125 @@ fn pair_stats_lines(log: &[PosStat]) -> Vec<String> {
 
 fn print_pair_stats(log: &[PosStat]) {
     for line in pair_stats_lines(log) {
+        println!("{line}");
+    }
+}
+
+/// `CLOCK_STATS` lines: match-clock (< 30 s vs >= 30 s) distribution of the sampled positions, plus the
+/// StartStack rule's < 5 s vs >= 5 s split.
+fn clock_stats_lines(log: &[PosStat]) -> Vec<String> {
+    let pct = |n: usize, total: usize| {
+        if total > 0 {
+            100.0 * n as f64 / total as f64
+        } else {
+            0.0
+        }
+    };
+    let split = |pred: &dyn Fn(&PosStat) -> bool| {
+        let (mut lt, mut ge) = (0usize, 0usize);
+        for p in log.iter().filter(|p| pred(p)) {
+            if p.t < 30_000 {
+                lt += 1;
+            } else {
+                ge += 1;
+            }
+        }
+        (lt, ge)
+    };
+    let mut out = Vec::new();
+    let (lt, ge) = split(&|_| true);
+    let total = lt + ge;
+    out.push(format!(
+        "CLOCK_STATS kind=all total={total} lt30={lt} ge30={ge} ge30_pct={:.1}",
+        pct(ge, total)
+    ));
+    let (lt, ge) = split(&|p| p.kind == Kind::NormalStart);
+    let total = lt + ge;
+    let (mut sr_lt, mut sr_ge) = (0usize, 0usize);
+    for p in log
+        .iter()
+        .filter(|p| p.kind == Kind::NormalStart && p.rule_mode == CandMode::StartStack)
+    {
+        if p.t < 5_000 {
+            sr_lt += 1;
+        } else {
+            sr_ge += 1;
+        }
+    }
+    out.push(format!(
+        "CLOCK_STATS kind=normal_start total={total} lt30={lt} ge30={ge} ge30_pct={:.1} start_rule_lt5={sr_lt} start_rule_ge5={sr_ge}",
+        pct(ge, total)
+    ));
+    let (lt, ge) = split(&|p| p.kind == Kind::StackStep);
+    let total = lt + ge;
+    out.push(format!(
+        "CLOCK_STATS kind=stack_step total={total} lt30={lt} ge30={ge} ge30_pct={:.1}",
+        pct(ge, total)
+    ));
+    out
+}
+
+fn print_clock_stats(log: &[PosStat]) {
+    for line in clock_stats_lines(log) {
+        println!("{line}");
+    }
+}
+
+/// `OPP_COUNTS` + per-opponent-group (`ren` = switch|openren, `nonren` = prod|atk) `OPP_EMP_STATS` /
+/// `OPP_PAIR_STATS` lines, reusing the exact `emp_stats_lines` / `pair_stats_lines` logic on each group.
+fn opp_stats_lines(log: &[PosStat], lambda: f32) -> Vec<String> {
+    let (mut n_switch, mut n_prod, mut n_atk, mut n_openren, mut n_unknown) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for p in log {
+        match p.opp_tag {
+            azdata::OPP_TAG_SWITCH => n_switch += 1,
+            azdata::OPP_TAG_PROD => n_prod += 1,
+            azdata::OPP_TAG_ATK => n_atk += 1,
+            azdata::OPP_TAG_OPENREN => n_openren += 1,
+            _ => n_unknown += 1,
+        }
+    }
+    let total = log.len();
+    let pct = |n: usize| {
+        if total > 0 {
+            100.0 * n as f64 / total as f64
+        } else {
+            0.0
+        }
+    };
+    let ren = n_switch + n_openren;
+    let nonren = n_prod + n_atk;
+    let mut out = vec![format!(
+        "OPP_COUNTS switch={n_switch} prod={n_prod} atk={n_atk} openren={n_openren} unknown={n_unknown} ren_pct={:.1} nonren_pct={:.1}",
+        pct(ren),
+        pct(nonren)
+    )];
+    let groups: [(&str, fn(u32) -> bool); 2] = [
+        ("ren", |tag| {
+            tag == azdata::OPP_TAG_SWITCH || tag == azdata::OPP_TAG_OPENREN
+        }),
+        ("nonren", |tag| {
+            tag == azdata::OPP_TAG_PROD || tag == azdata::OPP_TAG_ATK
+        }),
+    ];
+    for (group, pred) in groups {
+        let filtered: Vec<PosStat> = log.iter().filter(|p| pred(p.opp_tag)).cloned().collect();
+        if filtered.is_empty() {
+            continue;
+        }
+        for line in emp_stats_lines(&filtered, lambda) {
+            let rest = line.strip_prefix("EMP_STATS ").unwrap_or(&line);
+            out.push(format!("OPP_EMP_STATS opp_group={group} {rest}"));
+        }
+        for line in pair_stats_lines(&filtered) {
+            let rest = line.strip_prefix("PAIR_STATS ").unwrap_or(&line);
+            out.push(format!("OPP_PAIR_STATS opp_group={group} {rest}"));
+        }
+    }
+    out
+}
+
+fn print_opp_stats(log: &[PosStat], lambda: f32) {
+    for line in opp_stats_lines(log, lambda) {
         println!("{line}");
     }
 }
@@ -3194,7 +3415,7 @@ mod tests {
         let mut slot1 = Vec::new();
         let mut stack_targets = Vec::new();
         for seed in 0..50u64 {
-            let plan = GameSamplePlan::new(seed, 2, 5_000, 150_000);
+            let plan = GameSamplePlan::new(seed, 2, 5_000, 150_000, 0);
             assert_eq!(plan.normal_targets.len(), 2);
             let t0 = plan.normal_targets[0];
             let t1 = plan.normal_targets[1];
@@ -3365,6 +3586,10 @@ mod tests {
             start_rule_limit: 1,
             fire_rule_limit: 1,
             stack_min_sp: 5,
+            max_per_stack: 0,
+            early_start_prob: 1.0,
+            late_normal_min_t: 0,
+            rand_stack_sp: false,
         };
         let r1 = run(&mk(root.clone(), false)).expect("first shard run");
         assert_eq!(r1.shards_skipped, 0);
@@ -3477,6 +3702,10 @@ mod tests {
             start_rule_limit: 1,
             fire_rule_limit: 1,
             stack_min_sp: 5,
+            max_per_stack: 0,
+            early_start_prob: 1.0,
+            late_normal_min_t: 0,
+            rand_stack_sp: false,
         };
         let ra = run(&mk(dir_a.clone())).expect("smoke run a");
         assert!(ra.positions > 0, "no positions sampled");
@@ -3610,6 +3839,10 @@ mod tests {
             start_rule_limit: 1,
             fire_rule_limit: 1,
             stack_min_sp: 5,
+            max_per_stack: 0,
+            early_start_prob: 1.0,
+            late_normal_min_t: 0,
+            rand_stack_sp: false,
         }
     }
 
@@ -4644,6 +4877,7 @@ mod tests {
             kind: Kind::StackStep,
             rule_mode,
             fire_stop_reason,
+            opp_tag: 0,
             sp: 2,
             has_pc: false,
             pc_follow_hits: 0,
@@ -4721,5 +4955,270 @@ mod tests {
         assert!((st_tie.pos_nontie_pct - 50.0).abs() < 1e-9);
         let st_zero = pair_dev_stats(&[0.0, 0.0]);
         assert_eq!(st_zero.pos_nontie_pct, 0.0);
+    }
+
+    #[test]
+    fn late_normal_min_t_splits_targets_and_zero_matches_legacy() {
+        // Legacy target construction (exact copy of the old algorithm) for comparison.
+        fn legacy_plan(seed: u64, normal_limit: usize, t_min: u32, t_max: u32) -> Vec<u32> {
+            let mut rng = Rng::new(seed ^ 0x5A39_0001_5A39_0001);
+            let t_max = t_max.max(t_min);
+            let base = t_min.saturating_add(30_000).min(t_max).max(t_min);
+            let mut normal_targets: Vec<u32> = Vec::with_capacity(normal_limit);
+            if normal_limit > 0 {
+                normal_targets.push(rand_range(&mut rng, t_min, base));
+                let m = normal_limit - 1;
+                if m > 0 {
+                    let lo = base as u64;
+                    let hi = t_max as u64;
+                    let width = hi.saturating_sub(lo);
+                    for i in 0..m {
+                        let a = lo + (width * i as u64) / m as u64;
+                        let b = if i + 1 == m {
+                            hi
+                        } else {
+                            let e = lo + (width * (i + 1) as u64) / m as u64;
+                            e.saturating_sub(1).max(a)
+                        };
+                        normal_targets.push(rand_range(&mut rng, a as u32, b as u32));
+                    }
+                }
+                normal_targets.sort_unstable();
+            }
+            normal_targets
+        }
+        let (t_min, t_max, split) = (5_000u32, 150_000u32, 30_000u32);
+        for seed in 0..50u64 {
+            let plan = GameSamplePlan::new(seed, 3, t_min, t_max, split);
+            assert_eq!(plan.normal_targets.len(), 3, "seed {seed}");
+            let early: Vec<u32> = plan
+                .normal_targets
+                .iter()
+                .copied()
+                .filter(|&t| t >= t_min && t <= split)
+                .collect();
+            let late: Vec<u32> = plan
+                .normal_targets
+                .iter()
+                .copied()
+                .filter(|&t| t >= split && t <= t_max)
+                .collect();
+            assert_eq!(early.len(), 1, "seed {seed}: targets {:?}", plan.normal_targets);
+            assert_eq!(late.len(), 2, "seed {seed}: targets {:?}", plan.normal_targets);
+            assert!(
+                plan.normal_targets.windows(2).all(|w| w[0] <= w[1]),
+                "targets must be sorted: seed {seed} {:?}",
+                plan.normal_targets
+            );
+            // Default (0) and any value <= t_min preserve the exact legacy target sequence.
+            let plan0 = GameSamplePlan::new(seed, 3, t_min, t_max, 0);
+            let plan_le = GameSamplePlan::new(seed, 3, t_min, t_max, t_min);
+            let legacy = legacy_plan(seed, 3, t_min, t_max);
+            assert_eq!(plan0.normal_targets, legacy, "seed {seed}: late=0 diverged from legacy");
+            assert_eq!(plan_le.normal_targets, legacy, "seed {seed}: late=t_min diverged from legacy");
+            // normal_limit = 2 splits 1/1.
+            let plan2 = GameSamplePlan::new(seed, 2, t_min, t_max, split);
+            assert_eq!(plan2.normal_targets.len(), 2, "seed {seed}");
+            let early2 = plan2.normal_targets.iter().filter(|&&t| t <= split).count();
+            let late2 = plan2.normal_targets.iter().filter(|&&t| t >= split).count();
+            assert_eq!((early2, late2), (1, 1), "seed {seed}: targets {:?}", plan2.normal_targets);
+        }
+        // late_normal_min_t <= t_min also keeps the legacy stream for normal_limit = 1.
+        for seed in 0..10u64 {
+            assert_eq!(
+                GameSamplePlan::new(seed, 1, t_min, t_max, 0).normal_targets,
+                legacy_plan(seed, 1, t_min, t_max)
+            );
+        }
+    }
+
+    #[test]
+    fn boundary_sample_stratified_options_tags_and_stats() {
+        let _guard = CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = prepare_test_cfg();
+        v3core::cfg::set("V3_TIMECAP", Some("20000"));
+        v3core::cfg::set("V3_TRIG", Some("3"));
+        v3core::cfg::set("V3_TRIG_MIN", Some("0"));
+        v3core::cfg::set("V3_CAND_STACK_NODES", Some("200"));
+        v3core::cfg::set("V3_CAND_ABORT_NODES", Some("200"));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/modefork_tests")
+            .join(format!("boundary_strat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut args = near_test_args(root.clone(), None);
+        args.games = 4;
+        args.threads = 1;
+        args.seed0 = 7;
+        args.opp = "mix".into();
+        args.k = 1;
+        args.horizon_ms = 500;
+        args.rollout_nodes = 100;
+        args.max_per_game = 8;
+        args.kinds = Kinds::Both;
+        args.normal_t_min = 0;
+        args.normal_t_max = 60_000;
+        args.late_normal_min_t = 30_000;
+        args.max_per_stack = 1;
+        args.early_start_prob = 0.5;
+        args.rand_stack_sp = true;
+        args.score = ScoreMode::Emp;
+        args.agree = false;
+        args.boundary_sample = true;
+        args.start_rule_limit = 50;
+        args.fire_rule_limit = 4;
+        args.stack_min_sp = 2;
+        args.rollout_no_new_start = true;
+        args.rollout_pred_stride = 1;
+        args.rollout_surv_min_h = 0;
+        args.opp_pred_stride = 2;
+        let (r, log) = run_full(&args).expect("stratified boundary sample run");
+        assert!(r.positions > 0, "no positions sampled");
+        assert_eq!(r.positions, r.records as u64);
+        assert_eq!(r.forced_fallback, 0, "boundary run had forced fallbacks");
+        assert_eq!(r.forced_miss, 0, "boundary run had forced misses");
+
+        // Every PosStat carries a non-zero opponent tag matching the per-seed mix spec.
+        for p in &log {
+            let seed = args.seed0 + p.game as u64;
+            let spec = opp_spec_for(&args.opp, seed);
+            assert_eq!(p.opp_tag, azdata::opp_tag_from_spec(&spec), "game {}", p.game);
+            assert_ne!(p.opp_tag & 0b111, 0, "game {} tag is zero", p.game);
+        }
+        // Every .azd record carries the matching non-zero FLAG_OPP_MASK tag.
+        let files = shard_files(&root);
+        assert_eq!(files.len(), 1, "expected one shard, got {files:?}");
+        let b = std::fs::read(&files[0]).unwrap();
+        let mut off = azdata::HEADER_BYTES;
+        let mut nrec = 0usize;
+        while off < b.len() {
+            let n_cands = u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize;
+            let flags = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap());
+            let game_id = u32::from_le_bytes(b[off + 20..off + 24].try_into().unwrap()) as usize;
+            let tag = (flags & azdata::FLAG_OPP_MASK) >> azdata::FLAG_OPP_SHIFT;
+            assert_ne!(tag, 0, "record game {game_id} has no opponent tag (flags {flags:#x})");
+            let spec = opp_spec_for(&args.opp, args.seed0 + game_id as u64);
+            assert_eq!(tag, azdata::opp_tag_from_spec(&spec), "record game {game_id}");
+            off += 28 + 4 * N_AUX + 4 * STATE + 4 * n_cands * CAND + 4 * n_cands;
+            if flags & FLAG_HAS_CAND_WDL != 0 {
+                off += 12 * n_cands;
+            }
+            nrec += 1;
+        }
+        assert_eq!(off, b.len(), "trailing bytes in shard");
+        assert_eq!(nrec as u64, r.records, "record count mismatch");
+
+        // At most one regular Stack sample per observed stack cycle (a cycle starts at each
+        // StartStack-ruled NormalStart sample; start_rule_limit is high enough that none are missed).
+        let mut by_game: BTreeMap<usize, Vec<&PosStat>> = BTreeMap::new();
+        for p in &log {
+            by_game.entry(p.game).or_default().push(p);
+        }
+        let mut n_regular_stack = 0usize;
+        let mut n_start_marks = 0usize;
+        for (game, ps) in &by_game {
+            let mut reg_in_cycle = 0usize;
+            for p in ps {
+                if p.kind == Kind::NormalStart && p.rule_mode == CandMode::StartStack {
+                    reg_in_cycle = 0;
+                    n_start_marks += 1;
+                }
+                if p.kind == Kind::StackStep && p.rule_mode == CandMode::Stack {
+                    reg_in_cycle += 1;
+                    n_regular_stack += 1;
+                    assert!(
+                        reg_in_cycle <= 1,
+                        "game {game} has {reg_in_cycle} regular Stack samples in one stack cycle"
+                    );
+                }
+            }
+        }
+        assert!(n_regular_stack > 0, "run did not exercise regular Stack samples");
+        assert!(n_start_marks > 0, "run did not exercise StartStack markers");
+
+        // CLOCK_STATS lines are well formed and internally consistent.
+        let cl = clock_stats_lines(&log);
+        assert_eq!(cl.len(), 3);
+        assert!(cl[0].starts_with("CLOCK_STATS kind=all total="));
+        assert!(cl[1].starts_with("CLOCK_STATS kind=normal_start total="));
+        assert!(cl[1].contains("start_rule_lt5=") && cl[1].contains("start_rule_ge5="));
+        assert!(cl[2].starts_with("CLOCK_STATS kind=stack_step total="));
+        let parse_kv = |line: &str| -> HashMap<String, String> {
+            line.split_whitespace()
+                .filter_map(|tok| tok.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let all_kv = parse_kv(&cl[0]);
+        assert_eq!(
+            all_kv["total"].parse::<usize>().unwrap(),
+            log.len(),
+            "CLOCK_STATS all total"
+        );
+        assert_eq!(
+            all_kv["lt30"].parse::<usize>().unwrap() + all_kv["ge30"].parse::<usize>().unwrap(),
+            log.len()
+        );
+        let ns_kv = parse_kv(&cl[1]);
+        let n_ns = log.iter().filter(|p| p.kind == Kind::NormalStart).count();
+        assert_eq!(ns_kv["total"].parse::<usize>().unwrap(), n_ns);
+        let ss_kv = parse_kv(&cl[2]);
+        let n_ss = log.iter().filter(|p| p.kind == Kind::StackStep).count();
+        assert_eq!(ss_kv["total"].parse::<usize>().unwrap(), n_ss);
+
+        // OPP_COUNTS and OPP_EMP_STATS / OPP_PAIR_STATS lines are well formed.
+        let ol = opp_stats_lines(&log, args.lambda);
+        assert!(ol[0].starts_with("OPP_COUNTS switch="));
+        let oc = parse_kv(&ol[0]);
+        for key in ["switch", "prod", "atk", "openren", "unknown", "ren_pct", "nonren_pct"] {
+            assert!(oc.contains_key(key), "OPP_COUNTS missing {key}: {}", ol[0]);
+        }
+        assert_eq!(
+            oc["switch"].parse::<usize>().unwrap()
+                + oc["prod"].parse::<usize>().unwrap()
+                + oc["atk"].parse::<usize>().unwrap()
+                + oc["openren"].parse::<usize>().unwrap()
+                + oc["unknown"].parse::<usize>().unwrap(),
+            log.len()
+        );
+        assert_eq!(oc["unknown"].parse::<usize>().unwrap(), 0);
+        let ren_n = log
+            .iter()
+            .filter(|p| p.opp_tag == azdata::OPP_TAG_SWITCH || p.opp_tag == azdata::OPP_TAG_OPENREN)
+            .count();
+        let nonren_n = log
+            .iter()
+            .filter(|p| p.opp_tag == azdata::OPP_TAG_PROD || p.opp_tag == azdata::OPP_TAG_ATK)
+            .count();
+        assert_eq!(
+            oc["switch"].parse::<usize>().unwrap() + oc["openren"].parse::<usize>().unwrap(),
+            ren_n
+        );
+        assert_eq!(
+            oc["prod"].parse::<usize>().unwrap() + oc["atk"].parse::<usize>().unwrap(),
+            nonren_n
+        );
+        for (group, count) in [("ren", ren_n), ("nonren", nonren_n)] {
+            let emp: Vec<&String> = ol
+                .iter()
+                .filter(|l| l.starts_with(&format!("OPP_EMP_STATS opp_group={group} ")))
+                .collect();
+            let pair: Vec<&String> = ol
+                .iter()
+                .filter(|l| l.starts_with(&format!("OPP_PAIR_STATS opp_group={group} ")))
+                .collect();
+            if count > 0 {
+                assert!(!emp.is_empty(), "missing OPP_EMP_STATS for non-empty group {group}");
+                assert!(!pair.is_empty(), "missing OPP_PAIR_STATS for non-empty group {group}");
+                for l in emp.iter().chain(pair.iter()) {
+                    let kv = parse_kv(l);
+                    assert_eq!(kv.get("opp_group").map(String::as_str), Some(group));
+                    assert!(kv.get("n").is_some() || kv.get("positions").is_some());
+                }
+            } else {
+                assert!(emp.is_empty() && pair.is_empty(), "empty group {group} must not print stats");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        restore_cfg(&saved);
     }
 }

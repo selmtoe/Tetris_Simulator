@@ -208,17 +208,27 @@ pub mod switch {
 
     /// Candidate scope of a chooser (`V3_VNET_SCOPE`): `All` = every mode's candidate list (legacy),
     /// `Mode` = only Normal/Stack decisions and only the minimal mode-relevant candidates,
+    /// `ModeStart` = only Normal decisions (minimal mode list), `ModeStack` = only Stack decisions,
     /// `Normal` = only Normal/Done decisions (no stack candidates).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum CandScope { All, Mode, Normal }
+    pub enum CandScope { All, Mode, ModeStart, ModeStack, Normal }
     impl CandScope {
         pub fn parse(s: &str) -> Result<CandScope, String> {
             match s.trim().to_ascii_lowercase().as_str() {
                 "" | "all" => Ok(CandScope::All),
                 "mode" => Ok(CandScope::Mode),
+                "mode_start" => Ok(CandScope::ModeStart),
+                "mode_stack" => Ok(CandScope::ModeStack),
                 "normal" => Ok(CandScope::Normal),
-                other => Err(format!("V3_VNET_SCOPE: expected all|mode|normal, got {other:?}")),
+                other => Err(format!(
+                    "V3_VNET_SCOPE: expected all|mode|mode_start|mode_stack|normal, got {other:?}"
+                )),
             }
+        }
+        /// True for the minimal mode-candidate scopes (`Mode`, `ModeStart`, `ModeStack`); they build
+        /// the exact same minimal candidate lists, only the set of modes that use the chooser differs.
+        pub fn is_mode_like(self) -> bool {
+            matches!(self, CandScope::Mode | CandScope::ModeStart | CandScope::ModeStack)
         }
     }
 
@@ -365,7 +375,12 @@ pub mod switch {
         /// [`Mode` as usize]): [decisions, background hits, pre-searched nodes (all), effective
         /// nodes (all), pre-searched nodes (hits), effective nodes (hits)]. Filled only by the
         /// paced driver, so it stays all-zero on the bit-identical path.
-        pub pace: [[u64; 6]; 4] }
+        pub pace: [[u64; 6]; 4],
+        /// Candidate-path override telemetry: `ov[rule_mode][chosen_mode]` counts decisions where the
+        /// chooser picked a candidate whose mode differs from the production rule's. Mode indices are
+        /// `CandMode` (0=Normal, 1=StartStack, 2=Stack, 3=Fire, 4=Ren, 5=Abort, 6=Pc). All zero on the
+        /// production path (no chooser -> `choose_with_candidates` is never called).
+        pub ov: [[u32; 7]; 7] }
 
     /// Plays `normal`; from decision `at` on (if Some) it stacks with `stack` until the 4-wide fuel reaches
     /// `target` rows, the stack gets too high, or `max_pieces` were stacked; then `normal` again.
@@ -1333,11 +1348,11 @@ pub mod switch {
             match self.mode {
                 Mode::Normal | Mode::Done => {
                     let (mut norm, tree) = self.cand_normal_list_tree(v);
-                    if scope == CandScope::Mode && norm.len() > 1 { norm.truncate(1); }
+                    if scope.is_mode_like() && norm.len() > 1 { norm.truncate(1); }
                     out.append(&mut norm);
                     tree_opt = tree;
                     if self.mode == Mode::Normal && scope != CandScope::Normal {
-                        let k = if scope == CandScope::Mode { 1 } else { cand_env_usize("V3_CAND_STACK_K", 2) };
+                        let k = if scope.is_mode_like() { 1 } else { cand_env_usize("V3_CAND_STACK_K", 2) };
                         let well = self.cand_start_well(v);
                         let cap = cand_env_usize("V3_CAND_STACK_NODES", 6000);
                         if let Some((s, plan, chosen)) = self.stack_search_capped(v, well, cap) {
@@ -1351,7 +1366,7 @@ pub mod switch {
                 Mode::Stack => {
                     let mut well = self.stack.w.st_well as i32;
                     if !(0..=6).contains(&well) { well = self.cand_start_well(v); }
-                    let k = if scope == CandScope::Mode { 1 } else { cand_env_usize("V3_CAND_STACK_K", 4) };
+                    let k = if scope.is_mode_like() { 1 } else { cand_env_usize("V3_CAND_STACK_K", 4) };
                     let cap = cand_env_usize("V3_CAND_STACK_NODES", 6000);
                     let st = self.stack_search_capped(v, well, cap);
                     if let Some((s, plan, chosen)) = st.as_ref() {
@@ -2488,7 +2503,7 @@ pub mod switch {
                             };
                             normal_keep = tree_tmp;
                             norm = match normal_keep.as_ref() {
-                                Some(k) if scope == CandScope::Mode => {
+                                Some(k) if scope.is_mode_like() => {
                                     let c = match self.normal.as_any().and_then(|a| a.downcast_ref::<CcStyleBot>()) {
                                         Some(cc) => self.normal_single_cand(v, cc, Some(&k.0), k.1, CandMode::Normal),
                                         None => crate::cands::move_cand(v, &k.1, CandMode::Normal, None, cp_opt.as_ref(), 0.0),
@@ -2500,10 +2515,10 @@ pub mod switch {
                             };
                         }
                         let tree_ref = if rule_start { tree_clone.as_ref() } else { normal_keep.as_ref().map(|b| &b.0) };
-                        if scope == CandScope::Mode && norm.len() > 1 { norm.truncate(1); }
+                        if scope.is_mode_like() && norm.len() > 1 { norm.truncate(1); }
                         out.append(&mut norm);
                         if self.mode == Mode::Normal && allow_trigger && scope != CandScope::Normal {
-                            let k = if scope == CandScope::Mode { 1 } else { cand_env_usize("V3_CAND_STACK_K", 2) };
+                            let k = if scope.is_mode_like() { 1 } else { cand_env_usize("V3_CAND_STACK_K", 2) };
                             let well = self.cand_start_well(v);
                             let budget = if rule_start { if timed { self.stack.nodes.min(TIMED_STACK_NODES) } else { self.stack.nodes } } else { cand_env_usize("V3_CAND_STACK_NODES", 6000) };
                             if let Some((s, plan, chosen)) = self.stack_search_capped(v, well, budget) {
@@ -2551,7 +2566,7 @@ pub mod switch {
                         let me = v.me;
                         let raw_well = self.stack.w.st_well as i32;
                         let well = if (0..=6).contains(&raw_well) { raw_well } else { self.cand_start_well(v) };
-                        let stack_k = if scope == CandScope::Mode { 1 } else { cand_env_usize("V3_CAND_STACK_K", 4) };
+                        let stack_k = if scope.is_mode_like() { 1 } else { cand_env_usize("V3_CAND_STACK_K", 4) };
                         let p = v3core::features::plan_floor(&me.board, 4, Some(well));
                         // V3_DEADMAX: broken stack -> Normal play (no start trigger on this decision)
                         if let Some(dk) = v3core::cfg::var("V3_DEADMAX").ok().and_then(|x| x.parse::<i32>().ok()) {
@@ -2569,7 +2584,7 @@ pub mod switch {
                             drop(i);
                             self.mode = Mode::Ren;
                             stack_kind = 2;
-                            if scope == CandScope::Mode {
+                            if scope.is_mode_like() {
                                 self.n += 1;
                                 return self.ren_move(v, spec);
                             }
@@ -2919,6 +2934,13 @@ pub mod switch {
             };
             let chosen_mode = out[idx].1.mode;
             let chosen_mv = out[idx].0;
+            if forced.is_none() && idx != rule && rule < out.len() && idx < out.len() {
+                let rm = out[rule].1.mode as usize;
+                let cm = chosen_mode as usize;
+                if rm < 7 && cm < 7 {
+                    self.info.lock().unwrap().ov[rm][cm] += 1;
+                }
+            }
             if ren_extra_for_normal && chosen_mode != CandMode::Ren { self.ren_wait = self.ren_wait.saturating_add(1); }
             let keep_saved = if stack_kind == 1 && chosen_mode == CandMode::Stack { self.stack.keep.take() } else { None };
             self.picked_wait = out[idx].1.plan.clone();

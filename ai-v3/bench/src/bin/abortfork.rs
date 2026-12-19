@@ -101,9 +101,10 @@ fn main() {
     // nodes (hits)], summed over every finished game of this run and printed to stderr at the end.
     let pace = bench::switch::pace_cfg();
     let pace_tot = Arc::new(Mutex::new([[0u64; 6]; 4]));
+    let ov_tot = Arc::new(Mutex::new([[0u64; 7]; 7]));
     let mut hs = Vec::new();
     for _ in 0..threads {
-        let (me, opp, next, rows, games, done, pace_tot) = (me.clone(), opp.clone(), next.clone(), rows.clone(), games.clone(), done.clone(), pace_tot.clone());
+        let (me, opp, next, rows, games, done, pace_tot, ov_tot) = (me.clone(), opp.clone(), next.clone(), rows.clone(), games.clone(), done.clone(), pace_tot.clone(), ov_tot.clone());
         let cxf = cxf.clone();
         hs.push(std::thread::spawn(move || loop {
             let i = next.fetch_add(1, Ordering::SeqCst) as u64;
@@ -117,6 +118,10 @@ fn main() {
             {
                 let mut tot = pace_tot.lock().unwrap();
                 for m in 0..4 { for k in 0..6 { tot[m][k] += info.pace[m][k]; } }
+            }
+            {
+                let mut tot = ov_tot.lock().unwrap();
+                for rm in 0..7 { for cm in 0..7 { tot[rm][cm] += info.ov[rm][cm] as u64; } }
             }
             // moments: sp = 1, 1 + stride, ... (sp counts the piece being placed), at most max_ps per stack
             let mut moments: Vec<(u32, u32, u32, Vec<f32>)> = Vec::new();
@@ -202,6 +207,18 @@ fn main() {
         }));
     }
     for h in hs { h.join().unwrap(); }
+    {
+        let ov = *ov_tot.lock().unwrap();
+        let total: u64 = ov.iter().flatten().sum();
+        if total > 0 {
+            let named = ov[0][1] + ov[1][0] + ov[2][3] + ov[3][2] + ov[2][5] + ov[3][5] + ov[5][2] + ov[5][3];
+            let other = total - named;
+            eprintln!(
+                "OVERRIDES total={total} N->SS={} SS->N={} St->Fi={} Fi->St={} St->Ab={} Fi->Ab={} Ab->St={} Ab->Fi={} other={}",
+                ov[0][1], ov[1][0], ov[2][3], ov[3][2], ov[2][5], ov[3][5], ov[5][2], ov[5][3], other
+            );
+        }
+    }
     if let Some(p) = pace {
         let tot = pace_tot.lock().unwrap();
         eprintln!("PACE bg={} fg={} total={} (node-budget emulation of the browser timed+background path)", p.bg, p.fg, p.total);

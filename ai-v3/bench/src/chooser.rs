@@ -35,7 +35,7 @@ pub struct VNetChooser {
     pub pol_w: f32,
     /// loss-rate safety guard (`V3_VNET_MAX_DLOSS`, default 0.02)
     pub max_dloss: f32,
-    /// candidate scope (`V3_VNET_SCOPE`: all | mode | normal)
+    /// candidate scope (`V3_VNET_SCOPE`: all | mode | mode_start | mode_stack | normal)
     pub scope: CandScope,
     /// allow non-rule `CandMode::Pc` candidates (`V3_VNET_PC`, default true)
     pub allow_pc: bool,
@@ -180,6 +180,8 @@ impl ModeChooser for VNetChooser {
         match self.scope {
             CandScope::All => true,
             CandScope::Mode => matches!(mode, Mode::Normal | Mode::Stack),
+            CandScope::ModeStart => mode == Mode::Normal,
+            CandScope::ModeStack => mode == Mode::Stack,
             CandScope::Normal => matches!(mode, Mode::Normal | Mode::Done),
         }
     }
@@ -429,6 +431,8 @@ pub(crate) mod tests {
             match self.scope {
                 CandScope::All => true,
                 CandScope::Mode => matches!(mode, Mode::Normal | Mode::Stack),
+                CandScope::ModeStart => mode == Mode::Normal,
+                CandScope::ModeStack => mode == Mode::Stack,
                 CandScope::Normal => matches!(mode, Mode::Normal | Mode::Done),
             }
         }
@@ -1032,6 +1036,261 @@ pub(crate) mod tests {
             "excluded Pc leaves the Normal score with zero policy term");
         ch_pol.allow_pc = false;
         let _ = ch_pol.scores(&v, &tools, &cands);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct RecordingVNetChooser {
+        inner: VNetChooser,
+        seen: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, CandMode, CandMode)>>>,
+    }
+    impl ModeChooser for RecordingVNetChooser {
+        fn choose_mode(&mut self, v: &View, at: ModeAt, n: u32, rule: Mode) -> Mode {
+            self.inner.choose_mode(v, at, n, rule)
+        }
+        fn wants_candidates(&self) -> bool {
+            self.inner.wants_candidates()
+        }
+        fn candidate_scope(&self) -> CandScope {
+            self.inner.candidate_scope()
+        }
+        fn wants_candidates_in(&self, mode: Mode, n: u32) -> bool {
+            self.inner.wants_candidates_in(mode, n)
+        }
+        fn choose_candidate(&mut self, v: &View, tools: &Tools, n: u32, cands: &[Cand], rule: usize) -> Option<usize> {
+            let p = self.inner.choose_candidate(v, tools, n, cands, rule);
+            let idx = p.filter(|&i| i < cands.len()).unwrap_or(rule);
+            *self.seen.lock().unwrap() = Some((rule, idx, cands[rule].1.mode, cands[idx].1.mode));
+            p
+        }
+        fn box_clone(&self) -> Box<dyn ModeChooser> {
+            Box::new(RecordingVNetChooser { inner: self.inner.clone(), seen: self.seen.clone() })
+        }
+    }
+
+    #[test]
+    fn mode_subscopes_production_parity_and_override_telemetry() {
+        // ---- CandScope::parse / is_mode_like / wants_candidates_in ----
+        assert_eq!(CandScope::parse("mode_start"), Ok(CandScope::ModeStart));
+        assert_eq!(CandScope::parse("mode_stack"), Ok(CandScope::ModeStack));
+        assert_eq!(CandScope::parse("  MODE_START "), Ok(CandScope::ModeStart));
+        assert_eq!(CandScope::parse("Mode_Stack"), Ok(CandScope::ModeStack));
+        let err = CandScope::parse("typo").unwrap_err().to_string();
+        assert!(err.contains("all|mode|mode_start|mode_stack|normal"), "error message: {err}");
+        assert!(CandScope::ModeStart.is_mode_like());
+        assert!(CandScope::ModeStack.is_mode_like());
+        assert!(CandScope::Mode.is_mode_like());
+        assert!(!CandScope::All.is_mode_like());
+        assert!(!CandScope::Normal.is_mode_like());
+
+        let mut ch = VNetChooser::new(VNet::from_bytes(&random_weights_bytes(19)).unwrap(), 3.0, 0.0);
+        ch.scope = CandScope::ModeStart;
+        assert!(ch.wants_candidates_in(Mode::Normal, 0), "ModeStart must run in Normal");
+        for m in [Mode::Stack, Mode::Ren, Mode::Done] {
+            assert!(!ch.wants_candidates_in(m, 0), "ModeStart must skip {m:?}");
+        }
+        ch.scope = CandScope::ModeStack;
+        assert!(ch.wants_candidates_in(Mode::Stack, 0), "ModeStack must run in Stack");
+        for m in [Mode::Normal, Mode::Ren, Mode::Done] {
+            assert!(!ch.wants_candidates_in(m, 0), "ModeStack must skip {m:?}");
+        }
+
+        // weights file for the env-driven chooser path
+        let dir = std::env::temp_dir().join(format!("v3az_subscope_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("random.az");
+        std::fs::write(&path, random_weights_bytes(11)).unwrap();
+        let path_s = path.to_str().unwrap().to_string();
+
+        let _g = crate::cfg_lock();
+        let keys = ["V3_FC_THETA", "V3_CX_FC", "V3_VNET", "V3_VNET_EPS", "V3_VNET_SCOPE", "V3_VNET_WAIT",
+            "V3_REUSE", "V3_SURV", "V3_PLAN", "V3_PLANW", "V3_PRED", "V3_TRIG", "V3_RETRIG", "V3_DEADMAX",
+            "V3_SABORT", "V3_FIRE", "V3_TIMECAP", "V3_THETA", "V3_CAND_STACK_K", "V3_CAND_STACK_NODES",
+            "V3_CAND_ABORT_NODES", "V3_PACE", "V3_RESTARTS", "V3_REND", "V3_REXEC", "V3_STRICT"];
+        let saved = save_cfg(&keys);
+        let zero_theta = zero_theta_json();
+        v3core::cfg::set("V3_FC_THETA", Some(&zero_theta));
+        v3core::cfg::set("V3_CX_FC", Some("0"));
+        v3core::cfg::set("V3_THETA", None);
+        v3core::cfg::set("V3_VNET", None);
+        v3core::cfg::set("V3_VNET_EPS", None);
+        v3core::cfg::set("V3_VNET_SCOPE", None);
+        v3core::cfg::set("V3_VNET_WAIT", Some("0"));
+        v3core::cfg::set("V3_TIMECAP", Some("2000"));
+        v3core::cfg::set("V3_REUSE", Some("1"));
+        for k in ["V3_SURV", "V3_PLAN", "V3_PLANW", "V3_PRED", "V3_TRIG", "V3_FIRE", "V3_DEADMAX",
+                  "V3_SABORT", "V3_RETRIG", "V3_REND", "V3_PACE", "V3_STRICT"] {
+            v3core::cfg::set(k, None);
+        }
+        v3core::cfg::set("V3_CAND_STACK_NODES", Some("200"));
+        v3core::cfg::set("V3_CAND_ABORT_NODES", Some("200"));
+
+        // ---- Spy call gating for ModeStart / ModeStack in every mode ----
+        let spy_called = |scope: CandScope, mode: Mode| -> bool {
+            let mut st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            if mode == Mode::Ren {
+                for y in 0..4 { st[0].board.rows[y] = 1023 ^ (1 << 3); }
+                st[0].current = Piece::I;
+                st[0].queue = vec![Piece::I, Piece::O, Piece::T, Piece::L, Piece::J];
+                st[0].seen = vec![Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z];
+            }
+            let (mut sw, _) = make_switch("own1#ren=20", 600, 99, None, 20);
+            sw.seed_game(4242);
+            match mode {
+                Mode::Stack => { sw.mode = Mode::Stack; sw.sp = 0; sw.stack.w.st_well = 3; }
+                Mode::Ren => { sw.mode = Mode::Ren; sw.ren_started = false; sw.ren_wait = 0; sw.stack.w.st_well = 3; }
+                Mode::Done => { sw.mode = Mode::Done; }
+                Mode::Normal => {}
+            }
+            let rule = std::sync::Arc::new(std::sync::Mutex::new(usize::MAX));
+            let (spy, cands_spy) = spy_cands(scope, |c| Some(0.min(c.len().saturating_sub(1))), rule);
+            sw.chooser = Some(spy);
+            let v = View { me: &st[0], opp: &st[1], now: 0 };
+            let _ = sw.choose(&v);
+            let called = !cands_spy.lock().unwrap().is_empty();
+            called
+        };
+        assert!(spy_called(CandScope::ModeStart, Mode::Normal), "ModeStart must call choose_candidate in Normal");
+        assert!(!spy_called(CandScope::ModeStart, Mode::Stack), "ModeStart must skip Stack");
+        assert!(!spy_called(CandScope::ModeStart, Mode::Ren), "ModeStart must skip Ren");
+        assert!(!spy_called(CandScope::ModeStart, Mode::Done), "ModeStart must skip Done");
+        assert!(!spy_called(CandScope::ModeStack, Mode::Normal), "ModeStack must skip Normal");
+        assert!(spy_called(CandScope::ModeStack, Mode::Stack), "ModeStack must call choose_candidate in Stack");
+        assert!(!spy_called(CandScope::ModeStack, Mode::Ren), "ModeStack must skip Ren");
+        assert!(!spy_called(CandScope::ModeStack, Mode::Done), "ModeStack must skip Done");
+
+        // ---- Production parity at V3_VNET_EPS=1e6 for both sub-scopes ----
+        let set_env = |vnet: Option<&str>, scope: &str| {
+            v3core::cfg::set("V3_VNET", vnet);
+            v3core::cfg::set("V3_VNET_EPS", if vnet.is_some() { Some("1000000") } else { None });
+            v3core::cfg::set("V3_VNET_SCOPE", if vnet.is_some() { Some(scope) } else { None });
+        };
+        let step = |st: &mut [PlayerState; 2], m: Option<Move>, t: u32| {
+            if let Some(mv) = m {
+                let (_, lock) = v3core::game::apply_move(&mut st[0], &mv, t * 400);
+                let mut om = Vec::new();
+                v3core::movegen::gen_moves(&st[1].board, st[1].current, st[1].hold, st[1].queue.first().copied(), true, &mut om);
+                if let Some(&o) = om.first() { v3core::game::apply_move(&mut st[1], &o, t * 400); }
+                st[0].ready_at = lock; st[1].ready_at = lock; st[0].last_lock = lock; st[1].last_lock = lock;
+            }
+        };
+        // run_seq returns (moves, modes, ov_all_zero)
+        let play = |vnet: Option<&str>, scope: &str| -> (Vec<Option<Move>>, Vec<Mode>, bool) {
+            set_env(vnet, scope);
+            let (mut sw, info) = make_switch("own1#ren=20", 600, 99, None, 20);
+            sw.seed_game(4242);
+            let mut st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            let (mut ms, mut modes) = (Vec::new(), Vec::new());
+            for t in 0..8u32 {
+                let view = View { me: &st[0], opp: &st[1], now: t * 400 };
+                let m = sw.choose(&view);
+                ms.push(m); modes.push(sw.mode);
+                step(&mut st, m, t);
+            }
+            let i = info.lock().unwrap();
+            let ov_zero = i.ov.iter().all(|row| row.iter().all(|&x| x == 0));
+            (ms, modes, ov_zero)
+        };
+        let stack_run = |vnet: Option<&str>, scope: &str| -> (Vec<Option<Move>>, Vec<Mode>, bool) {
+            set_env(vnet, scope);
+            let (mut sw, info) = make_switch("own1#ren=20", 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Stack; sw.sp = 0; sw.stack.w.st_well = 3;
+            let mut st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            let (mut ms, mut modes) = (Vec::new(), Vec::new());
+            for t in 0..6u32 {
+                let view = View { me: &st[0], opp: &st[1], now: t * 400 };
+                let m = sw.choose(&view);
+                ms.push(m); modes.push(sw.mode);
+                step(&mut st, m, t);
+            }
+            let i = info.lock().unwrap();
+            let ov_zero = i.ov.iter().all(|row| row.iter().all(|&x| x == 0));
+            (ms, modes, ov_zero)
+        };
+        let ren_run = |vnet: Option<&str>, scope: &str| -> (Vec<Option<Move>>, Vec<Mode>, bool) {
+            set_env(vnet, scope);
+            let (mut sw, info) = make_switch("own1#ren=20", 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Ren; sw.ren_started = false; sw.ren_wait = 0; sw.stack.w.st_well = 3;
+            let mut st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            for y in 0..4 { st[0].board.rows[y] = 1023 ^ (1 << 3); }
+            st[0].current = Piece::I;
+            st[0].queue = vec![Piece::I, Piece::O, Piece::T, Piece::L, Piece::J];
+            st[0].seen = vec![Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z];
+            let (mut ms, mut modes) = (Vec::new(), Vec::new());
+            for t in 0..6u32 {
+                let view = View { me: &st[0], opp: &st[1], now: t * 400 };
+                let m = sw.choose(&view);
+                ms.push(m); modes.push(sw.mode);
+                step(&mut st, m, t);
+            }
+            let i = info.lock().unwrap();
+            let ov_zero = i.ov.iter().all(|row| row.iter().all(|&x| x == 0));
+            (ms, modes, ov_zero)
+        };
+        let (n_prod, n_prod_modes, _) = play(None, "mode");
+        for scope in ["mode_start", "mode_stack"] {
+            let (m, modes, ov_zero) = play(Some(&path_s), scope);
+            assert_eq!(m, n_prod, "Normal sequence with scope {scope} + eps=1e6 must match production");
+            assert_eq!(modes, n_prod_modes, "Normal sequence modes with scope {scope} must match production");
+            assert!(ov_zero, "Normal sequence with scope {scope} + eps=1e6 must not record overrides");
+        }
+        let (s_prod, s_prod_modes, _) = stack_run(None, "mode");
+        for scope in ["mode_start", "mode_stack"] {
+            let (m, modes, ov_zero) = stack_run(Some(&path_s), scope);
+            assert_eq!(m, s_prod, "Stack sequence with scope {scope} + eps=1e6 must match production");
+            assert_eq!(modes, s_prod_modes, "Stack sequence modes with scope {scope} must match production");
+            assert!(ov_zero, "Stack sequence with scope {scope} + eps=1e6 must not record overrides");
+        }
+        assert!(s_prod_modes.iter().any(|m| *m == Mode::Stack), "Stack scenario must exercise Stack mode: {s_prod_modes:?}");
+        let (r_prod, r_prod_modes, _) = ren_run(None, "mode");
+        for scope in ["mode_start", "mode_stack"] {
+            let (m, modes, ov_zero) = ren_run(Some(&path_s), scope);
+            assert_eq!(m, r_prod, "Ren sequence with scope {scope} + eps=1e6 must match production");
+            assert_eq!(modes, r_prod_modes, "Ren sequence modes with scope {scope} must match production");
+            assert!(ov_zero, "Ren sequence with scope {scope} + eps=1e6 must not record overrides");
+        }
+
+        // ---- BranchInfo::ov exact slot on a forced override (V3_VNET_EPS=-1e6) ----
+        // Pick a deterministic random-weight net seed that actually overrides the Stack rule on this board.
+        let mut observed: Option<(usize, usize, CandMode, CandMode, [[u32; 7]; 7])> = None;
+        for seed in 1..=64u32 {
+            let (mut sw, info) = make_switch("own1#ren=20", 600, 99, None, 20);
+            sw.seed_game(4242);
+            sw.mode = Mode::Stack; sw.sp = 0; sw.stack.w.st_well = 3;
+            let mut ch = VNetChooser::new(VNet::from_bytes(&random_weights_bytes(seed)).unwrap(), 3.0, -1e6);
+            ch.max_dloss = 1e9;
+            ch.scope = CandScope::Mode;
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+            sw.chooser = Some(Box::new(RecordingVNetChooser { inner: ch, seen: seen.clone() }));
+            let st = [PlayerState::new(42, 5), PlayerState::new(43, 5)];
+            let v = View { me: &st[0], opp: &st[1], now: 0 };
+            let _ = sw.choose(&v);
+            let rec = *seen.lock().unwrap();
+            if let Some((rule, idx, rule_mode, chosen_mode)) = rec {
+                if idx != rule {
+                    observed = Some((rule, idx, rule_mode, chosen_mode, info.lock().unwrap().ov));
+                    break;
+                }
+            }
+        }
+        let (rule_idx, chosen_idx, rule_mode, chosen_mode, ov) =
+            observed.expect("no random-weight net overrode the Stack rule at eps=-1e6");
+        assert_ne!(rule_idx, chosen_idx);
+        assert_ne!(rule_mode, chosen_mode, "test scenario must change candidate mode");
+        let rm = rule_mode as usize;
+        let cm = chosen_mode as usize;
+        assert_eq!(ov[rm][cm], 1, "override must increment ov[{rm}][{cm}] exactly once: {ov:?}");
+        let total: u32 = ov.iter().flatten().sum();
+        assert_eq!(total, 1, "exactly one override slot must be set: {ov:?}");
+        let rule_names = [CandMode::Normal, CandMode::StartStack, CandMode::Stack, CandMode::Fire,
+            CandMode::Ren, CandMode::Abort, CandMode::Pc];
+        let mut tmp = ov;
+        tmp[rm][cm] = 0;
+        assert!(tmp.iter().all(|row| row.iter().all(|&x| x == 0)), "other slots must stay zero: {ov:?}");
+        assert!(rm < 7 && cm < 7 && rule_names[rm] == rule_mode && rule_names[cm] == chosen_mode);
+
+        restore_cfg(saved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
