@@ -13,9 +13,9 @@
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-29');
+importScripts('./ren-ai-wasm.js?v=ren-ai-30');
 
-const DEFAULT_WASM = './ren-ai.wasm?v=ren-ai-29';
+const DEFAULT_WASM = './ren-ai.wasm?v=ren-ai-30';
 
 let bridge = null;
 let loading = null;
@@ -60,7 +60,8 @@ function load() {
 /** `{ type: 'init', module }`: the parent already compiled the module (structured-cloneable). */
 function loadModule(module) {
     if (!loading) {
-        loading = WebAssembly.instantiate(module, {}).then(result => readyWith(new V3WasmBridge(result.instance)), error => {
+        const imports = { env: { v3_now_ms: () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) } };
+        loading = WebAssembly.instantiate(module, imports).then(result => readyWith(new V3WasmBridge(result.instance)), error => {
             self.postMessage({ type: 'error', message: String((error && error.stack) || error) });
             throw error;
         });
@@ -110,6 +111,40 @@ self.onmessage = event => {
             });
         }).catch(error => {
             self.postMessage({ type: 'error', id, message: String((error && error.stack) || error) });
+        });
+        return;
+    }
+    if (data.type === 'confirmLoad') {
+        const jobId = data.jobId | 0;
+        (bridge ? Promise.resolve(bridge) : load()).then(b => {
+            if (rulesJson !== null && rulesApplied !== rulesJson) applyRules(b, rulesJson);
+            const bytes = bytesOf(data.bytes);
+            const ok = b.confirmWorkerLoad(bytes);
+            self.postMessage({ type: 'confirmLoaded', jobId, ok });
+        }).catch(error => {
+            self.postMessage({ type: 'error', jobId, phase: 'confirmLoad', message: String((error && error.stack) || error) });
+        });
+        return;
+    }
+    if (data.type === 'confirmTask') {
+        const jobId = data.jobId | 0;
+        const k = data.k | 0;
+        (bridge ? Promise.resolve(bridge) : load()).then(b => {
+            if (rulesJson !== null && rulesApplied !== rulesJson) applyRules(b, rulesJson);
+            const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+            const r = b.confirmWorkerTask(k);
+            const ms = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
+            if (!r) {
+                self.postMessage({ type: 'error', jobId, k, phase: 'confirmTask', message: 'confirmation task failed' });
+                return;
+            }
+            self.postMessage({
+                type: 'confirmResult', jobId, k, ms,
+                utilityBits: r.utilityBits, pWinBits: r.pWinBits, pLossBits: r.pLossBits,
+                term: r.term, stillWait: r.stillWait
+            });
+        }).catch(error => {
+            self.postMessage({ type: 'error', jobId, k, phase: 'confirmTask', message: String((error && error.stack) || error) });
         });
         return;
     }

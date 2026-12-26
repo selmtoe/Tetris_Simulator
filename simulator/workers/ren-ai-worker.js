@@ -30,11 +30,19 @@
  * returned, and sample 1 is re-run if the speculative skip was wrong), so the untimed move is
  * identical to a single-worker `analyze`. When nested workers are unavailable the same steps run
  * synchronously on this worker.
+ *
+ * The helper pool has min(4, max(2, hardwareConcurrency - 1)) workers (up to 4). The deep
+ * confirmation of a search2p override is split over all of them (status 3 from the main wasm
+ * captures a serialized job; helpers run one rollout per message; the main worker applies the exact
+ * early-end rule through the wasm and replays the decision with the verdict). Helpers are spawned and
+ * their wasm is compiled at load time, so no startup cost is paid at confirmation. A missing helper
+ * pool, a slow start or a crash falls back to the one-thread blocking confirmation; late helper
+ * results of a cancelled job are ignored by job id and can never touch the next decision.
  */
 
 'use strict';
 
-importScripts('./ren-ai-wasm.js?v=ren-ai-29');
+importScripts('./ren-ai-wasm.js?v=ren-ai-30');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -60,6 +68,12 @@ const STACK_MIN_NODES = 20000;
 const SPEC_WATCHDOG_MS = 5000;
 // Give up on the helper workers when they are not ready shortly after boot.
 const SUB_READY_TIMEOUT_MS = 4000;
+// If no helper makes progress on a confirmation for this long, treat it as failed and finish locally.
+const CONFIRM_WATCHDOG_MS = 5000;
+// Anytime deep confirmation: after this long decide on the future pairs finished so far (mean gain > 0 keeps
+// the override); with fewer than CONFIRM_MIN_PAIRS the usual move is played. 0 = no cap (exact, for tests).
+const CONFIRM_CAP_MS = 350;
+const CONFIRM_MIN_PAIRS = 3;
 
 // Background thinking between moves (Cold Clear uses 8 ms slices; ~14 ms keeps preemption <=15 ms
 // while giving ~78% duty cycle under browser 4 ms timer clamping so 250 ms reaches full 120k nodes).
@@ -87,9 +101,19 @@ let rulesApplied = null;
 // one in-flight analyze request
 let active = null;
 let requestSerial = 0;
+// one in-flight external confirmation job (see runConfirmPhase)
+let currentConfirm = null;
+let confirmSerial = 0;
+// diagnostics of the last completed external confirmation (status message / tests / benchmarks)
+let lastConfirm = null;
+// incremented by abortActive() (analyze/reset/pause/stop/rechoose) so an async decision that
+// blocked in wasm (search2p) can notice that a control message arrived meanwhile and drop its move
+let controlEpoch = 0;
 
 const ready = V3WasmBridge.load().then(value => {
     bridge = value;
+    // without helpers the confirmation runs on this worker, sliced and with the same time cap
+    setExternalConfirmEnabled(true);
     spawnSubworkers();
     return value;
 });
@@ -170,18 +194,41 @@ function pushRulesToSubs() {
 
 // --- helper workers --------------------------------------------------------
 
+// Production helper count: min(4, max(2, hardwareConcurrency - 1)). A host may override this for
+// benchmarks/tests through self.__REN_AI_HELPERS__.
+function desiredHelperCount() {
+    if (typeof self !== 'undefined' && self && self.__REN_AI_HELPERS__ !== undefined) {
+        const n = Math.floor(Number(self.__REN_AI_HELPERS__));
+        if (Number.isFinite(n) && n >= 1) return Math.min(4, n);
+    }
+    const hc = (typeof self !== 'undefined' && self.navigator) ? Math.floor(Number(self.navigator.hardwareConcurrency)) : 0;
+    if (Number.isFinite(hc) && hc > 0) return Math.min(4, Math.max(2, hc - 1));
+    return 2;
+}
+
+function setExternalConfirmEnabled(on) {
+    if (bridge && bridge.setExternalConfirm && bridge.externalConfirmSupported && bridge.externalConfirmSupported()) {
+        try { bridge.setExternalConfirm(Boolean(on)); } catch (_) { /* ignore */ }
+    }
+}
+
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-29';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-30';
         const make = () => {
             const worker = new Worker('./ren-ai-subworker.js' + qs);
-            return { worker, ready: false, busy: false, dead: false };
+            return {
+                worker, ready: false, busy: false, dead: false, busyKind: null,
+                confirmLoadedJobId: 0, pendingLoadJobId: 0, confirmJobId: 0, confirmTaskK: -1
+            };
         };
-        const list = [make(), make()];
+        const list = [];
+        const count = desiredHelperCount();
+        for (let i = 0; i < count; i++) list.push(make());
         for (const sub of list) {
             sub.worker.onmessage = event => onSubMessage(sub, event.data || {});
-            sub.worker.onerror = () => killSubs();
+            sub.worker.onerror = () => onHelperWorkerError(sub);
             const init = { type: 'init', wasmUrl: './ren-ai.wasm' + qs };
             if (rulesJson !== null) init.rules = rulesJson;
             sub.worker.postMessage(init);
@@ -199,7 +246,8 @@ function spawnSubworkers() {
     }
 }
 
-function killSubs() {
+/** Terminate every helper; later confirmations run on this worker (runConfirmLocally). */
+function terminateSubs() {
     if (subs) {
         for (const sub of subs) {
             sub.dead = true;
@@ -208,9 +256,30 @@ function killSubs() {
     }
     subs = null;
     subsReady = false;
+}
+
+function killSubs() {
+    terminateSubs();
     if (active) {
         active.subFailed = true;
         if (active.onWake) active.onWake();
+    }
+}
+
+function onHelperWorkerError(sub) {
+    sub.dead = true;
+    // A helper crash makes the worker fall back to one thread (current confirmation finishes
+    // locally on the main wasm instance, future decisions run the blocking path).
+    if (currentConfirm && !currentConfirm.finished) {
+        currentConfirm.failed = true;
+        terminateSubs();
+        confirmWake(currentConfirm, 'failed');
+    } else {
+        terminateSubs();
+        if (active) {
+            active.subFailed = true;
+            if (active.onWake) active.onWake();
+        }
     }
 }
 
@@ -218,10 +287,40 @@ function onSubMessage(sub, message) {
     if (message.type === 'ready') {
         sub.ready = true;
         subsReady = Boolean(subs) && subs.every(s => s.ready);
+        if (subsReady) setExternalConfirmEnabled(true);
+        return;
+    }
+    if (message.type === 'confirmLoaded') {
+        if (sub.pendingLoadJobId === message.jobId) sub.pendingLoadJobId = 0;
+        if (message.ok) {
+            sub.confirmLoadedJobId = message.jobId;
+            if (currentConfirm && !currentConfirm.finished) {
+                armConfirmWatchdog(currentConfirm);
+                confirmWake(currentConfirm, 'loaded');
+            }
+        } else {
+            sub.dead = true;
+            onHelperWorkerError(sub);
+        }
+        return;
+    }
+    if (message.type === 'confirmResult') {
+        if (sub.busyKind === 'confirm' && sub.confirmJobId === message.jobId && sub.confirmTaskK === message.k) {
+            sub.busy = false;
+            sub.busyKind = null;
+            sub.confirmTaskK = -1;
+        }
+        if (currentConfirm && !currentConfirm.finished && currentConfirm.jobId === message.jobId) {
+            onConfirmResult(currentConfirm, message);
+        }
         return;
     }
     if (message.type === 'error') {
         sub.dead = true;
+        if (message.phase || message.jobId) {
+            onHelperWorkerError(sub);
+            return;
+        }
         if (active) {
             active.subFailed = true;
             if (active.onWake) active.onWake();
@@ -230,6 +329,7 @@ function onSubMessage(sub, message) {
     }
     if (message.type === 'ofcResult') {
         sub.busy = false;
+        sub.busyKind = null;
         if (!active || active.id !== message.id) return; // stale request
         active.onOfc(message);
     }
@@ -243,6 +343,7 @@ function idleSub() {
 function dispatchOfc(job, sub, smp, skipRng, gen) {
     if (!sub || sub.dead) return false;
     sub.busy = true;
+    sub.busyKind = 'ofc';
     sub.worker.postMessage({
         type: 'ofc',
         id: job.id,
@@ -285,6 +386,10 @@ function ensureBot(data) {
 /** Drop the in-flight request and the pending speculative / stepped search (reset/pause/stop). */
 function abortActive() {
     stopBackground();
+    controlEpoch++;
+    // A pending external confirmation must never resume / apply an old move after a control message.
+    if (currentConfirm) cancelConfirmState(currentConfirm);
+    if (bridge && bridge.confirmCancel) { try { bridge.confirmCancel(); } catch (_) { /* ignore */ } }
     if (active) {
         active.aborted = true;
         if (bot) {
@@ -294,6 +399,288 @@ function abortActive() {
         active = null;
     }
     requestSerial++;
+}
+
+// --- external deep confirmation (helper workers + exact early-end rule) ----
+
+function confirmWake(state, why) {
+    if (state.watchdog) {
+        clearTimeout(state.watchdog);
+        state.watchdog = null;
+    }
+    const w = state.wake;
+    if (w) {
+        state.wake = null;
+        w(why);
+    }
+}
+
+function armConfirmWatchdog(state) {
+    if (state.watchdog) clearTimeout(state.watchdog);
+    state.watchdog = setTimeout(() => {
+        state.watchdog = null;
+        if (state.finished || state.aborted || state.verdict) return;
+        state.failed = true;
+        terminateSubs();
+        confirmWake(state, 'timeout');
+    }, CONFIRM_WATCHDOG_MS);
+}
+
+function cancelConfirmState(state) {
+    if (!state) return;
+    state.aborted = true;
+    if (state.watchdog) {
+        clearTimeout(state.watchdog);
+        state.watchdog = null;
+    }
+    const w = state.wake;
+    if (w) {
+        state.wake = null;
+        w('abort');
+    }
+    if (currentConfirm === state) currentConfirm = null;
+}
+
+function waitConfirm(state) {
+    if (state.verdict || state.failed || state.aborted || state.job.aborted) {
+        return Promise.resolve('ready');
+    }
+    return new Promise(resolve => { state.wake = resolve; });
+}
+
+function confirmCapMs() {
+    const o = (typeof self !== 'undefined' && self) ? self.__REN_AI_CONFIRM_CAP_MS__ : undefined;
+    return o !== undefined ? Math.max(0, Number(o) || 0) : CONFIRM_CAP_MS;
+}
+
+/** Time is up: decide on the finished pairs (slot 2i = usual move, 2i + 1 = override, same future). */
+function confirmDecideNow(state) {
+    if (state.verdict || state.finished || state.aborted) return;
+    const u = new Float32Array(state.utils.buffer);
+    let gain = 0;
+    let pairs = 0;
+    for (let i = 0; i < state.nf; i++) {
+        if (((state.doneMask >>> (2 * i)) & 3) !== 3) continue;
+        gain += u[2 * i + 1] - u[2 * i];
+        pairs++;
+    }
+    state.capped = true;
+    state.pairs = pairs;
+    state.verdict = pairs >= CONFIRM_MIN_PAIRS && gain > 0 ? 1 : 2;
+    confirmWake(state, 'cap');
+}
+
+function confirmCheck(state) {
+    if (state.verdict) return state.verdict;
+    const v = bridge.confirmCheckJob(state.utils, state.doneMask);
+    if (v === 1 || v === 2) state.verdict = v;
+    return state.verdict;
+}
+
+function recordConfirmResult(state, k, utilityBits) {
+    if (k < 0 || k >= state.total) return false;
+    const bit = (1 << k) >>> 0;
+    if ((state.doneMask & bit) !== 0) return false;
+    state.utils[k] = utilityBits >>> 0;
+    state.doneMask = (state.doneMask | bit) >>> 0;
+    state.doneCount++;
+    return true;
+}
+
+function onConfirmResult(state, message) {
+    if (state.finished || state.aborted || state.verdict) return;
+    if (!recordConfirmResult(state, message.k | 0, message.utilityBits)) return;
+    const k = message.k | 0;
+    if (state.taskMs) state.taskMs[k] = Number(message.ms) || 0;
+    armConfirmWatchdog(state);
+    confirmCheck(state);
+    confirmWake(state, 'result');
+}
+
+function dispatchConfirmTasks(state) {
+    if (!subs || state.finished || state.aborted || state.failed || state.verdict) return;
+    for (const sub of subs) {
+        if (sub.dead || sub.busyKind === 'ofc' || sub.busy) continue;
+        if (sub.pendingLoadJobId === state.jobId) continue;
+        if (sub.confirmLoadedJobId !== state.jobId) continue;
+        if (state.nextK >= state.total) break;
+        const k = state.nextK++;
+        sub.busy = true;
+        sub.busyKind = 'confirm';
+        sub.confirmJobId = state.jobId;
+        sub.confirmTaskK = k;
+        try {
+            sub.worker.postMessage({ type: 'confirmTask', jobId: state.jobId, k });
+        } catch (_) {
+            sub.busy = false;
+            sub.busyKind = null;
+            sub.dead = true;
+            onHelperWorkerError(sub);
+            return;
+        }
+    }
+}
+
+/** Finish the remaining rollouts on the main wasm instance (crash/timeout fallback). */
+async function runConfirmLocally(state) {
+    if (subs) terminateSubs();
+    for (let k = 0; k < state.total && !state.verdict; k++) {
+        const bit = (1 << k) >>> 0;
+        if ((state.doneMask & bit) !== 0) continue;
+        if (state.aborted || state.job.aborted) return;
+        if (state.capMs > 0 && now() - state.t0 >= state.capMs) { confirmDecideNow(state); return; }
+        let r = null;
+        try {
+            r = bridge.confirmLocalTask(k);
+        } catch (_) {
+            r = null;
+        }
+        if (!r) { state.localError = true; return; }
+        state.localTasks++;
+        recordConfirmResult(state, k, r.utilityBits);
+        confirmCheck(state);
+        // let reset / pause / stop / retry messages in between two rollouts
+        if (!state.verdict) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+}
+
+async function fallbackOneThread(job, callFn) {
+    // Drop the captured job and run the same decision synchronously on one thread (bit-identical).
+    if (bridge && bridge.confirmCancel) bridge.confirmCancel();
+    const supported = Boolean(bridge && bridge.externalConfirmSupported && bridge.externalConfirmSupported());
+    if (supported) bridge.setExternalConfirm(false);
+    let move;
+    try {
+        move = callFn();
+        if (bridge && bridge.lastNeedsConfirm) {
+            // defensive: should never happen with external confirmation disabled
+            bridge.confirmCancel();
+            move = callFn();
+        }
+    } finally {
+        if (supported) {
+            // helpers were deliberately disabled only for this one decision
+            if (bridge.externalConfirmSupported()) bridge.setExternalConfirm(true);
+        }
+    }
+    return move;
+}
+
+function usableHelperCount() {
+    if (!subs || !subsReady) return 0;
+    let n = 0;
+    for (const s of subs) if (!s.dead && s.ready) n++;
+    return n;
+}
+
+async function runConfirmPhase(job, callFn) {
+    let state = null;
+    try {
+        const bytes = bridge.pendingConfirmJob();
+        const info = bridge.pendingConfirmInfo();
+        const helpers = usableHelperCount();
+        if (!bytes || !info || !info.nf || !info.total || !bridge.externalConfirmSupported || !bridge.externalConfirmSupported()) {
+            return await fallbackOneThread(job, callFn);
+        }
+        state = {
+            job, jobId: ++confirmSerial, bytes, nf: info.nf, total: info.total,
+            utils: new Uint32Array(128), doneMask: 0, doneCount: 0, verdict: 0,
+            failed: helpers === 0, aborted: false, finished: false, nextK: 0,
+            capMs: confirmCapMs(), capTimer: null, capped: false, pairs: 0,
+            wake: null, watchdog: null, localTasks: 0, localError: false,
+            helperCount: helpers, taskMs: new Array(info.total).fill(0), t0: now()
+        };
+        job.confirmState = state;
+        currentConfirm = state;
+        // Send the job to every healthy helper; busy helpers receive it right after their old task.
+        if (state.capMs > 0) state.capTimer = setTimeout(() => confirmDecideNow(state), state.capMs);
+        for (const sub of (helpers ? subs : [])) {
+            if (sub.dead) continue;
+            try {
+                sub.pendingLoadJobId = state.jobId;
+                sub.worker.postMessage({ type: 'confirmLoad', jobId: state.jobId, bytes });
+            } catch (_) {
+                sub.dead = true;
+            }
+        }
+        armConfirmWatchdog(state);
+        for (;;) {
+            if (state.aborted || job.aborted) break;
+            if (state.verdict) break;
+            if (state.failed) {
+                await runConfirmLocally(state);
+                if (state.aborted || job.aborted) break;
+                if (!state.verdict && state.localError) {
+                    // could not finish locally: rerun the decision one-thread from the restored snapshot
+                    break;
+                }
+                if (!state.verdict && state.doneCount >= state.total) confirmCheck(state);
+                if (!state.verdict) state.localError = true; // force fallback below if still undecided
+                break;
+            }
+            dispatchConfirmTasks(state);
+            if (state.verdict) break;
+            const why = await waitConfirm(state);
+            if (why === 'timeout') state.failed = true;
+        }
+        if (state.capTimer) { clearTimeout(state.capTimer); state.capTimer = null; }
+        if (state.watchdog) { clearTimeout(state.watchdog); state.watchdog = null; }
+        if (state.wake) { const w = state.wake; state.wake = null; w('done'); }
+        state.finished = true;
+        if (currentConfirm === state) currentConfirm = null;
+        job.confirmState = null;
+        if (state.aborted || job.aborted) return null;
+        if (state.verdict === 1 || state.verdict === 2) {
+            const keep = state.verdict === 1;
+            lastConfirm = {
+                jobId: state.jobId, verdict: keep ? 'keep' : 'veto', rolls: state.doneCount,
+                helpers: state.helperCount, localTasks: state.localTasks, total: state.total,
+                doneMask: state.doneMask >>> 0, capped: state.capped, pairs: state.pairs,
+                utils: Array.from(state.utils).slice(0, state.total),
+                taskMs: state.taskMs ? state.taskMs.slice() : [],
+                wallMs: now() - state.t0
+            };
+            const ok = bridge.confirmResume(keep, state.doneCount);
+            if (!ok) return await fallbackOneThread(job, callFn);
+            let move = callFn();
+            if (bridge && bridge.lastNeedsConfirm) {
+                // Unexpected second confirmation request: cancel and run the one-thread path.
+                bridge.confirmCancel();
+                return await fallbackOneThread(job, callFn);
+            }
+            return move;
+        }
+        return await fallbackOneThread(job, callFn);
+    } catch (error) {
+        if (state) {
+            if (state.capTimer) clearTimeout(state.capTimer);
+            if (state.watchdog) clearTimeout(state.watchdog);
+            state.finished = true;
+            if (currentConfirm === state) currentConfirm = null;
+            job.confirmState = null;
+        }
+        if (job.aborted) return null;
+        if (bridge && bridge.confirmCancel) { try { bridge.confirmCancel(); } catch (_) { /* ignore */ } }
+        // last resort: run the decision as one-thread
+        try {
+            const supported = Boolean(bridge && bridge.externalConfirmSupported && bridge.externalConfirmSupported());
+            if (supported) bridge.setExternalConfirm(false);
+            return callFn();
+        } catch (_) {
+            throw error;
+        }
+    }
+}
+
+async function decideCall(job, callFn) {
+    let move = callFn();
+    if (bridge && bridge.lastNeedsConfirm) {
+        bridge.lastNeedsConfirm = false;
+        job.confirmRan = true;
+        move = await runConfirmPhase(job, callFn);
+        if (job.aborted) return null;
+    }
+    return move;
 }
 
 // --- background thinking ---------------------------------------------------
@@ -395,10 +782,13 @@ function wireForecast(job, sb, canFinish, finish) {
         if ((job.bothReady || job.subFailed) && canFinish()) finish();
     };
 
-    // dispatch both halves before the first slice
+    // dispatch both halves before the first slice (with a single helper both halves queue on it)
     job.wantGen = 0;
     if (!dispatchOfc(job, subs && subs[0], 0, 0, 0)) job.subFailed = true;
-    if (!job.subFailed) dispatchOfc(job, subs && subs[1], 1, sb.guessDraws, 0);
+    if (!job.subFailed) {
+        const sub1 = (subs && subs[1]) || (subs && subs[0]);
+        if (!dispatchOfc(job, sub1, 1, sb.guessDraws, 0)) job.subFailed = true;
+    }
 }
 
 /**
@@ -422,8 +812,9 @@ function runSpec(job) {
             reject(error);
         };
 
+        let finishing = false;
         const finish = () => {
-            if (settled) return;
+            if (settled || finishing) return;
             if (job.aborted) return settle(null);
             try {
                 if (!job.s0 || !job.s1) {
@@ -432,7 +823,14 @@ function runSpec(job) {
                     if (!job.s1) job.s1 = bridge.oppForecastSample(sb.bytes, 1, job.s0.draws);
                 }
                 const ofc = bridge.oppForecastCombine(job.s0.sent, job.s1.sent);
-                settle(bridge.specFinish(bot, true, ofc));
+                finishing = true;
+                decideCall(job, () => bridge.specFinish(bot, true, ofc)).then(move => {
+                    finishing = false;
+                    settle(move);
+                }, error => {
+                    finishing = false;
+                    fail(error);
+                });
             } catch (error) {
                 fail(error);
             }
@@ -488,7 +886,10 @@ function runTimedNormal(data, job) {
         if (!sb) {
             // not a speculatable Normal decision (forced stack start, ...): the blocking path is
             // the only exact one, so this single decision pays the full budget
-            try { return resolve(bridge.analyze(bot, data)); } catch (error) { return reject(error); }
+            try {
+                decideCall(job, () => bridge.analyze(bot, data)).then(move => resolve(move), error => reject(error));
+            } catch (error) { reject(error); }
+            return;
         }
         job.sb = sb;
         job.speculated = 1;
@@ -511,8 +912,9 @@ function runTimedNormal(data, job) {
             reject(error);
         };
 
+        let finishing = false;
         const finish = () => {
-            if (settled) return;
+            if (settled || finishing) return;
             if (job.aborted) return settle(null);
             try {
                 if (!job.s0 || !job.s1) {
@@ -521,9 +923,15 @@ function runTimedNormal(data, job) {
                 }
                 const ofc = bridge.oppForecastCombine(job.s0.sent, job.s1.sent);
                 const t0 = now();
-                const move = bridge.specFinishNow(bot, true, ofc);
-                job.timing.finishMs = now() - t0;
-                settle(move);
+                finishing = true;
+                decideCall(job, () => bridge.specFinishNow(bot, true, ofc)).then(move => {
+                    finishing = false;
+                    job.timing.finishMs = now() - t0;
+                    settle(move);
+                }, error => {
+                    finishing = false;
+                    fail(error);
+                });
             } catch (error) {
                 fail(error);
             }
@@ -617,24 +1025,34 @@ function runTimedStack(data, job) {
         job.timing.survBgMiss = survBg >>> 1;
         if (!began) {
             // an early Stack exit (broken stack, V3_SABORT, piece cap): the blocking path handles it
-            try { return resolve(bridge.analyze(bot, data)); } catch (error) { return reject(error); }
+            try {
+                decideCall(job, () => bridge.analyze(bot, data)).then(move => resolve(move), error => reject(error));
+            } catch (error) { reject(error); }
+            return;
         }
         job.bgHit = bridge.bgHitLast(bot) === 1;
         job.minNodes = Math.min(botNodes, STACK_MIN_NODES);
         let settled = false;
         const settle = move => { if (settled) return; settled = true; resolve(move); };
         const fail = error => { if (settled) return; settled = true; reject(error); };
+        let finishing = false;
         const finish = () => {
-            if (settled) return;
+            if (settled || finishing) return;
             if (job.aborted) {
                 bridge.stackStepCancel(bot);
                 return settle(null);
             }
             try {
                 const t0 = now();
-                const move = bridge.stackStepFinish(bot, false);
-                job.timing.finishMs = now() - t0;
-                settle(move);
+                finishing = true;
+                decideCall(job, () => bridge.stackStepFinish(bot, false)).then(move => {
+                    finishing = false;
+                    job.timing.finishMs = now() - t0;
+                    settle(move);
+                }, error => {
+                    finishing = false;
+                    fail(error);
+                });
             } catch (error) {
                 fail(error);
             }
@@ -735,7 +1153,9 @@ async function postAnalysis(data) {
         minNodes: 0,
         bgHit: false,
         timing: { beginMs: 0, finishMs: 0, preNodes: 0 },
-        bg: data.background !== false
+        bg: data.background !== false,
+        confirmRan: false,
+        confirmState: null
     };
     active = job;
     let move = null;
@@ -762,7 +1182,7 @@ async function postAnalysis(data) {
                 move = await runSpec(job);
             } else {
                 // not a speculatable decision or helpers unavailable: single-worker analyze
-                move = bridge.analyze(bot, data);
+                move = await decideCall(job, () => bridge.analyze(bot, data));
             }
         } else if (mode === 0) {
             move = await runTimedNormal(data, job);
@@ -770,12 +1190,31 @@ async function postAnalysis(data) {
             move = await runTimedStack(data, job);
         } else {
             // REN executor: ~0.4 ms median, nothing to slice
-            move = bridge.analyze(bot, data);
+            move = await decideCall(job, () => bridge.analyze(bot, data));
         }
     } finally {
         if (job.watchdog) clearTimeout(job.watchdog);
-        if (active === job) active = null;
+        // NOTE: `active` stays set here until after the optional control-message yield below, so
+        // reset/pause/stop/new-analyze arriving while a blocking search2p was running mark this job
+        // aborted instead of letting an old move be posted.
     }
+    // The search2p confirmation runs as one blocking wasm call inside finish(); control messages
+    // that arrive meanwhile are queued by the worker event loop.  Yield one task before posting
+    // the reply so queued reset/pause/stop/analyze messages are processed first; abortActive() then
+    // sets job.aborted and the stale move is dropped.  Only decisions that actually ran search2p
+    // pay the (one-task) yield; all other decisions keep their existing timing.
+    let s2pTriggered = false;
+    if (bot && !job.aborted) {
+        try {
+            const m = bridge.mode(bot);
+            if ((m === 0 || m === 3) && bridge.lastTiming) {
+                const t = bridge.lastTiming(bot);
+                s2pTriggered = Boolean(t && t[5]);
+            }
+        } catch (_) { s2pTriggered = false; }
+    }
+    if (s2pTriggered || job.confirmRan) await new Promise(resolve => setTimeout(resolve, 0));
+    if (active === job) active = null;
     if (job.aborted) return;
     postOutputs(data, reset, move, job);
     // Start thinking ahead while the simulator animates the piece. Only a timed decision leaves a
@@ -793,11 +1232,17 @@ let recovering = null;
 function recoverWasm() {
     if (recovering) return recovering;
     stopBackground();
+    if (currentConfirm) cancelConfirmState(currentConfirm);
+    currentConfirm = null;
     active = null;
     bot = 0; botNodes = 0; botSeed = 0; botClearPen = null;
     rulesApplied = null;
-    recovering = V3WasmBridge.load().then(value => { bridge = value; recovering = null; return value; },
-        error => { recovering = null; throw error; });
+    recovering = V3WasmBridge.load().then(value => {
+        bridge = value;
+        setExternalConfirmEnabled(true);
+        recovering = null;
+        return value;
+    }, error => { recovering = null; throw error; });
     return recovering;
 }
 
@@ -806,9 +1251,10 @@ function recoverWasm() {
  * interrupted stall route). Blocking normal search restricted to the placements reachable from
  * that state; replies with the same `move` message shape (plus `rechoose: true`).
  */
-function postRechoose(data) {
+async function postRechoose(data) {
     stopBackground();
     abortActive();
+    const epoch = controlEpoch;
     ensureBot(data);
     if (!bot) {
         self.postMessage({ type: 'error', message: 'rechoose: no bot' });
@@ -816,12 +1262,27 @@ function postRechoose(data) {
     }
     bridge.bgClear(bot);
     const state = data.state || {};
-    const move = bridge.rechoose(bot, data, {
+    const job = {
+        id: ++requestSerial, startedAt: now(), aborted: false, confirmRan: false, confirmState: null
+    };
+    active = job;
+    const move = await decideCall(job, () => bridge.rechoose(bot, data, {
         x: state.x,
         y: state.y,
         rotation: state.rotation,
         alreadyHeld: data.alreadyHeld === true || state.alreadyHeld === true
-    });
+    }));
+    // v3_rechoose can also block on search2p: same control-message yield as postAnalysis.
+    let s2pTriggered = false;
+    if (bot) {
+        try {
+            const t = bridge.lastTiming ? bridge.lastTiming(bot) : null;
+            s2pTriggered = Boolean(t && t[5]);
+        } catch (_) { s2pTriggered = false; }
+    }
+    if (s2pTriggered || job.confirmRan) await new Promise(resolve => setTimeout(resolve, 0));
+    if (active === job) active = null;
+    if (job.aborted || controlEpoch !== epoch) return; // reset/pause/stop/new analyze arrived meanwhile
     if (!move) {
         self.postMessage({
             type: 'noLegalMove',
@@ -837,7 +1298,9 @@ function handle(data) {
     if (data.type === 'setRules') {
         setRules(data.rules);
     } else if (data.type === 'rechoose') {
-        postRechoose(data);
+        postRechoose(data).catch(error => {
+            self.postMessage({ type: 'error', message: String((error && error.stack) || error) });
+        });
     } else if (data.type === 'analyze') {
         if (data.rules !== undefined && data.rules !== null) setRules(data.rules);
         postAnalysis(data).catch(error => {
@@ -873,6 +1336,7 @@ function handle(data) {
         abortActive();
     } else if (data.type === 'status') {
         // diagnostics / benchmark: are the helper workers ready and is a decision in flight?
+        const full = data.full === true;
         self.postMessage({
             type: 'status',
             requestId: data.requestId ?? null,
@@ -883,7 +1347,12 @@ function handle(data) {
             timed: bridge.timedSupported(),
             background: backgroundTimer !== null,
             bgNodes: bot ? bridge.bgNodeCount(bot) : 0,
-            busy: Boolean(active)
+            busy: Boolean(active),
+            confirmBusy: Boolean(currentConfirm),
+            confirmJobId: currentConfirm ? currentConfirm.jobId : 0,
+            lastConfirm,
+            lastInternalConfirm: full && bot && bridge.lastSequentialConfirm ? bridge.lastSequentialConfirm() : null,
+            timing: full && bot && bridge.lastTiming ? bridge.lastTiming(bot) : null
         });
     }
 }

@@ -136,6 +136,14 @@ class Player {
         this.averagePieceMs = 350;
         this.measuredPieceCount = 0;
         this.pieceStartedAtMs = performance.now();
+        // Exact snapshot histories (wire v3): only trustworthy when the piece stream is the
+        // ordinary 7-bag from the start. A custom editor sequence or an initial hold piece was
+        // not drawn by this game's bag, so the history is withheld (old fallback) instead.
+        this.seenHistoryTrusted = this.knownCustomSequence.length === 0 && !this.initialHold;
+        this.timesTrusted = this.seenHistoryTrusted;
+        this.lastPiecesMs = [];
+        this.lastBaseMs = [];
+        this.pieceOperationBaseMs = null;
         this.linesClearedLastLock = 0;
         // Records whether the active piece was selected through HOLD. An
         // empty HOLD still consumes the current piece and one NEXT piece.
@@ -195,6 +203,7 @@ this.gravityTimer = gameSettings.gravity; this.lockTimer = 0;
         // A normal spawn starts a fresh lock decision. HOLD restores this
         // flag after calling spawnNewPiece when its slot was empty.
         this.holdActionUsed = false;
+        this.pieceOperationBaseMs = null;
         this.player.pieceType = this.nextQueue.shift();
         this.pieceStartedAtMs = performance.now();
         const newMino = this.minoGenerator.next().value;
@@ -858,6 +867,23 @@ if (by >= 0) this.board[by][bx] = this.player.pieceType; }
 }
 
         this.linesClearedLastLock = this.clearLines();
+        // Wire v3 timing histories, native meaning: `last_base_ms` is this piece's operation
+        // time only (AI controller input time, or spawn-to-lock for a human); `last_pieces_ms`
+        // adds the line-clear delay when this lock cleared lines. Keep the last 8 of each.
+        if (this.timesTrusted) {
+            const baseRaw = (this.pieceOperationBaseMs !== null && Number.isFinite(this.pieceOperationBaseMs))
+                ? this.pieceOperationBaseMs
+                : measuredPieceMs;
+            const baseMs = Math.max(0, Math.floor(Number(baseRaw) || 0));
+            const clearDelayMs = this.linesClearedLastLock > 0
+                ? Math.max(0, Math.floor(Number(gameSettings.lineClearDelay) || 0))
+                : 0;
+            this.lastBaseMs.push(baseMs >>> 0);
+            this.lastPiecesMs.push((baseMs + clearDelayMs) >>> 0);
+            if (this.lastBaseMs.length > 8) this.lastBaseMs.shift();
+            if (this.lastPiecesMs.length > 8) this.lastPiecesMs.shift();
+        }
+        this.pieceOperationBaseMs = null;
         if (window.PCFinder && typeof window.PCFinder.onAfterLock === 'function') {
             window.PCFinder.onAfterLock(this);
         }
@@ -1383,14 +1409,37 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
         if (player.isClearingLine && Number.isFinite(player.lineClearDelayEndsAtMs)) readyAtMs = rel(player.lineClearDelayEndsAtMs);
         else if (player.isSpawning && Number.isFinite(player.spawnDelayEndsAtMs)) readyAtMs = rel(player.spawnDelayEndsAtMs);
         else if (player.player?.pieceType && Number.isFinite(player.pieceStartedAtMs)) readyAtMs = rel(player.pieceStartedAtMs);
+        // Unconfirmed garbage packets only (their confirm time is the game ms they become pending).
         const packets = player.garbageQueue
             .filter(packet => packet.lines > 0)
             .map(packet => ({ lines: packet.lines, confirmMs: rel(packet.receivedTime + gameSettings.garbageGrace) }));
-        if (player.pendingGarbage > 0) packets.unshift({ lines: player.pendingGarbage, confirmMs: 0 });
+        const pending = Math.max(0, Math.trunc(Number(player.pendingGarbage) || 0));
+        const clearEndMs = player.isClearingLine && Number.isFinite(player.lineClearDelayEndsAtMs)
+            ? rel(player.lineClearDelayEndsAtMs)
+            : null;
+        // Full drawn-piece history (current + visible preview + every earlier draw, hold swaps
+        // included). Never the unseen future/bag order: `fullMinoSequence` only contains pieces
+        // the generator has already yielded into the visible window.
+        const seen = player.seenHistoryTrusted && Array.isArray(player.fullMinoSequence) && player.fullMinoSequence.length > 0
+            ? player.fullMinoSequence.slice()
+            : null;
+        const lastPiecesMs = player.timesTrusted && Array.isArray(player.lastPiecesMs)
+            ? player.lastPiecesMs.slice(-8)
+            : null;
+        const lastBaseMs = player.timesTrusted && Array.isArray(player.lastBaseMs)
+            ? player.lastBaseMs.slice(-8)
+            : null;
         return {
             readyAtMs,
             lastLockMs: Number.isFinite(player.lastLockAtMs) ? rel(player.lastLockAtMs) : null,
-            packets
+            pending,
+            packets,
+            clearEndMs,
+            seen,
+            lastPiecesMs,
+            lastBaseMs,
+            // wire v3 only (the v2 encoder keeps reading player.pieces/averagePieceMs as before)
+            pieces: Math.max(0, Math.trunc(Number(player.pieceCount) || 0))
         };
     }
 
@@ -1420,7 +1469,10 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
             currentPiece: waitingForSpawn ? player.nextQueue[0] : player.player.pieceType,
             nextQueue: waitingForSpawn ? player.nextQueue.slice(1) : player.nextQueue,
             holdPiece: player.holdPiece || null,
-            canHold: player.canHold && !player.holdDisabled,
+            // While waiting for the next spawn (line-clear/spawn delay) the reported piece is the
+            // upcoming one, whose hold is always available at spawn; the old piece's canHold=false
+            // must not leak onto it (it made the opponent snapshot look like HOLD was disabled).
+            canHold: (waitingForSpawn || player.canHold) && !player.holdDisabled,
             isB2B: player.isB2B,
             ren: player.ren,
             incoming: this.aiIncomingSnapshot(player, nowMs),
@@ -1505,6 +1557,8 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
      */
     rechooseFromCurrentState(reason = '') {
         if (!this.isAi || !this.aiWorker || this.gameOver || this.gameClear) return false;
+        // The piece already consumed inputs before this re-decision; its operation time is partial.
+        this.timesTrusted = false;
         this.route = null;
         this.routeMove = null;
         const requestId = ++this.aiRequestId;
@@ -1861,6 +1915,9 @@ if (this.linesClearedLastLock > 0) { this.startPostLockDelay('lineClear', gameSe
     // action on the first frame whose elapsed time reaches at_ms.
     startTimedRoute(route, meta = {}) {
         if (!Array.isArray(route)) return false;
+        // The piece is driven by scheduled actions instead of a measured controller input run:
+        // its operation time cannot be trusted, so withhold the exact timing history from now on.
+        this.timesTrusted = false;
         const validActions = new Set(['L', 'R', 'CW', 'CCW', 'SOFT1', 'HOLD', 'HARD']);
         const steps = [];
         for (let i = 0; i < route.length; i++) {
@@ -2118,12 +2175,16 @@ this.player.y = newState.y;
         // Match Cold Clear's event order: play_move/commit first, then the
         // synchronous lock/spawn emits add_next_piece for the new preview.
         if (this.aiWorker) this.aiWorker.postMessage({ type: 'commit' });
+        // Native `last_base_ms`: the move's input operation time, with no decision/think wait.
+        this.pieceOperationBaseMs = actualControllerMs;
         this.lockPiece();
 this.isAiThinking = false;
     }
 
     win() {
         this.gameClear = true;
+        this.isAiThinking = false;
+        this.aiRequestId++;
         if (this.aiWorker) this.aiWorker.postMessage({ type: 'pause' });
         if (this.opponent) {
             this.opponent.gameOver = true;
@@ -2132,6 +2193,8 @@ this.isAiThinking = false;
 
     lose() {
         this.gameOver = true;
+        this.isAiThinking = false;
+        this.aiRequestId++;
         if (this.aiWorker) this.aiWorker.postMessage({ type: 'pause' });
         if (this.opponent) {
             this.opponent.gameClear = true;
@@ -2184,6 +2247,10 @@ this.isAiThinking = false;
         const isValidPiece = Object.keys(TETROMINOS).includes(piece) ||
             piece === null || piece === 'E';
         if (!isValidPiece) return;
+        // A custom-rule edit rewrites the piece stream without drawing from the bag: neither the
+        // drawn history nor the operation times can be trusted any more.
+        this.seenHistoryTrusted = false;
+        this.timesTrusted = false;
 
         if (type === 'hold') {
             this.holdPiece = piece;
