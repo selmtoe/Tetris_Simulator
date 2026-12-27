@@ -47,7 +47,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-3');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-4');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -77,7 +77,7 @@ const SUB_READY_TIMEOUT_MS = 10000;
 const CONFIRM_WATCHDOG_MS = 5000;
 // Anytime deep confirmation: after this long decide on the future pairs finished so far (mean gain > 0 keeps
 // the override); with fewer than CONFIRM_MIN_PAIRS the usual move is played. 0 = no cap (exact, for tests).
-const CONFIRM_CAP_MS = 350;
+const CONFIRM_CAP_MS = 250;
 const CONFIRM_MIN_PAIRS = 3;
 
 // Background thinking between moves (Cold Clear uses 8 ms slices; ~14 ms keeps preemption <=15 ms
@@ -89,7 +89,7 @@ const BG_SLICE_MS = 14;
 // hand-over allowed, light rollouts: the setting of the native test (runs/az/lookgate44.sh)
 const LOOK_SPEC = '1000,2,8,5000,0.12,12,1,1';
 // decide on what has been played by then (the futures normally end while the stacking move is still searched)
-const LOOK_CAP_MS = 700;
+const LOOK_CAP_MS = 300;
 
 let bridge = null;
 let bot = 0;
@@ -208,14 +208,16 @@ function pushRulesToSubs() {
 
 // --- helper workers --------------------------------------------------------
 
-// Production helper count: min(4, max(2, hardwareConcurrency - 1)). A host may override this for
+// Production helper count: min(4, max(2, hardwareConcurrency - 1)), 8 on 16 or more hardware threads. A host may override this for
 // benchmarks/tests through self.__REN_AI_HELPERS__.
 function desiredHelperCount() {
     if (typeof self !== 'undefined' && self && self.__REN_AI_HELPERS__ !== undefined) {
         const n = Math.floor(Number(self.__REN_AI_HELPERS__));
-        if (Number.isFinite(n) && n >= 1) return Math.min(4, n);
+        if (Number.isFinite(n) && n >= 1) return Math.min(8, n);
     }
     const hc = (typeof self !== 'undefined' && self.navigator) ? Math.floor(Number(self.navigator.hardwareConcurrency)) : 0;
+    // 16 or more hardware threads: one helper per future, so the look-ahead is over in one round
+    if (hc >= 16) return 8;
     if (Number.isFinite(hc) && hc > 0) return Math.min(4, Math.max(2, hc - 1));
     return 2;
 }
@@ -229,7 +231,7 @@ function setExternalConfirmEnabled(on) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-3';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-4';
         const make = () => {
             const worker = new Worker('./ren-ai-look-subworker.js' + qs);
             return {
@@ -1317,6 +1319,7 @@ async function postAnalysis(data) {
             if ((m === 0 || m === 3) && bridge.lastTiming) {
                 const t = bridge.lastTiming(bot);
                 s2pTriggered = Boolean(t && t[5]);
+                job.timing.engine = t; // diagnostics
             }
         } catch (_) { s2pTriggered = false; }
     }

@@ -311,7 +311,7 @@ class V3WasmBridge {
         return v3EncodeSnapshot(snapshot, this.snapshotVersion);
     }
 
-    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-3') {
+    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-4') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
