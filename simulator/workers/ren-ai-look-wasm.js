@@ -311,14 +311,16 @@ class V3WasmBridge {
         return v3EncodeSnapshot(snapshot, this.snapshotVersion);
     }
 
-    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-1') {
+    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-2') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
         const bytes = await response.arrayBuffer();
         // The module is freestanding except for the clock import used by the timing-split export.
         const result = await WebAssembly.instantiate(bytes, V3_WASM_IMPORTS);
-        return new V3WasmBridge(result.instance);
+        const bridge = new V3WasmBridge(result.instance);
+        bridge.module = result.module; // for the helper workers: loaded and compiled once
+        return bridge;
     }
 
     /** Build a bridge from wasm bytes (used by the Node benchmark; the browser uses `load`). */

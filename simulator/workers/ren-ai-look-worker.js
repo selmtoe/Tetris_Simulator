@@ -47,7 +47,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-1');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-2');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -229,7 +229,7 @@ function setExternalConfirmEnabled(on) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-1';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-2';
         const make = () => {
             const worker = new Worker('./ren-ai-look-subworker.js' + qs);
             return {
@@ -243,7 +243,7 @@ function spawnSubworkers() {
         for (const sub of list) {
             sub.worker.onmessage = event => onSubMessage(sub, event.data || {});
             sub.worker.onerror = () => onHelperWorkerError(sub);
-            const init = { type: 'init', wasmUrl: './ren-ai-look.wasm' + qs };
+            const init = { type: 'init', wasmUrl: './ren-ai-look.wasm' + qs, module: bridge.module };
             if (rulesJson !== null) init.rules = rulesJson;
             sub.worker.postMessage(init);
         }
@@ -335,6 +335,7 @@ function onSubMessage(sub, message) {
         if (currentConfirm && !currentConfirm.finished && currentConfirm.jobId === message.jobId) {
             onConfirmResult(currentConfirm, message);
         }
+        if (currentLook) pumpLook(currentLook); // this helper was still busy with an older confirmation
         return;
     }
     if (message.type === 'error') {

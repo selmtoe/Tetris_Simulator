@@ -29,6 +29,46 @@ function buildV3RulesJson(settings = gameSettings) {
     });
 }
 
+// REN AI loads a 2 MB module and starts helper workers. That begins as soon as it is chosen, before START GAME, so the first
+// piece does not wait for it. A ready worker is used by one game only.
+const warmAiPool = [];
+
+function warmAiWorkers() {
+    if (gameState === 'PLAYING' || document.hidden) return;
+    const wanted = (gameMode === '2P' ? ['p1', 'p2'] : ['p1'])
+        .filter(key => document.getElementById(`${key}-ai-toggle`)?.checked)
+        .map(key => AI_MODEL_CATALOG[playerAiModelId(key)])
+        .filter(model => model.sendsRules)
+        .map(model => model.workerUrl);
+    const missing = [...wanted];
+    for (const entry of [...warmAiPool]) {
+        const i = missing.indexOf(entry.url);
+        if (i >= 0) missing.splice(i, 1);
+        else dropWarmAiWorker(entry);
+    }
+    for (const url of missing) {
+        const entry = { url, worker: new Worker(url) };
+        // a failed start is not kept: the game then makes its own worker and reports the error
+        entry.worker.onerror = () => dropWarmAiWorker(entry);
+        entry.worker.onmessage = e => { if (e.data?.type === 'error') dropWarmAiWorker(entry); };
+        warmAiPool.push(entry);
+    }
+}
+
+function dropWarmAiWorker(entry) {
+    const i = warmAiPool.indexOf(entry);
+    if (i >= 0) warmAiPool.splice(i, 1);
+    entry.worker.terminate();
+}
+
+function takeAiWorker(url) {
+    const i = warmAiPool.findIndex(entry => entry.url === url);
+    if (i < 0) return new Worker(url);
+    const { worker } = warmAiPool.splice(i, 1)[0];
+    worker.onerror = null;
+    return worker;
+}
+
 class Player {
     constructor(id, offsetX, keyBindings, padIndex, isAi = false, aiModel = 'cold-clear') {
         this.id = id;
@@ -43,7 +83,7 @@ class Player {
         
         if (this.isAi) {
             const aiWorkerUrl = AI_MODEL_CATALOG[this.aiModel]?.workerUrl;
-            this.aiWorker = new Worker(aiWorkerUrl
+            this.aiWorker = takeAiWorker(aiWorkerUrl
                 ? aiWorkerUrl
                 : './simulator/workers/cold-clear-wasm-worker.js?v=search-draws-v4');
             if (AI_MODEL_CATALOG[this.aiModel]?.sendsRules) {

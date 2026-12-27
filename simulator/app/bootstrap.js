@@ -306,6 +306,7 @@ document.addEventListener('DOMContentLoaded', () => {
     loadKeyBindings();
     loadGameSettings();
     applyDebugModeUi();
+    setInterval(warmAiWorkers, 500);
     installAiModelLongPress('p1');
     installAiModelLongPress('p2');
     document.getElementById('ai-model-close')?.addEventListener('click', closeAiModelPicker);
