@@ -13,9 +13,9 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-2');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-3');
 
-const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-2';
+const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-3';
 
 let bridge = null;
 let lookLoaded = 0;
@@ -62,7 +62,8 @@ function load() {
 function loadModule(module) {
     if (!loading) {
         const imports = { env: { v3_now_ms: () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) } };
-        loading = WebAssembly.instantiate(module, imports).then(result => readyWith(new V3WasmBridge(result.instance)), error => {
+        // given a compiled module, `instantiate` resolves to the instance itself (not to { module, instance })
+        loading = WebAssembly.instantiate(module, imports).then(instance => readyWith(new V3WasmBridge(instance))).catch(error => {
             self.postMessage({ type: 'error', message: String((error && error.stack) || error) });
             throw error;
         });

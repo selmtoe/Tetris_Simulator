@@ -47,7 +47,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-2');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-3');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -72,7 +72,7 @@ const STACK_MIN_NODES = 20000;
 // A helper that has not answered by then no longer blocks the decision: compute the sample locally.
 const SPEC_WATCHDOG_MS = 5000;
 // Give up on the helper workers when they are not ready shortly after boot.
-const SUB_READY_TIMEOUT_MS = 4000;
+const SUB_READY_TIMEOUT_MS = 10000;
 // If no helper makes progress on a confirmation for this long, treat it as failed and finish locally.
 const CONFIRM_WATCHDOG_MS = 5000;
 // Anytime deep confirmation: after this long decide on the future pairs finished so far (mean gain > 0 keeps
@@ -229,7 +229,7 @@ function setExternalConfirmEnabled(on) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-2';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-3';
         const make = () => {
             const worker = new Worker('./ren-ai-look-subworker.js' + qs);
             return {
