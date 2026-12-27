@@ -38,6 +38,16 @@ const AI_MODEL_CATALOG = Object.freeze({
         debugOnly: true,
         sendsOpponent: true,
         sendsRules: true
+    }),
+    'ren-ai-look': Object.freeze({
+        id: 'ren-ai-look',
+        name: 'REN AI 先読みあり（実験・デバッグ専用）',
+        shortName: 'REN AI 先読み',
+        description: '「REN AI」に、積み込み中の先読みを加えた試作版。危ない高さになったら「積み続ける・すぐRENを始める・普通の火力AIに渡す」を5秒先まで8通りずつ試し打ちし、負けが一番少ないものを選ぶ。火力型との 400 対では負け 28→21（まだ誤差の範囲で、強くなったとは言い切れない）。それ以外は REN AI と同じ。デバッグモードでのみ選択可。',
+        workerUrl: './simulator/workers/ren-ai-look-worker.js?v=ren-ai-look-1',
+        debugOnly: true,
+        sendsOpponent: true,
+        sendsRules: true
     })
 });
 

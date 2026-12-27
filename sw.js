@@ -1,9 +1,9 @@
-const CACHE_NAME = 'tetris-simulator-v87-ren-ai';
+const CACHE_NAME = 'tetris-simulator-v88-ren-ai-look';
 const APP_SHELL = [
   './index.html',
   './styles/simulator.css?v=app-v20',
   './simulator/app/virtual-controller.js?v=app-v21',
-  './simulator/app/runtime-config.js?v=app-v53',
+  './simulator/app/runtime-config.js?v=app-v54',
   './simulator/app/player-engine.js?v=app-v53',
   './simulator/app/pc-finder.js?v=app-v5',
   './simulator/app/editor.js?v=app-v21',
@@ -24,6 +24,10 @@ const APP_SHELL = [
   './simulator/workers/ren-ai-wasm.js?v=ren-ai-29',
   './simulator/workers/ren-ai-subworker.js?v=ren-ai-29',
   './simulator/workers/ren-ai.wasm?v=ren-ai-29',
+  './simulator/workers/ren-ai-look-worker.js?v=ren-ai-look-1',
+  './simulator/workers/ren-ai-look-wasm.js?v=ren-ai-look-1',
+  './simulator/workers/ren-ai-look-subworker.js?v=ren-ai-look-1',
+  './simulator/workers/ren-ai-look.wasm?v=ren-ai-look-1',
   './simulator/workers/cold-clear-worker.js',
   './simulator/workers/cold-clear-core.js',
   './simulator/workers/pc-finder-worker.js?v=app-v5',
