@@ -47,7 +47,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-4');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-5');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -78,6 +78,7 @@ const CONFIRM_WATCHDOG_MS = 5000;
 // Anytime deep confirmation: after this long decide on the future pairs finished so far (mean gain > 0 keeps
 // the override); with fewer than CONFIRM_MIN_PAIRS the usual move is played. 0 = no cap (exact, for tests).
 const CONFIRM_CAP_MS = 250;
+const CONFIRM_CAP_SLOW_MS = 150;
 const CONFIRM_MIN_PAIRS = 3;
 
 // Background thinking between moves (Cold Clear uses 8 ms slices; ~14 ms keeps preemption <=15 ms
@@ -89,7 +90,8 @@ const BG_SLICE_MS = 14;
 // hand-over allowed, light rollouts: the setting of the native test (runs/az/lookgate44.sh)
 const LOOK_SPEC = '1000,2,8,5000,0.12,12,1,1';
 // decide on what has been played by then (the futures normally end while the stacking move is still searched)
-const LOOK_CAP_MS = 300;
+const LOOK_CAP_MS = 200;
+const LOOK_PATIENCE_MS = 70;
 
 let bridge = null;
 let bot = 0;
@@ -123,6 +125,12 @@ let controlEpoch = 0;
 // one look-ahead at a time
 let currentLook = null;
 let lookSerial = 0;
+// the look-ahead at the next decision, started early (see startNextLook)
+let nextLook = null;
+// running mean of one look-ahead future on a helper; a phone needs far longer than a PC
+let lookTaskMs = 0;
+const SLOW_TASK_MS = 45;
+const isSlow = () => lookTaskMs > SLOW_TASK_MS;
 
 const ready = V3WasmBridge.load().then(value => {
     bridge = value;
@@ -231,7 +239,7 @@ function setExternalConfirmEnabled(on) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-4';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-5';
         const make = () => {
             const worker = new Worker('./ren-ai-look-subworker.js' + qs);
             return {
@@ -272,7 +280,8 @@ function terminateSubs() {
     }
     subs = null;
     subsReady = false;
-    if (currentLook) playLookHere(currentLook);
+    if (currentLook && currentLook.job) playLookHere(currentLook);
+    else if (currentLook) { currentLook = null; nextLook = null; }
 }
 
 function killSubs() {
@@ -305,10 +314,12 @@ function onSubMessage(sub, message) {
         sub.ready = true;
         subsReady = Boolean(subs) && subs.every(s => s.ready);
         if (subsReady) setExternalConfirmEnabled(true);
+        if (subsReady) warmUpCode();
         return;
     }
     if (message.type === 'lookResult') {
         if (sub.busyKind === 'look') { sub.busy = false; sub.busyKind = null; }
+        lookTaskMs += ((Number(message.ms) || 0) - lookTaskMs) * 0.2;
         const look = currentLook;
         if (look && look.jobId === message.jobId) recordLook(look, message.act, message.i, message.res);
         if (currentLook) pumpLook(currentLook);
@@ -358,6 +369,19 @@ function onSubMessage(sub, message) {
         if (!active || active.id !== message.id) return; // stale request
         active.onOfc(message);
     }
+}
+
+let warmed = null;
+/** One extra worker for about a second: see warmUp in ren-ai-look-subworker.js. The game does not wait for it. */
+function warmUpCode() {
+    if (warmed || !bridge.module) return;
+    warmed = 'running';
+    const qs = (self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-5';
+    const w = new Worker('./ren-ai-look-subworker.js' + qs);
+    const end = result => { warmed = result; w.terminate(); };
+    w.onmessage = e => { if (e.data && e.data.type === 'warmed') end(e.data); };
+    w.onerror = e => end({ error: String(e.message) });
+    w.postMessage({ type: 'warm', module: bridge.module, ms: 1200 });
 }
 
 function idleSub() {
@@ -415,7 +439,7 @@ function abortActive() {
     controlEpoch++;
     // A pending external confirmation must never resume / apply an old move after a control message.
     if (currentConfirm) cancelConfirmState(currentConfirm);
-    if (currentLook) endLook(currentLook);
+    if (currentLook && currentLook !== nextLook) endLook(currentLook);
     if (bridge && bridge.confirmCancel) { try { bridge.confirmCancel(); } catch (_) { /* ignore */ } }
     if (active) {
         active.aborted = true;
@@ -432,18 +456,49 @@ function abortActive() {
 
 /** Start the look-ahead of this stacking decision; `job.look` resolves when the bot knows the answer. */
 function startLook(job, data) {
-    const n = bridge.lookBegin(bot, data);
-    if (!n) return;
-    const look = {
-        jobId: ++lookSerial, job, n, bytes: bridge.lookJob(), res: new Uint32Array(3 * n).fill(0xffffffff),
-        queue: [], out: 0, more: false, local: false, t0: now(), timer: null, resolve: null
-    };
-    if (!look.bytes) return;
+    const early = nextLook;
+    nextLook = null;
+    if (early && bridge.lookNextOk(bot, data)) {
+        // played (or still being played) since the last move: usually nothing left to wait for
+        early.job = job;
+        early.t0 = now();
+        job.look = new Promise(resolve => { early.resolve = resolve; });
+        if (early.done) finishLook(early);
+        else early.timer = setTimeout(() => endLook(early), LOOK_CAP_MS);
+        return;
+    }
+    if (early && currentLook === early) currentLook = null;
+    const n = bridge.lookBegin(bot, data); // also resets the answer to "stack on"
+    // unforeseen position on a slow device: the survival check alone; the look-ahead comes back with the next piece
+    const look = n && !isSlow() ? newLook(n) : null;
+    if (!look) return;
+    look.job = job;
     job.look = new Promise(resolve => { look.resolve = resolve; });
-    for (let i = 0; i < n; i++) look.queue.push([0, i]);
-    currentLook = look;
     look.timer = setTimeout(() => endLook(look), LOOK_CAP_MS);
     if (usableHelperCount()) pumpLook(look); else playLookHere(look);
+}
+
+function newLook(n) {
+    const look = {
+        jobId: ++lookSerial, job: null, n, bytes: bridge.lookJob(), res: new Uint32Array(3 * n).fill(0xffffffff),
+        queue: [], out: 0, more: false, local: false, early: false, done: false, t0: now(), timer: null, resolve: null
+    };
+    if (!look.bytes) return null;
+    for (let i = 0; i < n; i++) look.queue.push([0, i]);
+    currentLook = look;
+    return look;
+}
+
+/** After a stacking move: the helpers look ahead at the next decision while this piece is still being moved. */
+function startNextLook() {
+    nextLook = null;
+    if (!usableHelperCount()) return;
+    const n = bridge.lookNextBegin(bot);
+    const look = n ? newLook(n) : null;
+    if (!look) return;
+    look.early = true;
+    nextLook = look;
+    pumpLook(look);
 }
 
 function recordLook(look, act, i, res) {
@@ -455,6 +510,19 @@ function recordLook(look, act, i, res) {
         for (let k = 0; k < look.n; k++) look.queue.push([1, k], [2, k]);
     }
     if (!look.queue.length && look.out <= 0) endLook(look);
+    else lookEnough(look);
+}
+
+/** The decision waits only for this look-ahead, for a while now, and half of the futures all live: that is enough to stack on. */
+function lookEnough(look) {
+    if (!look.job || !look.job.waitsForLook || currentLook !== look || now() - look.job.startedAt < LOOK_PATIENCE_MS) return;
+    let played = 0;
+    for (let i = 0; i < look.n; i++) {
+        if (look.res[i] === 0xffffffff) continue;
+        if (look.res[i] >>> 31) return;
+        played++;
+    }
+    if (2 * played >= look.n) endLook(look);
 }
 
 function pumpLook(look) {
@@ -492,10 +560,15 @@ function endLook(look) {
     if (currentLook !== look) return;
     currentLook = null;
     clearTimeout(look.timer);
+    look.done = true;
+    if (look.job) finishLook(look); // else the decision it is for has not come yet
+}
+
+function finishLook(look) {
     if (!look.job.aborted && bot) {
         const act = bridge.lookPick(bot, look.res);
         look.job.timing.look = {
-            act: ['stack', 'fire', 'hand'][act], ms: now() - look.t0, here: look.local,
+            act: ['stack', 'fire', 'hand'][act], ms: now() - look.t0, here: look.local, early: look.early,
             played: look.res.reduce((s, x) => s + (x !== 0xffffffff), 0),
             deaths: [0, 1, 2].map(a => look.res.slice(a * look.n, (a + 1) * look.n).reduce((s, x) => s + (x !== 0xffffffff && x >>> 31), 0))
         };
@@ -552,7 +625,7 @@ function waitConfirm(state) {
 
 function confirmCapMs() {
     const o = (typeof self !== 'undefined' && self) ? self.__REN_AI_CONFIRM_CAP_MS__ : undefined;
-    return o !== undefined ? Math.max(0, Number(o) || 0) : CONFIRM_CAP_MS;
+    return o !== undefined ? Math.max(0, Number(o) || 0) : isSlow() ? CONFIRM_CAP_SLOW_MS : CONFIRM_CAP_MS;
 }
 
 /** Time is up: decide on the finished pairs (slot 2i = usual move, 2i + 1 = override, same future). */
@@ -1145,6 +1218,8 @@ function runTimedStack(data, job) {
             try {
                 let t0 = now();
                 finishing = true;
+                job.waitsForLook = true;
+                if (currentLook) lookEnough(currentLook);
                 Promise.resolve(job.look).then(() => {
                     job.timing.lookWaitMs = now() - t0;
                     t0 = now();
@@ -1277,6 +1352,7 @@ async function postAnalysis(data) {
         const mode = bridge.mode(bot);
         job.look = null;
         if (mode === 1) startLook(job, data);
+        else if (nextLook) { if (currentLook === nextLook) currentLook = null; nextLook = null; }
         if (!timed) {
             await job.look;
             if (job.aborted) return;
@@ -1332,6 +1408,7 @@ async function postAnalysis(data) {
     // starts the loop even when the caller did not say `background: false`.
     if (job.timed && job.bg) {
         const m = bridge.mode(bot);
+        if (m === 1) startNextLook();
         if (m === 0 || m === 1 || m === 3) startBackground(data);
     }
 }
@@ -1453,6 +1530,7 @@ function handle(data) {
             requestId: data.requestId ?? null,
             subs: subs ? subs.length : 0,
             subsReady,
+            warmed,
             bot: Boolean(bot),
             nodes: botNodes,
             timed: bridge.timedSupported(),

@@ -13,9 +13,9 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-4');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-5');
 
-const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-4';
+const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-5';
 
 let bridge = null;
 let lookLoaded = 0;
@@ -80,8 +80,43 @@ function bytesOf(value) {
     return new Uint8Array(value);
 }
 
+/**
+ * `{ type: 'warm', module, ms }`: play the slow kinds of decisions on made-up positions, on an instance of our own. The compiled code
+ * is shared by every instance of the module, so the browser has its optimized version ready when the game starts.
+ */
+async function warmUp(module, ms) {
+    const t0 = performance.now();
+    const b = new V3WasmBridge(await WebAssembly.instantiate(module, V3_WASM_IMPORTS));
+    const cell = (y, x, rows, gap) => (39 - y < rows && !gap.includes(x) ? 'J' : null);
+    const board = (rows, gap) => Array.from({ length: 40 }, (_, y) => Array.from({ length: 10 }, (_, x) => cell(y, x, rows, gap)));
+    const queue = [...'SZJOTLI'];
+    const timing = { clearEndMs: null, lastBaseMs: [200], lastLockMs: 9000, lastPiecesMs: [250], packets: [], pending: 0, pieces: 20, readyAtMs: 9000, seen: ['T', ...queue] };
+    const side = brd => ({ board: brd, currentPiece: 'T', holdPiece: 'I', canHold: true, isB2B: false, ren: -1, incoming: 0, nextQueue: queue, timing });
+    const at = (mine, theirs) => ({ ...side(mine), now: 9000, opponent: { ...side(theirs), pieces: 20, averagePieceMs: 250, phase: { kind: 'moving', startedMs: 9000 } } });
+    const well = [3, 4, 5, 6];
+    const stacking = at(board(8, well), board(6, [9]));
+    const positions = [at(board(0, []), board(0, [])), stacking, stacking, at(board(12, [9]), board(8, [0]))];
+    for (let round = 0; round < 20; round++) {
+        const bot = b.create(5000, 7 + round);
+        b.lookSet(bot, '1000,2,8,5000,0.12,8,1,1');
+        for (const p of positions) {
+            const n = b.lookBegin(bot, p);
+            if (n && b.lookLoad(b.lookJob())) for (let i = 0; i < 3; i++) b.lookTask(i, 0);
+            b.analyze(bot, p);
+            if (performance.now() - t0 > ms) return;
+        }
+        b.destroy(bot);
+    }
+}
+
 self.onmessage = event => {
     const data = event.data || {};
+    if (data.type === 'warm') {
+        const t0 = performance.now();
+        warmUp(data.module, data.ms).then(() => null, error => String((error && error.stack) || error))
+            .then(error => self.postMessage({ type: 'warmed', ms: performance.now() - t0, error }));
+        return;
+    }
     if (data.type === 'init') {
         if (data.rules !== undefined) applyRules(bridge, data.rules);
         if (data.module) {
@@ -125,7 +160,9 @@ self.onmessage = event => {
                 if (!b.lookLoad(bytesOf(data.bytes))) throw new Error('look-ahead job refused');
                 lookLoaded = jobId;
             }
-            self.postMessage({ type: 'lookResult', jobId, act, i, res: b.lookTask(act, i) });
+            const t0 = performance.now();
+            const res = b.lookTask(act, i);
+            self.postMessage({ type: 'lookResult', jobId, act, i, res, ms: performance.now() - t0 });
         }).catch(error => {
             self.postMessage({ type: 'error', jobId, phase: 'look', message: String((error && error.stack) || error) });
         });

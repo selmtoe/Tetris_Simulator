@@ -311,15 +311,19 @@ class V3WasmBridge {
         return v3EncodeSnapshot(snapshot, this.snapshotVersion);
     }
 
-    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-4') {
+    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-5') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
-        const bytes = await response.arrayBuffer();
+        // Streaming: the browser keeps the optimized code in its cache, so the next visit does not start on the slow baseline code.
+        let module = null;
+        if (WebAssembly.compileStreaming) {
+            try { module = await WebAssembly.compileStreaming(response.clone()); } catch (_) { module = null; } // e.g. a wrong MIME type
+        }
+        if (!module) module = await WebAssembly.compile(await response.arrayBuffer());
         // The module is freestanding except for the clock import used by the timing-split export.
-        const result = await WebAssembly.instantiate(bytes, V3_WASM_IMPORTS);
-        const bridge = new V3WasmBridge(result.instance);
-        bridge.module = result.module; // for the helper workers: loaded and compiled once
+        const bridge = new V3WasmBridge(await WebAssembly.instantiate(module, V3_WASM_IMPORTS));
+        bridge.module = module; // for the helper workers: loaded and compiled once
         return bridge;
     }
 
@@ -857,7 +861,17 @@ class V3WasmBridge {
         try { return this.exports.v3_look_begin(handle, ptr, bytes.length) >>> 0; } finally { this.free(ptr, bytes.length); }
     }
 
-    /** The job of the last `lookBegin`, for the helper workers. */
+    /** Job for the next stacking decision, from the predicted next position; the number of futures (0 = none). */
+    lookNextBegin(handle) { return this.exports.v3_look_next_begin(handle) >>> 0; }
+
+    /** Is this position the predicted one? */
+    lookNextOk(handle, snapshot) {
+        const bytes = this.encodeSnapshot(snapshot);
+        const ptr = this.allocBytes(bytes);
+        try { return this.exports.v3_look_next_ok(handle, ptr, bytes.length) === 1; } finally { this.free(ptr, bytes.length); }
+    }
+
+    /** The job of the last `lookBegin` / `lookNextBegin`, for the helper workers. */
     lookJob() {
         const n = this.exports.v3_look_job_size() >>> 0;
         const ptr = this.exports.v3_alloc(n);
