@@ -47,7 +47,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-5');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-6');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -239,7 +239,7 @@ function setExternalConfirmEnabled(on) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-5';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-6';
         const make = () => {
             const worker = new Worker('./ren-ai-look-subworker.js' + qs);
             return {
@@ -376,7 +376,7 @@ let warmed = null;
 function warmUpCode() {
     if (warmed || !bridge.module) return;
     warmed = 'running';
-    const qs = (self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-5';
+    const qs = (self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-6';
     const w = new Worker('./ren-ai-look-subworker.js' + qs);
     const end = result => { warmed = result; w.terminate(); };
     w.onmessage = e => { if (e.data && e.data.type === 'warmed') end(e.data); };
