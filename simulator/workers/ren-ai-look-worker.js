@@ -41,13 +41,14 @@
  */
 
 /* This is the REN AI of ren-ai-worker.js plus a look-ahead while stacking: in a tense position the choices "stack on",
- * "start the REN now" and "hand the game to the normal bot" are each played on for 5 s in 8 futures (visible information
- * only) on the helper workers, while this worker searches the stacking move. See `startLook`.
+ * "start the REN now" and "hand the game to the normal bot" are each played on for 8 s in 8 futures (visible information
+ * only) against an opponent that thinks 8k nodes a move, on the helper workers, while this worker searches the stacking move
+ * and already while the piece before is still being moved. It acts only when one more move first would be too late. See `startLook`.
  */
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-6');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-7');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -87,10 +88,16 @@ const BG_STEP = 128;
 const BG_SLICE_MS = 14;
 
 // nodes, opponent's thousand nodes, futures, horizon ms, margin, height (own rows + garbage on its way) from which to look,
-// hand-over allowed, light rollouts: the setting of the native test (runs/az/lookgate44.sh)
-const LOOK_SPEC = '1000,2,8,5000,0.12,12,1,1';
+// hand-over allowed, light rollouts, threads, "one move later" is asked too, fuel rows from which a REN that is as safe starts at once:
+// the setting "fo" of the native test (runs/az/match95b.sh: 200 games, losses 17 -> 4)
+const LOOK_SPEC = '1000,8,8,8000,0.12,12,1,1,1,1,12';
+// a device too slow for that (a phone, a PC busy with something else): a lighter opponent (2k nodes) and 5 s; one future costs about 0.3 of the deep one
+const LOOK_SPEC_LIGHT = '1000,2,8,5000,0.12,12,1,1,1,1,12';
+const LIGHT_COST = 0.3;
 // decide on what has been played by then (the futures normally end while the stacking move is still searched)
+// (longer when stacking on is known to die in some future: then the other choices are worth the wait)
 const LOOK_CAP_MS = 200;
+const LOOK_CAP_DANGER_MS = 250;
 const LOOK_PATIENCE_MS = 70;
 
 let bridge = null;
@@ -128,8 +135,10 @@ let lookSerial = 0;
 // the look-ahead at the next decision, started early (see startNextLook)
 let nextLook = null;
 // running mean of one look-ahead future on a helper; a phone needs far longer than a PC
-let lookTaskMs = 0;
+let lookTaskMs = 0; // of a light one: a deep one counts LIGHT_COST of its time
 const SLOW_TASK_MS = 45;
+const TOO_SLOW_FOR_DEEP_MS = 75;
+let lookDeep = true;
 const isSlow = () => lookTaskMs > SLOW_TASK_MS;
 
 const ready = V3WasmBridge.load().then(value => {
@@ -221,10 +230,11 @@ function pushRulesToSubs() {
 function desiredHelperCount() {
     if (typeof self !== 'undefined' && self && self.__REN_AI_HELPERS__ !== undefined) {
         const n = Math.floor(Number(self.__REN_AI_HELPERS__));
-        if (Number.isFinite(n) && n >= 1) return Math.min(8, n);
+        if (Number.isFinite(n) && n >= 1) return Math.min(16, n);
     }
     const hc = (typeof self !== 'undefined' && self.navigator) ? Math.floor(Number(self.navigator.hardwareConcurrency)) : 0;
-    // 16 or more hardware threads: one helper per future, so the look-ahead is over in one round
+    // 16 or more hardware threads: one helper per future, so "stack on" is over in one round; from 24 the other choices go faster too
+    if (hc >= 24) return 12;
     if (hc >= 16) return 8;
     if (Number.isFinite(hc) && hc > 0) return Math.min(4, Math.max(2, hc - 1));
     return 2;
@@ -239,7 +249,7 @@ function setExternalConfirmEnabled(on) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-6';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-7';
         const make = () => {
             const worker = new Worker('./ren-ai-look-subworker.js' + qs);
             return {
@@ -319,7 +329,7 @@ function onSubMessage(sub, message) {
     }
     if (message.type === 'lookResult') {
         if (sub.busyKind === 'look') { sub.busy = false; sub.busyKind = null; }
-        lookTaskMs += ((Number(message.ms) || 0) - lookTaskMs) * 0.2;
+        lookTaskMs += ((Number(message.ms) || 0) * (sub.lookDeep ? LIGHT_COST : 1) - lookTaskMs) * 0.2;
         const look = currentLook;
         if (look && look.jobId === message.jobId) recordLook(look, message.act, message.i, message.res);
         if (currentLook) pumpLook(currentLook);
@@ -376,7 +386,7 @@ let warmed = null;
 function warmUpCode() {
     if (warmed || !bridge.module) return;
     warmed = 'running';
-    const qs = (self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-6';
+    const qs = (self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-7';
     const w = new Worker('./ren-ai-look-subworker.js' + qs);
     const end = result => { warmed = result; w.terminate(); };
     w.onmessage = e => { if (e.data && e.data.type === 'warmed') end(e.data); };
@@ -426,7 +436,8 @@ function ensureBot(data) {
     // the stacker weights are built when the bot is created
     bridge.setSetting('V3_STACK_CLEARPEN', String(pen));
     bot = bridge.create(nodes, seed);
-    bridge.lookSet(bot, LOOK_SPEC);
+    lookDeep = lookTaskMs <= TOO_SLOW_FOR_DEEP_MS;
+    bridge.lookSet(bot, lookDeep ? LOOK_SPEC : LOOK_SPEC_LIGHT);
     botNodes = nodes;
     botSeed = seed;
     botClearPen = pen;
@@ -464,24 +475,33 @@ function startLook(job, data) {
         early.t0 = now();
         job.look = new Promise(resolve => { early.resolve = resolve; });
         if (early.done) finishLook(early);
-        else early.timer = setTimeout(() => endLook(early), LOOK_CAP_MS);
+        else capLook(early);
         return;
     }
     if (early && currentLook === early) currentLook = null;
+    setLookDepth(SLOW_TASK_MS); // the decision waits for all of it: light already on a device that is somewhat slow
     const n = bridge.lookBegin(bot, data); // also resets the answer to "stack on"
-    // unforeseen position on a slow device: the survival check alone; the look-ahead comes back with the next piece
-    const look = n && !isSlow() ? newLook(n) : null;
+    // unforeseen position on a very slow device: the survival check alone; the look-ahead comes back with the next piece
+    const look = n && lookTaskMs <= TOO_SLOW_FOR_DEEP_MS ? newLook(n) : null;
     if (!look) return;
     look.job = job;
     job.look = new Promise(resolve => { look.resolve = resolve; });
-    look.timer = setTimeout(() => endLook(look), LOOK_CAP_MS);
+    capLook(look);
     if (usableHelperCount()) pumpLook(look); else playLookHere(look);
+}
+
+/** From here on the decision waits: end the look-ahead at the cap with what has been played. */
+function capLook(look) {
+    look.timer = setTimeout(() => {
+        if (look.asked.size > 1) look.timer = setTimeout(() => endLook(look), LOOK_CAP_DANGER_MS - LOOK_CAP_MS);
+        else endLook(look);
+    }, LOOK_CAP_MS);
 }
 
 function newLook(n) {
     const look = {
-        jobId: ++lookSerial, job: null, n, bytes: bridge.lookJob(), res: new Uint32Array(3 * n).fill(0xffffffff),
-        queue: [], out: 0, more: false, local: false, early: false, done: false, t0: now(), timer: null, resolve: null
+        jobId: ++lookSerial, job: null, n, deep: lookDeep, bytes: bridge.lookJob(), res: new Uint32Array(5 * n).fill(0xffffffff),
+        queue: [], out: 0, asked: new Set([0]), local: false, early: false, done: false, t0: now(), timer: null, resolve: null
     };
     if (!look.bytes) return null;
     for (let i = 0; i < n; i++) look.queue.push([0, i]);
@@ -489,10 +509,19 @@ function newLook(n) {
     return look;
 }
 
+/** Deep or light, by the time the last futures took here (back to deep only when clearly fast enough). */
+function setLookDepth(limit = TOO_SLOW_FOR_DEEP_MS) {
+    const deep = lookTaskMs <= limit * (lookDeep ? 1 : 0.7);
+    if (deep === lookDeep) return;
+    lookDeep = deep;
+    bridge.lookSet(bot, deep ? LOOK_SPEC : LOOK_SPEC_LIGHT);
+}
+
 /** After a stacking move: the helpers look ahead at the next decision while this piece is still being moved. */
 function startNextLook() {
     nextLook = null;
     if (!usableHelperCount()) return;
+    setLookDepth();
     const n = bridge.lookNextBegin(bot);
     const look = n ? newLook(n) : null;
     if (!look) return;
@@ -504,13 +533,23 @@ function startNextLook() {
 function recordLook(look, act, i, res) {
     look.res[act * look.n + i] = res;
     look.out--;
-    // stacking on dies somewhere: play the other two choices as well, in the same futures
-    if (act === 0 && res >>> 31 && !look.more) {
-        look.more = true;
-        for (let k = 0; k < look.n; k++) look.queue.push([1, k], [2, k]);
+    // stacking on dies somewhere: play the other two choices as well, in the same futures, then (nearly always asked next) "hand over
+    // one move later"
+    if (act === 0 && res >>> 31) askFor(look, [1, 2, 4]);
+    if (look.queue.length || look.out > 0) return lookEnough(look);
+    const next = bridge.lookStep(bot, look.res, false);
+    if (next.need && askFor(look, next.need)) { if (!look.local) pumpLook(look); } else endLook(look);
+}
+
+/** Queue every future of these choices that is not asked for yet; false when there was none. */
+function askFor(look, choices) {
+    let added = false;
+    for (const pair of [choices.filter(c => c < 3), choices.filter(c => c >= 3)]) {
+        const fresh = pair.filter(c => !look.asked.has(c));
+        for (let k = 0; k < look.n; k++) for (const c of fresh) { look.queue.push([c, k]); added = true; }
+        for (const c of fresh) look.asked.add(c);
     }
-    if (!look.queue.length && look.out <= 0) endLook(look);
-    else lookEnough(look);
+    return added;
 }
 
 /** The decision waits only for this look-ahead, for a while now, and half of the futures all live: that is enough to stack on. */
@@ -533,6 +572,7 @@ function pumpLook(look) {
         const [act, i] = look.queue.shift();
         sub.busy = true;
         sub.busyKind = 'look';
+        sub.lookDeep = look.deep;
         look.out++;
         sub.worker.postMessage({ type: 'lookTask', jobId: look.jobId, act, i, bytes: look.bytes });
     }
@@ -542,7 +582,7 @@ function pumpLook(look) {
 function playLookHere(look) {
     if (look.local) return;
     look.local = true;
-    // what a lost helper was playing stays unplayed: `lookPick` ignores it
+    // what a lost helper was playing stays unplayed: `lookStep` ignores it
     look.out = 0;
     if (!bridge.lookLoad(look.bytes)) return endLook(look);
     const step = () => {
@@ -566,11 +606,11 @@ function endLook(look) {
 
 function finishLook(look) {
     if (!look.job.aborted && bot) {
-        const act = bridge.lookPick(bot, look.res);
+        const { act } = bridge.lookStep(bot, look.res, true);
         look.job.timing.look = {
-            act: ['stack', 'fire', 'hand'][act], ms: now() - look.t0, here: look.local, early: look.early,
+            act: ['stack', 'fire', 'hand'][act], ms: now() - look.t0, here: look.local, early: look.early, deep: look.deep,
             played: look.res.reduce((s, x) => s + (x !== 0xffffffff), 0),
-            deaths: [0, 1, 2].map(a => look.res.slice(a * look.n, (a + 1) * look.n).reduce((s, x) => s + (x !== 0xffffffff && x >>> 31), 0))
+            deaths: [0, 1, 2, 3, 4].map(a => look.res.slice(a * look.n, (a + 1) * look.n).reduce((s, x) => s + (x !== 0xffffffff && x >>> 31), 0))
         };
     }
     look.resolve();

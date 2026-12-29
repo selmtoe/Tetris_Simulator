@@ -13,9 +13,9 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-6');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-7');
 
-const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-6';
+const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-7';
 
 let bridge = null;
 let lookLoaded = 0;
@@ -98,10 +98,10 @@ async function warmUp(module, ms) {
     const positions = [at(board(0, []), board(0, [])), stacking, stacking, at(board(12, [9]), board(8, [0]))];
     for (let round = 0; round < 20; round++) {
         const bot = b.create(5000, 7 + round);
-        b.lookSet(bot, '1000,2,8,5000,0.12,8,1,1');
+        b.lookSet(bot, '1000,8,8,8000,0.12,8,1,1,1,1,12');
         for (const p of positions) {
             const n = b.lookBegin(bot, p);
-            if (n && b.lookLoad(b.lookJob())) for (let i = 0; i < 3; i++) b.lookTask(i, 0);
+            if (n && b.lookLoad(b.lookJob())) for (let i = 0; i < 5; i++) b.lookTask(i, 0);
             b.analyze(bot, p);
             if (performance.now() - t0 > ms) return;
         }

@@ -43,8 +43,8 @@ const AI_MODEL_CATALOG = Object.freeze({
         id: 'ren-ai-look',
         name: 'REN AI 先読みあり（実験・デバッグ専用）',
         shortName: 'REN AI 先読み',
-        description: '「REN AI」に、積み込み中の先読みを加えた試作版。危ない高さになったら「積み続ける・すぐRENを始める・普通の火力AIに渡す」を5秒先まで8通りずつ試し打ちし、負けが一番少ないものを選ぶ。火力型との 400 対では負け 28→21（まだ誤差の範囲で、強くなったとは言い切れない）。それ以外は REN AI と同じ。デバッグモードでのみ選択可。',
-        workerUrl: './simulator/workers/ren-ai-look-worker.js?v=ren-ai-look-6',
+        description: '「REN AI」に、積み込み中の先読みを加えた試作版。危ない高さになったら「積み続ける・すぐRENを始める・普通の火力AIに渡す」を、強めの相手（1手8000ノード）で8秒先まで8通りずつ試し打ちし、あと1手待つと間に合わない時だけ動く。横の6列にすき間を作らずに積める時だけ積み始め、積み込みは途中で切らない。PC版の火力型との 200 対では負け 17→4（設定を選ぶのに使った試合なので、実力より良く出ている可能性がある）。ブラウザでは時間の上限があり、間に合わない分は途中までの結果で決める。遅い端末では先読みを軽くする。デバッグモードでのみ選択可。',
+        workerUrl: './simulator/workers/ren-ai-look-worker.js?v=ren-ai-look-7',
         debugOnly: true,
         sendsOpponent: true,
         sendsRules: true

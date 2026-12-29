@@ -311,7 +311,7 @@ class V3WasmBridge {
         return v3EncodeSnapshot(snapshot, this.snapshotVersion);
     }
 
-    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-6') {
+    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-7') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
@@ -888,16 +888,22 @@ class V3WasmBridge {
         try { return this.exports.v3_look_load(ptr, bytes.length) === 1; } finally { this.free(ptr, bytes.length); }
     }
 
-    /** Play future `i` of choice `act` (0 stack on, 1 fire, 2 hand over); the top bit of the result = we died. */
+    /** Play future `i` of choice `act` (0 stack on, 1 fire, 2 hand over, 3 / 4 = 1 / 2 one move later); the top bit of the result = we died. */
     lookTask(act, i) {
         return this.exports.v3_look_task(act, i) >>> 0;
     }
 
-    /** Decide from the results (3 x futures words, 0xffffffff = not played): 0 stack on, 1 fire, 2 hand over. */
-    lookPick(handle, res) {
+    /**
+     * Decide from the results (5 choices x futures words, 0xffffffff = not played): { act } (0 stack on, 1 fire, 2 hand over), or
+     * { need: [choices to play first] } - never with `last`, which also makes the bot follow the answer at its next decision.
+     */
+    lookStep(handle, res, last) {
         const bytes = new Uint8Array(res.buffer, res.byteOffset, res.byteLength);
         const ptr = this.allocBytes(bytes);
-        try { return this.exports.v3_look_pick(handle, ptr, 1) >>> 0; } finally { this.free(ptr, bytes.length); }
+        try {
+            const r = this.exports.v3_look_step(handle, ptr, last ? 1 : 0) >>> 0;
+            return r & 0x100 ? { need: [0, 1, 2, 3, 4].filter(k => r >>> k & 1) } : { act: r };
+        } finally { this.free(ptr, bytes.length); }
     }
 
     /** Helper worker: decode + install a confirmation job. */
