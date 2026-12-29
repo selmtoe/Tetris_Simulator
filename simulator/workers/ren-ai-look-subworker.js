@@ -13,9 +13,9 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-7');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-8');
 
-const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-7';
+const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-8';
 
 let bridge = null;
 let lookLoaded = 0;

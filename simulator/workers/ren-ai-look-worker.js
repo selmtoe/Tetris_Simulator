@@ -48,7 +48,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-7');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-8');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -249,7 +249,7 @@ function setExternalConfirmEnabled(on) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-7';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-8';
         const make = () => {
             const worker = new Worker('./ren-ai-look-subworker.js' + qs);
             return {
@@ -386,7 +386,7 @@ let warmed = null;
 function warmUpCode() {
     if (warmed || !bridge.module) return;
     warmed = 'running';
-    const qs = (self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-7';
+    const qs = (self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-8';
     const w = new Worker('./ren-ai-look-subworker.js' + qs);
     const end = result => { warmed = result; w.terminate(); };
     w.onmessage = e => { if (e.data && e.data.type === 'warmed') end(e.data); };
@@ -485,6 +485,7 @@ function startLook(job, data) {
     const look = n && lookTaskMs <= TOO_SLOW_FOR_DEEP_MS ? newLook(n) : null;
     if (!look) return;
     look.job = job;
+    look.ren = bridge.mode(bot) === 2;
     job.look = new Promise(resolve => { look.resolve = resolve; });
     capLook(look);
     if (usableHelperCount()) pumpLook(look); else playLookHere(look);
@@ -535,7 +536,7 @@ function recordLook(look, act, i, res) {
     look.out--;
     // stacking on dies somewhere: play the other two choices as well, in the same futures, then (nearly always asked next) "hand over
     // one move later"
-    if (act === 0 && res >>> 31) askFor(look, [1, 2, 4]);
+    if (act === 0 && res >>> 31) askFor(look, look.ren ? [2, 4] : [1, 2, 4]); // a running REN cannot be started
     if (look.queue.length || look.out > 0) return lookEnough(look);
     const next = bridge.lookStep(bot, look.res, false);
     if (next.need && askFor(look, next.need)) { if (!look.local) pumpLook(look); } else endLook(look);
@@ -1391,7 +1392,8 @@ async function postAnalysis(data) {
         job.thinkMs = timed ? thinkMs : 0;
         const mode = bridge.mode(bot);
         job.look = null;
-        if (mode === 1) startLook(job, data);
+        // also while a REN runs (go on or hand over): in 200 PC games leaving that out lost 12 instead of 7
+        if (mode === 1 || mode === 2) startLook(job, data);
         else if (nextLook) { if (currentLook === nextLook) currentLook = null; nextLook = null; }
         if (!timed) {
             await job.look;
@@ -1414,7 +1416,13 @@ async function postAnalysis(data) {
         } else if (mode === 1) {
             move = await runTimedStack(data, job);
         } else {
-            // REN executor: ~0.4 ms median, nothing to slice
+            // REN executor: ~0.4 ms median, nothing to slice; at a dangerous height it waits for the look-ahead
+            const t0 = now();
+            job.waitsForLook = true;
+            if (currentLook) lookEnough(currentLook);
+            await job.look;
+            job.timing.lookWaitMs = now() - t0;
+            if (job.aborted) return;
             move = await decideCall(job, () => bridge.analyze(bot, data));
         }
     } finally {
