@@ -311,7 +311,7 @@ class V3WasmBridge {
         return v3EncodeSnapshot(snapshot, this.snapshotVersion);
     }
 
-    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-10') {
+    static async load(wasmPath = './ren-ai-look.wasm?v=ren-ai-look-11') {
         const url = new URL(wasmPath, self.location.href);
         const response = await fetch(url);
         if (!response.ok) throw new Error(`v3 WASM HTTP ${response.status}`);
@@ -584,6 +584,34 @@ class V3WasmBridge {
         if (!handle || !this.exports.v3_spec_nodes) return 0;
         return this.exports.v3_spec_nodes(handle) >>> 0;
     }
+
+    /** The decision being made has to be over `ms` from now (0 = no limit): every part of it searches as deep as fits. */
+    setDue(ms) { this.exports.v3_set_due(Math.max(0, Number(ms) || 0)); }
+
+    /** Will the pending Normal decision begin a stack? */
+    specStarts(handle) { return this.exports.v3_spec_starts(handle) === 1; }
+
+    /** Will the two-player search look at the pending Normal decision? */
+    specTense(handle) { return this.exports.v3_spec_tense(handle) === 1; }
+
+    /** The two-player search of the pending Normal decision as a job for the helper workers (null = nothing to compare). */
+    stageBegin(handle) { return this.exports.v3_stage_begin(handle) ? this.pendingConfirmJob() : null; }
+
+    /** Its tasks that are still to be played, most urgent first. */
+    stageWant() {
+        if (!this.stageWantPtr) this.stageWantPtr = this.exports.v3_alloc(64 * 4);
+        const n = this.exports.v3_stage_want(this.stageWantPtr, 64) >>> 0;
+        return Array.from(new Uint32Array(this.memory.buffer, this.stageWantPtr, n));
+    }
+
+    /** The result of one of them, as `confirmWorkerTask` gave it on the helper. */
+    stageGive(k, r) {
+        if (!this.stageGivePtr) this.stageGivePtr = this.exports.v3_alloc(24);
+        new Uint32Array(this.memory.buffer, this.stageGivePtr, 6).set([1, r.utilityBits, r.pWinBits, r.pLossBits, r.term, r.stillWait]);
+        this.exports.v3_stage_give(k >>> 0, this.stageGivePtr);
+    }
+
+    stageClear() { this.exports.v3_stage_clear(); }
 
     /** Finish the pending speculative decision at the nodes already searched (no node top-up). */
     specFinishNow(handle, hasOfc, ofc) {

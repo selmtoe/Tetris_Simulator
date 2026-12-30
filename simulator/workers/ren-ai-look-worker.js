@@ -11,10 +11,12 @@
  *   bit-identical and never starts background thinking.
  * - Timed (`thinkTimeMs > 0` and `background !== false`, what the simulator sends): Cold
  *   Clear-style time slicing plus *full* thinking ahead.
+ *     EVERY timed decision answers within `thinkTimeMs` (the simulator starts the piece at that moment anyway), however
+ *     tense the position: each part searches as deep as fits in its share of the time (`job.due`, `v3_set_due`), and what
+ *     needs longer is done ahead, while the piece before is still being moved.
  *     Normal: `v3_spec_begin_timed` (consumes and specializes the pre-rerooted `bg_next` tree of
- *     this turn's position), the two `opp_forecast` helpers run in parallel, the search advances in
- *     ~4 ms slices and finishes as soon as both halves are in and either the search is done or
- *     `thinkTimeMs` passed with `min(N, 15000)` nodes.
+ *     this turn's position), the search advances in ~4 ms slices. A decision that begins a stack gives its time to the
+ *     stack search. There is no time for the deep confirmation of a search2p override: it goes ahead without.
  *     Stack: `v3_stack_step_begin(use_bg=1)` (specializes the pre-searched `bg_stack` tree on the
  *     new position), slices, and the exact plan tail. On a hit the search starts at 90k-120k nodes,
  *     so it tops up to the FULL node budget in a few ms.
@@ -48,7 +50,7 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-10');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-11');
 
 const WORKER_DEFAULT_SEED = 0x5eed1234;
 // The tuned bot is `own30` (30k nodes); the simulator's Cold Clear node limits are much larger.
@@ -65,11 +67,6 @@ const TIMED_SPEC_CHUNK = 64;
 const TIMED_SPEC_MIN = 16;
 const TIMED_SPEC_MAX = 512;
 const TIMED_STACK_CHUNK = 64;
-// A timed decision keeps searching until the deadline AND at least this many nodes (Cold Clear's
-// `thinkTimeMs` alone would finish far too shallow on a cold root; the pre-searched tree usually
-// makes this already true on the first slice).
-const NORMAL_MIN_NODES = 15000;
-const STACK_MIN_NODES = 20000;
 // A helper that has not answered by then no longer blocks the decision: compute the sample locally.
 const SPEC_WATCHDOG_MS = 5000;
 // Give up on the helper workers when they are not ready shortly after boot.
@@ -99,6 +96,25 @@ const LIGHT_COST = 0.3;
 const LOOK_CAP_MS = 200;
 const LOOK_CAP_DANGER_MS = 250;
 const LOOK_PATIENCE_MS = 70;
+// timed decisions: the answer leaves this long before `thinkTimeMs`; the search and the wait for the look-ahead end at these shares
+// of the time (the rest: the gap rule's second search)
+const REPLY_MARGIN_MS = 5;
+const SEARCH_SHARE = 0.65;
+const NORMAL_SHARE = 0.9; // a normal move: nothing long comes after its search,
+const TENSE_SHARE = 0.3; // unless it is tense: then the two-player search
+const LOOK_SHARE = 0.7;
+const STAGE_SHARE = 0.95; // the helpers play the two-player search until then
+// a look-ahead that could not be started early has this little time: the light one below this
+const DEEP_LOOK_MIN_MS = 150;
+/** ms from the start of the decision at which this share of its time is used up (untimed: never) */
+const shareMs = (job, share) => job.timed ? Math.max(1, (job.thinkMs - REPLY_MARGIN_MS) * share) : Infinity;
+/** When the decision began: when it was asked for (the message may have waited for a slice of thinking ahead), MIN_LEFT_MS always left. */
+const MIN_LEFT_MS = 25;
+const startOf = data => {
+    const t = now(), sent = Number(data.sentAt) - performance.timeOrigin;
+    return sent < t ? Math.max(sent, Math.min(t, t - (Number(data.thinkTimeMs) || 0) + MIN_LEFT_MS)) : t;
+};
+const setDue = job => bridge.setDue(job.timed ? Math.max(0.5, job.thinkMs - REPLY_MARGIN_MS - (now() - job.startedAt)) : 0);
 
 let bridge = null;
 let bot = 0;
@@ -132,6 +148,9 @@ let controlEpoch = 0;
 // one look-ahead at a time
 let currentLook = null;
 let lookSerial = 0;
+// the two-player search of the decision being made, on the helpers (see runStage)
+let currentStage = null;
+let stageSerial = 0;
 // the look-ahead at the next decision, started early (see startNextLook)
 let nextLook = null;
 // running mean of one look-ahead future on a helper; a phone needs far longer than a PC
@@ -249,7 +268,7 @@ function setExternalConfirmEnabled(on) {
 function spawnSubworkers() {
     if (!bridge || !bridge.supported() || typeof Worker === 'undefined') return;
     try {
-        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-10';
+        const qs = (typeof self !== 'undefined' && self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-11';
         const make = () => {
             const worker = new Worker('./ren-ai-look-subworker.js' + qs);
             return {
@@ -290,6 +309,7 @@ function terminateSubs() {
     }
     subs = null;
     subsReady = false;
+    if (currentStage) endStage(currentStage); // the decision plays the rest itself, as time allows
     if (currentLook && currentLook.job) playLookHere(currentLook);
     else if (currentLook) { currentLook = null; nextLook = null; }
 }
@@ -332,6 +352,19 @@ function onSubMessage(sub, message) {
         lookTaskMs += ((Number(message.ms) || 0) * (sub.lookDeep ? LIGHT_COST : 1) - lookTaskMs) * 0.2;
         const look = currentLook;
         if (look && look.jobId === message.jobId) recordLook(look, message.act, message.i, message.res);
+        if (currentLook) pumpLook(currentLook);
+        return;
+    }
+    if (message.type === 'stageResult') {
+        if (sub.busyKind === 'stage') { sub.busy = false; sub.busyKind = null; }
+        const st = currentStage;
+        if (st && st.jobId === message.jobId) {
+            st.out--;
+            st.played++;
+            st.taskMs = Math.max(st.taskMs, Number(message.ms) || 0);
+            bridge.stageGive(message.k, message.res);
+            pumpStage(st);
+        }
         if (currentLook) pumpLook(currentLook);
         return;
     }
@@ -386,7 +419,7 @@ let warmed = null;
 function warmUpCode() {
     if (warmed || !bridge.module) return;
     warmed = 'running';
-    const qs = (self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-10';
+    const qs = (self.location && self.location.search) ? self.location.search : '?v=ren-ai-look-11';
     const w = new Worker('./ren-ai-look-subworker.js' + qs);
     const end = result => { warmed = result; w.terminate(); };
     w.onmessage = e => { if (e.data && e.data.type === 'warmed') end(e.data); };
@@ -451,6 +484,7 @@ function abortActive() {
     // A pending external confirmation must never resume / apply an old move after a control message.
     if (currentConfirm) cancelConfirmState(currentConfirm);
     if (currentLook && currentLook !== nextLook) endLook(currentLook);
+    if (currentStage) endStage(currentStage);
     if (bridge && bridge.confirmCancel) { try { bridge.confirmCancel(); } catch (_) { /* ignore */ } }
     if (active) {
         active.aborted = true;
@@ -479,7 +513,9 @@ function startLook(job, data) {
         return;
     }
     if (early && currentLook === early) currentLook = null;
-    setLookDepth(SLOW_TASK_MS); // the decision waits for all of it: light already on a device that is somewhat slow
+    if (job.timed && job.thinkMs < DEEP_LOOK_MIN_MS) {
+        if (lookDeep) { lookDeep = false; bridge.lookSet(bot, LOOK_SPEC_LIGHT); }
+    } else setLookDepth(SLOW_TASK_MS); // the decision waits for all of it: light already on a device that is somewhat slow
     const n = bridge.lookBegin(bot, data); // also resets the answer to "stack on"
     // unforeseen position on a very slow device: the survival check alone; the look-ahead comes back with the next piece
     const look = n && lookTaskMs <= TOO_SLOW_FOR_DEEP_MS ? newLook(n) : null;
@@ -493,6 +529,12 @@ function startLook(job, data) {
 
 /** From here on the decision waits: end the look-ahead at the cap with what has been played. */
 function capLook(look) {
+    if (look.job.timed) {
+        // a REN move itself takes no time, a stacking move needs the rest for its own search
+        const end = shareMs(look.job, bridge.mode(bot) === 2 ? 1 : LOOK_SHARE);
+        look.timer = setTimeout(() => endLook(look), Math.max(0, end - (now() - look.job.startedAt)));
+        return;
+    }
     look.timer = setTimeout(() => {
         if (look.asked.size > 1) look.timer = setTimeout(() => endLook(look), LOOK_CAP_DANGER_MS - LOOK_CAP_MS);
         else endLook(look);
@@ -527,6 +569,7 @@ function startNextLook() {
     const look = n ? newLook(n) : null;
     if (!look) return;
     look.early = true;
+    look.ren = bridge.mode(bot) === 2;
     nextLook = look;
     pumpLook(look);
 }
@@ -555,7 +598,7 @@ function askFor(look, choices) {
 
 /** The decision waits only for this look-ahead, for a while now, and half of the futures all live: that is enough to stack on. */
 function lookEnough(look) {
-    if (!look.job || !look.job.waitsForLook || currentLook !== look || now() - look.job.startedAt < LOOK_PATIENCE_MS) return;
+    if (!look.job || look.job.timed || !look.job.waitsForLook || currentLook !== look || now() - look.job.startedAt < LOOK_PATIENCE_MS) return;
     let played = 0;
     for (let i = 0; i < look.n; i++) {
         if (look.res[i] === 0xffffffff) continue;
@@ -579,6 +622,44 @@ function pumpLook(look) {
     }
 }
 
+/**
+ * A tense normal move: the helpers play the futures of the two-player search, from the normal search as it is now. Resolves when all
+ * are back or at STAGE_SHARE of the time; what is missing then is left out (or played here, as far as time allows).
+ */
+function runStage(job) {
+    if (!usableHelperCount()) return null;
+    const bytes = bridge.stageBegin(bot);
+    if (!bytes) return null;
+    const st = { jobId: ++stageSerial, bytes, asked: new Set(), out: 0, played: 0, taskMs: 0, t0: now(), timer: null, resolve: null };
+    currentStage = st;
+    const done = new Promise(resolve => { st.resolve = resolve; });
+    st.timer = setTimeout(() => endStage(st), Math.max(0, shareMs(job, STAGE_SHARE) - (now() - job.startedAt)));
+    pumpStage(st);
+    return done.then(() => { job.timing.stage = { ms: now() - st.t0, played: st.played, asked: st.asked.size, taskMs: st.taskMs }; });
+}
+
+function pumpStage(st) {
+    const open = bridge.stageWant().filter(k => !st.asked.has(k));
+    if (!open.length && st.out <= 0) return endStage(st);
+    for (const sub of subs || []) {
+        if (!open.length) return;
+        if (sub.dead || !sub.ready || sub.busy) continue;
+        const k = open.shift();
+        st.asked.add(k);
+        sub.busy = true;
+        sub.busyKind = 'stage';
+        st.out++;
+        sub.worker.postMessage({ type: 'stageTask', jobId: st.jobId, k, bytes: st.bytes });
+    }
+}
+
+function endStage(st) {
+    if (currentStage !== st) return;
+    currentStage = null;
+    clearTimeout(st.timer);
+    st.resolve();
+}
+
 /** No (more) helpers: play the rest on this worker, one future per turn of the event loop, until the cap. */
 function playLookHere(look) {
     if (look.local) return;
@@ -591,7 +672,10 @@ function playLookHere(look) {
         if (!look.queue.length || now() - look.t0 >= LOOK_CAP_MS) return endLook(look);
         const [act, i] = look.queue.shift();
         look.out++;
-        recordLook(look, act, i, bridge.lookTask(act, i));
+        bridge.setDue(0);
+        const res = bridge.lookTask(act, i);
+        if (look.job) setDue(look.job);
+        recordLook(look, act, i, res);
         setTimeout(step, 0);
     };
     setTimeout(step, 0);
@@ -856,6 +940,7 @@ async function runConfirmPhase(job, callFn) {
                 taskMs: state.taskMs ? state.taskMs.slice() : [],
                 wallMs: now() - state.t0
             };
+            if (job.timed) bridge.setDue(job.thinkMs); // the decision is played again up to here, then takes the verdict
             const ok = bridge.confirmResume(keep, state.doneCount);
             if (!ok) return await fallbackOneThread(job, callFn);
             let move = callFn();
@@ -893,7 +978,10 @@ async function decideCall(job, callFn) {
     if (bridge && bridge.lastNeedsConfirm) {
         bridge.lastNeedsConfirm = false;
         job.confirmRan = true;
+        bridge.setDue(0);
+        const t0 = now();
         move = await runConfirmPhase(job, callFn);
+        if (job.timing) job.timing.confirmMs = now() - t0;
         if (job.aborted) return null;
     }
     return move;
@@ -1082,11 +1170,9 @@ function runSpec(job) {
 }
 
 /**
- * Timed Normal decision (`thinkTimeMs > 0`): the two forecast halves run on the helpers while the
- * search advances in slices. `specBeginTimed` first specializes the pre-rerooted background tree of
- * this turn's position, so on a hit the search starts at 90k-115k nodes and reaches the full node
- * budget within a few milliseconds. It finishes as soon as both halves are in AND either the
- * search is complete or the deadline has passed with `min(botNodes, 15000)` nodes searched.
+ * Timed Normal decision (`thinkTimeMs > 0`): `specBeginTimed` first specializes the pre-rerooted background tree of this
+ * turn's position, so on a hit the search starts at 90k-115k nodes and is complete within a few milliseconds; otherwise it goes as
+ * deep as fits in NORMAL_SHARE (TENSE_SHARE) of the time.
  */
 function runTimedNormal(data, job) {
     return new Promise((resolve, reject) => {
@@ -1110,9 +1196,6 @@ function runTimedNormal(data, job) {
         job.sb = sb;
         job.speculated = 1;
         job.bgHit = bridge.bgHitLast(bot) === 1;
-        job.minNodes = Math.min(botNodes, NORMAL_MIN_NODES);
-        const useHelpers = Boolean(subsReady && subs && !subs.some(s => s.dead));
-        job.usedSubs = useHelpers;
 
         let settled = false;
         const settle = move => {
@@ -1133,14 +1216,14 @@ function runTimedNormal(data, job) {
             if (settled || finishing) return;
             if (job.aborted) return settle(null);
             try {
-                if (!job.s0 || !job.s1) {
-                    if (!job.s0) job.s0 = bridge.oppForecastSample(sb.bytes, 0, 0);
-                    if (!job.s1) job.s1 = bridge.oppForecastSample(sb.bytes, 1, job.s0.draws);
-                }
-                const ofc = bridge.oppForecastCombine(job.s0.sent, job.s1.sent);
-                const t0 = now();
+                // no forecast of the opponent's attack: only the old start rule read it, the learned start does not
                 finishing = true;
-                decideCall(job, () => bridge.specFinishNow(bot, true, ofc)).then(move => {
+                let t0 = now();
+                Promise.resolve(tense && !job.timing.starts ? runStage(job) : null).then(() => {
+                    t0 = now();
+                    if (job.aborted) return null;
+                    return decideCall(job, () => bridge.specFinishNow(bot, true, 0)).finally(() => bridge.stageClear());
+                }).then(move => {
                     finishing = false;
                     job.timing.finishMs = now() - t0;
                     settle(move);
@@ -1153,35 +1236,16 @@ function runTimedNormal(data, job) {
             }
         };
 
-        // the time budget is spent once the deadline passed with the minimum node count searched
-        const budgetUsed = () => now() - job.startedAt >= job.thinkMs && bridge.specNodes(bot) >= job.minNodes;
+        const tense = bridge.specTense(bot);
+        job.timing.tense = tense;
+        const budgetUsed = () => now() - job.startedAt >= shareMs(job, tense ? TENSE_SHARE : NORMAL_SHARE);
         const canFinish = () => job.searchDone || budgetUsed();
+        job.bothReady = true;
 
-        if (useHelpers) {
-            job.watchdog = setTimeout(() => {
-                job.subFailed = true;
-                finish();
-            }, SPEC_WATCHDOG_MS);
-            wireForecast(job, sb, canFinish, finish);
-        } else {
-            // single-worker host: the forecast first (it is the serial part of a 3-worker
-            // decision), then the search fills what is left of the time slice
-            try {
-                job.s0 = bridge.oppForecastSample(sb.bytes, 0, 0);
-                job.s1 = bridge.oppForecastSample(sb.bytes, 1, job.s0.draws);
-            } catch (error) {
-                return fail(error);
-            }
-            job.bothReady = true;
-        }
-
-        if (isEmptyBoard(data.board)) {
-            // Opening empty board: the predictor almost always switches straight to Stack
-            // (discarding any speculative Normal search). Wait event-driven for the two parallel
-            // forecast halves without wasting CPU on a search that will be dropped; the finish
-            // still completes Normal synchronously if the trigger does not fire.
-            job.searchDone = true;
-            if (job.bothReady || job.subFailed) finish();
+        // this decision begins a stack: all of its time for the stack search
+        if (bridge.specStarts(bot)) {
+            job.timing.starts = true;
+            finish();
             return;
         }
 
@@ -1192,9 +1256,6 @@ function runTimedNormal(data, job) {
             if (settled) return;
             if (job.aborted) return settle(null);
             if ((job.bothReady || job.subFailed) && canFinish()) return finish();
-            // No more searching: either the search is complete (wait event-driven for the helper
-            // replies, onOfc / onWake / the watchdog finish it) or the budget is spent (pause and
-            // let the helpers have the CPU; their reply finishes the decision).
             if (job.searchDone || budgetUsed()) return;
             const t0 = now();
             let more = false;
@@ -1210,8 +1271,6 @@ function runTimedNormal(data, job) {
             // re-check with the new node count / elapsed time: the slice may have spent the budget
             if ((job.bothReady || job.subFailed) && canFinish()) return finish();
             if (!job.searchDone && !budgetUsed()) return yieldNow(step);
-            // If the search is complete but the helpers are still out, wait event-driven for
-            // onOfc / onWake / the watchdog (they call `canFinish` and finish the decision).
         };
         step();
     });
@@ -1221,7 +1280,7 @@ function runTimedNormal(data, job) {
  * Timed Stack decision: the stepped plan search (`v3_stack_step_begin(use_bg=1)/step/finish`).
  * `use_bg=1` consumes the pre-searched Stack tree (the position after the previous move, with the
  * plan shifted by one lock) and specializes it on this position, so a hit starts at 90k-120k
- * nodes. It stops at `thinkTimeMs` once `min(botNodes, 20000)` nodes are searched, and otherwise
+ * nodes. It stops at SEARCH_SHARE of `thinkTimeMs`, and otherwise
  * runs to the full node budget. The finish runs the exact stack tail (abort model, plan fire ->
  * REN, strict stop).
  */
@@ -1245,7 +1304,6 @@ function runTimedStack(data, job) {
             return;
         }
         job.bgHit = bridge.bgHitLast(bot) === 1;
-        job.minNodes = Math.min(botNodes, STACK_MIN_NODES);
         let settled = false;
         const settle = move => { if (settled) return; settled = true; resolve(move); };
         const fail = error => { if (settled) return; settled = true; reject(error); };
@@ -1277,8 +1335,11 @@ function runTimedStack(data, job) {
                 fail(error);
             }
         };
-        // the slice adapts to the host like the Normal path (target ~4 ms per slice)
+        // the slice adapts to the host like the Normal path (target ~4 ms per slice). When getting ready took long (a survival check
+        // that was not played ahead), still half of what is left is for the search
         let chunk = TIMED_STACK_CHUNK;
+        const ready = now() - job.startedAt;
+        const searchEnd = Math.max(shareMs(job, SEARCH_SHARE), ready + (shareMs(job, 1) - ready) * 0.55);
         const step = () => {
             if (settled) return;
             if (job.aborted) {
@@ -1296,7 +1357,7 @@ function runTimedStack(data, job) {
             if (dt < 2 && chunk < TIMED_SPEC_MAX) chunk = Math.min(TIMED_SPEC_MAX, chunk * 2);
             else if (dt > 8 && chunk > TIMED_SPEC_MIN) chunk = Math.max(TIMED_SPEC_MIN, chunk >> 1);
             if (!more) return finish();
-            if (now() - job.startedAt >= job.thinkMs && bridge.stackStepNodes(bot) >= job.minNodes) return finish();
+            if (now() - job.startedAt >= searchEnd) return finish();
             yieldNow(step);
         };
         step();
@@ -1355,7 +1416,7 @@ async function postAnalysis(data) {
     const reset = ensureBot(data);
     const job = {
         id: ++requestSerial,
-        startedAt: now(),
+        startedAt: startOf(data),
         sb: null,
         s0: null,
         s1: null,
@@ -1371,7 +1432,6 @@ async function postAnalysis(data) {
         onWake: null,
         timed: false,
         thinkMs: 0,
-        minNodes: 0,
         bgHit: false,
         timing: { beginMs: 0, finishMs: 0, preNodes: 0 },
         bg: data.background !== false,
@@ -1392,6 +1452,7 @@ async function postAnalysis(data) {
         job.thinkMs = timed ? thinkMs : 0;
         const mode = bridge.mode(bot);
         job.look = null;
+        setDue(job);
         // also while a REN runs (go on or hand over): in 200 PC games leaving that out lost 12 instead of 7
         if (mode === 1 || mode === 2) startLook(job, data);
         else if (nextLook) { if (currentLook === nextLook) currentLook = null; nextLook = null; }
@@ -1426,6 +1487,7 @@ async function postAnalysis(data) {
             move = await decideCall(job, () => bridge.analyze(bot, data));
         }
     } finally {
+        bridge.setDue(0); // thinking ahead has no such limit
         if (job.watchdog) clearTimeout(job.watchdog);
         // NOTE: `active` stays set here until after the optional control-message yield below, so
         // reset/pause/stop/new-analyze arriving while a blocking search2p was running mark this job
@@ -1456,7 +1518,7 @@ async function postAnalysis(data) {
     // starts the loop even when the caller did not say `background: false`.
     if (job.timed && job.bg) {
         const m = bridge.mode(bot);
-        if (m === 1) startNextLook();
+        if (m === 1 || m === 2) startNextLook();
         if (m === 0 || m === 1 || m === 3) startBackground(data);
     }
 }

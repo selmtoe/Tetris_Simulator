@@ -13,12 +13,13 @@
 
 'use strict';
 
-importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-10');
+importScripts('./ren-ai-look-wasm.js?v=ren-ai-look-11');
 
-const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-10';
+const DEFAULT_WASM = './ren-ai-look.wasm?v=ren-ai-look-11';
 
 let bridge = null;
 let lookLoaded = 0;
+let stageLoaded = 0;
 let loading = null;
 let wasmUrl = DEFAULT_WASM;
 
@@ -168,7 +169,26 @@ self.onmessage = event => {
         });
         return;
     }
+    if (data.type === 'stageTask') {
+        // one future of one candidate of the two-player search; the job comes with every task and is loaded once
+        const { jobId, k } = data;
+        (bridge ? Promise.resolve(bridge) : load()).then(b => {
+            if (rulesJson !== null && rulesApplied !== rulesJson) applyRules(b, rulesJson);
+            if (stageLoaded !== jobId) {
+                if (!b.confirmWorkerLoad(bytesOf(data.bytes))) throw new Error('two-player search job refused');
+                stageLoaded = jobId;
+            }
+            const t0 = performance.now();
+            const res = b.confirmWorkerTask(k);
+            if (!res) throw new Error('two-player search task failed');
+            self.postMessage({ type: 'stageResult', jobId, k, res, ms: performance.now() - t0 });
+        }).catch(error => {
+            self.postMessage({ type: 'error', jobId, phase: 'stage', message: String((error && error.stack) || error) });
+        });
+        return;
+    }
     if (data.type === 'confirmLoad') {
+        stageLoaded = 0; // the same slot
         const jobId = data.jobId | 0;
         (bridge ? Promise.resolve(bridge) : load()).then(b => {
             if (rulesJson !== null && rulesApplied !== rulesJson) applyRules(b, rulesJson);
